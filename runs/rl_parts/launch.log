@@ -1,0 +1,15 @@
+12-27 17:27 gate: waiting for the test
+12-27 18:19 GATE CLOSED: scores not finite or a part was never run long
+12-27 18:19 gate: waiting for the test
+12-27 18:26 gate open: test passed
+12-27 18:26 test of the reward by lead, try 1
+12-27 19:30 reward by lead: test passed
+12-27 19:30 48 h RL with rl_parts_lead, start 1
+12-27 19:31 season: waiting for the ten rounds of the first cycle
+12-27 20:26 season: asked the run to stop at the end of this cycle
+12-27 21:17 48 h RL finished
+12-27 21:17 season: GPU test, try 1 (from cycle 1)
+season equations run: 1 J [0.751]
+12-27 22:22 season: test passed
+12-27 22:22 48 h RL goes on with rl_parts_season, start 1
+12-28 10:51 48 h RL finished

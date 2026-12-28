@@ -1,0 +1,16 @@
+ncore/discovery/dino_reward.py:375: RuntimeWarning: divide by zero encountered in divide
+  return ((o - t) ** 2 * self.w).sum((0, 2, 3)) / den, np.sqrt(((o - c) ** 2 * self.w).sum((0, 2, 3)) / den)
+ready 21 s, 4608 kinds of term
+PASS eddy: day-10 error alone is not paid
+PASS eddy: damping (day 10 better, motion worse) is punished
+PASS eddy: better motion is paid
+PASS eddy: better motion that spoils the mean is not
+PASS mean: day-10 error is paid
+PASS mean: better mean that spoils the motion is not
+PASS whole: one side alone is not paid
+PASS whole: both are paid
+PASS days 1-5 are paid in every part
+PASS growth 1.0 free, .6 and 1.4 cost the same
+PASS growth unknown is free
+PASS old rewards from 870 saved runs, largest difference 3.0e-08
+ALL PASS

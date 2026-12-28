@@ -1,0 +1,162 @@
+ncore/discovery/dino_reward.py:375: RuntimeWarning: divide by zero encountered in divide
+  return ((o - t) ** 2 * self.w).sum((0, 2, 3)) / den, np.sqrt(((o - c) ** 2 * self.w).sum((0, 2, 3)) / den)
+ready 18 s, 5184 kinds of term
+ready 1 s, 24 x 17 states, 72 steps a day
+cycle 9: 2 passed, 103 fallen, 5 families
+bare: bare
+   as it is inst: miss explained on cases left out, % (vor div T): 5.36 0.09 0.40 | per day by band, d0 0.096/0.072/0.060/0.028/0.011, d1 0.000/0.000/0.000/0.000/0.000, tau median 0.00 d | noise step to step 0.50, slow part of its variance 2.89
+   as it is mem : miss explained on cases left out, % (vor div T): 5.64 0.18 0.41 | per day by band, d0 0.062/0.062/0.053/0.028/0.011, d1 0.044/0.019/0.012/0.000/0.000, tau median 2.00 d | noise step to step 0.50, slow part of its variance 2.89
+passed: eddy [U|speed] Adv(T,U)(step2x2|eddy) + eddy [T|vort] speed·Lap(T)(var0.5x2|eddy) + [U|speed] U(var0.5) + mean [U|vort] stab·Lap(U)(var0.5|mean) + [U|speed] stab·Lap(U)(var1x2x2x2) + [T|sun] rise·one(var0.5) + [T|vort] |vort|·T-T0(var0.5x0.5) + eddy [T|sun] speed·T-T0(step0.5) + mean [T] rise·Lap(T)(var2|mean) + eddy [T|stab] stab·one(var0.5x0.5) + eddy [U|lat] |vort|·Adv(Psi,U)(var0.5x0.5) + eddy [U|lat] Adv(T,U)(var1|eddy) + mean [T|season] q*rise·Lap(T)(var0.5x0.5) + [T|q] Lap(T)(var0.5) + [U] Rot(Chi,U)(var2x2) + [U|lat] Rot(T,U)(step0.5)
+   clip takes the feeding part of 3 terms, wind work -2.45 -> -3.40 W/m2
+   as it is inst: miss explained on cases left out, % (vor div T): 2.89 0.11 0.14 | per day by band, d0 0.071/0.044/0.032/0.016/0.011, d1 0.000/0.000/0.000/0.000/0.000, tau median 0.00 d | noise step to step 0.51, slow part of its variance 2.89
+   as it is mem : miss explained on cases left out, % (vor div T): 3.01 0.20 0.15 | per day by band, d0 0.042/0.039/0.032/0.016/0.011, d1 0.039/0.014/0.002/0.000/0.000, tau median 4.00 d | noise step to step 0.51, slow part of its variance 2.89
+   clip     inst: miss explained on cases left out, % (vor div T): 2.72 0.10 0.08 | per day by band, d0 0.066/0.040/0.028/0.015/0.010, d1 0.000/0.000/0.000/0.000/0.000, tau median 0.00 d | noise step to step 0.51, slow part of its variance 2.89
+   clip     mem : miss explained on cases left out, % (vor div T): 2.83 0.19 0.09 | per day by band, d0 0.039/0.034/0.027/0.015/0.010, d1 0.038/0.014/0.002/0.000/0.000, tau median 3.00 d | noise step to step 0.51, slow part of its variance 2.89
+fallen1: eddy [U|speed] Adv(T,U)(step2x2|eddy) + [T|vort] speed·Lap(T)(var0.5) + [U|speed] sink·Lap(U)(var0.5x2) + [U|speed] U(var0.5) + [U|vort] stab·Lap(U)(var0.5) + [U|speed] stab·Lap(U)(var1x2x2x2) + [T|sun] rise·one(var0.5) + [T|vort] |vort|·T-T0(var0.5x0.5) + eddy [T|sun] speed·T-T0(step0.5) + eddy [U|stab] |vort|·Adv(q,U)(var1) + [T] rise·Lap(T)(var2) + eddy [T|stab] stab·one(var0.5x0.5) + eddy [U|lat] |vort|·Adv(Psi,U)(var0.5) + eddy [U|lat] Adv(T,U)(var1|eddy) + [T|stab] speed·Rot(Psi,T)(var1x0.5) + eddy [T|q] rise·one(var2)
+   clip takes the feeding part of 3 terms, wind work -2.83 -> -3.77 W/m2
+   as it is inst: miss explained on cases left out, % (vor div T): 2.83 0.12 0.15 | per day by band, d0 0.072/0.043/0.032/0.014/0.010, d1 0.000/0.000/0.000/0.000/0.000, tau median 0.00 d | noise step to step 0.50, slow part of its variance 2.88
+   as it is mem : miss explained on cases left out, % (vor div T): 2.95 0.22 0.16 | per day by band, d0 0.042/0.036/0.030/0.014/0.010, d1 0.040/0.017/0.002/0.000/0.000, tau median 4.00 d | noise step to step 0.50, slow part of its variance 2.88
+   clip     inst: miss explained on cases left out, % (vor div T): 2.66 0.11 0.08 | per day by band, d0 0.067/0.039/0.030/0.013/0.009, d1 0.000/0.000/0.000/0.000/0.000, tau median 0.00 d | noise step to step 0.50, slow part of its variance 2.88
+   clip     mem : miss explained on cases left out, % (vor div T): 2.77 0.21 0.09 | per day by band, d0 0.039/0.033/0.028/0.013/0.009, d1 0.039/0.016/0.002/0.000/0.000, tau median 3.00 d | noise step to step 0.50, slow part of its variance 2.88
+fallen2: [U|speed] Adv(T,U)(step2x2) + [T|vort] speed·Lap(T)(var0.5) + [U|speed] U(var0.5) + [U|vort] stab·Lap(U)(var0.5) + [U|speed] stab·Lap(U)(var1x2x2x2) + [T|sun] rise·one(var0.5) + [T|vort] |vort|·T-T0(var0.5x0.5) + eddy [T|sun] speed·T-T0(step0.5x2) + eddy [U|stab] |vort|·Adv(q,U)(var1) + [T] q*rise·Adv(Ke,T)(var0.5) + [T] rise·Lap(T)(var2) + eddy [T|stab] stab·one(var0.5) + [U|stab] speed·Adv(T,U)(var0.5) + mean [T|omega] Lap(T)(step2|mean) + eddy [T|sun] q*rise·one(step0.5) + eddy [T|sun] q·Rot(Psi,T)(step1)
+   clip takes the feeding part of 3 terms, wind work -2.45 -> -3.39 W/m2
+   as it is inst: miss explained on cases left out, % (vor div T): 2.83 0.12 0.08 | per day by band, d0 0.074/0.040/0.031/0.015/0.011, d1 0.000/0.000/0.000/0.000/0.000, tau median 0.00 d | noise step to step 0.50, slow part of its variance 2.88
+   as it is mem : miss explained on cases left out, % (vor div T): 2.94 0.22 0.08 | per day by band, d0 0.045/0.036/0.030/0.015/0.011, d1 0.039/0.015/0.001/0.000/0.000, tau median 4.00 d | noise step to step 0.50, slow part of its variance 2.88
+   clip     inst: miss explained on cases left out, % (vor div T): 2.66 0.11 0.02 | per day by band, d0 0.066/0.036/0.029/0.014/0.010, d1 0.000/0.000/0.000/0.000/0.000, tau median 0.00 d | noise step to step 0.51, slow part of its variance 2.89
+   clip     mem : miss explained on cases left out, % (vor div T): 2.77 0.21 0.03 | per day by band, d0 0.037/0.030/0.027/0.014/0.010, d1 0.040/0.016/0.002/0.000/0.000, tau median 4.00 d | noise step to step 0.51, slow part of its variance 2.89
+fallen3: eddy [U|speed] Adv(T,U)(step2x2|eddy) + eddy [T|vort] speed·Lap(T)(var0.5x2|eddy) + [U|speed] U(var0.5) + mean [U|vort] stab·Lap(U)(var0.5|mean) + [U|speed] stab·Lap(U)(var1x2x2x2) + [T|sun] rise·one(var0.5) + [T|vort] |vort|·T-T0(var0.5x0.5) + eddy [T|sun] speed·T-T0(step0.5) + [T] rise·Lap(T)(var2x2) + eddy [T|stab] stab·one(var0.5x0.5) + eddy [U|lat] |vort|·Adv(Psi,U)(var0.5x0.5) + eddy [U|lat] Adv(T,U)(var1|eddy) + [U] Rot(Chi,U)(var2x2) + eddy [T|vort] rise·Adv(q,T)(var1) + eddy [T|season] q*rise·T-T0(var1) + eddy [U|q] |vort|·U(var0.5)
+   clip takes the feeding part of 5 terms, wind work -1.97 -> -3.41 W/m2
+   as it is inst: miss explained on cases left out, % (vor div T): 3.14 0.11 0.10 | per day by band, d0 0.076/0.045/0.033/0.016/0.011, d1 0.000/0.000/0.000/0.000/0.000, tau median 0.00 d | noise step to step 0.50, slow part of its variance 2.88
+   as it is mem : miss explained on cases left out, % (vor div T): 3.27 0.21 0.11 | per day by band, d0 0.045/0.040/0.032/0.016/0.011, d1 0.041/0.015/0.001/0.000/0.000, tau median 2.00 d | noise step to step 0.50, slow part of its variance 2.88
+   clip     inst: miss explained on cases left out, % (vor div T): 2.70 0.10 0.03 | per day by band, d0 0.066/0.038/0.029/0.015/0.010, d1 0.000/0.000/0.000/0.000/0.000, tau median 0.00 d | noise step to step 0.50, slow part of its variance 2.89
+   clip     mem : miss explained on cases left out, % (vor div T): 2.81 0.20 0.04 | per day by band, d0 0.039/0.032/0.027/0.015/0.010, d1 0.038/0.015/0.002/0.000/0.000, tau median 4.00 d | noise step to step 0.50, slow part of its variance 2.89
+kernels 138 s; 37 arms x 4 starts x 118 days
+   32/148 runs, 234 s
+   64/148 runs, 219 s
+   96/148 runs, 215 s
+   128/148 runs, 215 s
+   148/148 runs, 214 s
+
+equation  arm          days lasted (4 starts) | mse of bare, d1 d3 d5 d10 | days 21-40 mean, motion | days 101-118 mean, motion (of the bare core's error) | eddy energy at 300 hPa, days 1-5, 21-40, last 18
+bare      none         [118, 118, 118, 118]   | 1.00 1.00 1.00 1.00 | 1.00 1.00 | 1.00 1.00 | 127 49 40
+bare      inst         [118, 118, 118, 118]   | 0.91 0.81 0.75 0.62 | 0.62 1.44 | 1.00 1.00 | 99 14 9
+bare      inst+W       [118, 118, 118, 118]   | 1.37 1.27 1.12 0.88 | 0.81 0.69 | 1.00 1.00 | 127 72 61
+bare      mem          [118, 118, 118, 118]   | 0.91 0.81 0.75 0.62 | 0.62 1.42 | 1.00 1.00 | 99 15 9
+bare      mem+W        [118, 118, 118, 118]   | 1.36 1.27 1.14 0.89 | 0.79 0.70 | 1.00 1.00 | 128 72 62
+passed    none         [118, 118, 118, 118]   | 0.82 0.72 0.68 0.58 | 0.67 0.86 | 1.00 1.00 | 95 45 80
+passed    inst         [118, 118, 118, 118]   | 0.82 0.71 0.66 0.55 | 0.65 1.07 | 1.00 1.00 | 87 34 68
+passed    inst+W       [118, 118, 118, 118]   | 1.25 1.09 0.97 0.74 | 0.73 0.57 | 1.00 1.00 | 112 88 95
+passed    mem          [118, 118, 118, 118]   | 0.82 0.71 0.66 0.55 | 0.64 1.04 | 1.00 1.00 | 87 34 71
+passed    mem+W        [118, 118, 118, 118]   | 1.26 1.08 0.97 0.78 | 0.74 0.59 | 1.00 1.00 | 111 86 100
+passed    clip         [118, 118, 118, 118]   | 0.83 0.72 0.68 0.58 | 0.72 1.26 | 1.00 1.00 | 85 22 10
+passed    clip+inst+W  [118, 118, 118, 118]   | 1.25 1.07 0.97 0.76 | 0.89 0.75 | 1.00 1.00 | 103 65 58
+passed    clip+mem+W   [118, 118, 118, 118]   | 1.23 1.08 0.98 0.81 | 0.89 0.74 | 1.00 1.00 | 102 67 58
+fallen1   none         [90, 58, 103, 55]      | 0.80 0.69 0.66 0.58 | 0.68 0.82 | 1.00 1.00 | 96 48 nan
+fallen1   inst         [99, 70, 114, 76]      | 0.80 0.69 0.64 0.55 | 0.65 1.02 | 1.00 1.00 | 87 36 nan
+fallen1   inst+W       [18, 25, 35, 30]       | 1.19 1.02 0.90 0.73 | nan nan | 1.00 1.00 | 112 nan nan
+fallen1   mem          [94, 71, 113, 72]      | 0.80 0.69 0.64 0.56 | 0.65 1.00 | 1.00 1.00 | 88 36 nan
+fallen1   mem+W        [30, 22, 25, 27]       | 1.19 1.05 0.94 0.73 | nan nan | 1.00 1.00 | 111 nan nan
+fallen1   clip         [118, 118, 118, 118]   | 0.81 0.70 0.66 0.57 | 0.72 1.24 | 1.00 1.00 | 86 24 11
+fallen1   clip+inst+W  [49, 44, 29, 44]       | 1.21 1.04 0.93 0.77 | nan nan | 1.00 1.00 | 102 nan nan
+fallen1   clip+mem+W   [37, 42, 39, 31]       | 1.20 1.04 0.90 0.78 | nan nan | 1.00 1.00 | 103 nan nan
+fallen2   none         [67, 49, 62, 45]       | 0.81 0.70 0.66 0.60 | 0.67 0.78 | 1.00 1.00 | 97 47 nan
+fallen2   inst         [71, 58, 101, 59]      | 0.81 0.69 0.64 0.57 | 0.62 1.01 | 1.00 1.00 | 88 33 nan
+fallen2   inst+W       [20, 16, 18, 23]       | 1.22 1.05 0.91 0.73 | nan nan | 1.00 1.00 | 113 nan nan
+fallen2   mem          [62, 57, 107, 57]      | 0.81 0.70 0.64 0.57 | 0.62 0.98 | 1.00 1.00 | 88 35 nan
+fallen2   mem+W        [17, 16, 19, 9]        | 1.20 1.06 0.93 nan | nan nan | 1.00 1.00 | 112 nan nan
+fallen2   clip         [118, 118, 118, 118]   | 0.81 0.70 0.66 0.59 | 0.72 1.19 | 1.00 1.00 | 86 24 11
+fallen2   clip+inst+W  [21, 42, 24, 36]       | 1.21 1.06 0.94 0.77 | nan nan | 1.00 1.00 | 104 nan nan
+fallen2   clip+mem+W   [22, 31, 25, 25]       | 1.21 1.08 0.94 0.78 | nan nan | 1.00 1.00 | 103 nan nan
+fallen3   none         [92, 66, 93, 68]       | 0.81 0.71 0.69 0.60 | 0.71 0.79 | 1.00 1.00 | 104 57 nan
+fallen3   inst         [101, 76, 118, 16]     | 0.80 0.69 0.66 0.56 | nan nan | 1.00 1.00 | 94 nan nan
+fallen3   inst+W       [26, 18, 36, 6]        | 1.18 1.02 0.92 nan | nan nan | 1.00 1.00 | 120 nan nan
+fallen3   mem          [100, 70, 118, 76]     | 0.80 0.69 0.66 0.56 | 0.66 0.98 | 1.00 1.00 | 94 41 nan
+fallen3   mem+W        [25, 5, 18, 8]         | 1.19 1.06 0.96 nan | nan nan | 1.00 1.00 | 119 nan nan
+fallen3   clip         [118, 118, 118, 118]   | 0.81 0.70 0.67 0.58 | 0.71 1.24 | 1.00 1.00 | 86 24 11
+fallen3   clip+inst+W  [55, 68, 63, 11]       | 1.19 1.04 0.93 0.73 | nan nan | 1.00 1.00 | 103 nan nan
+fallen3   clip+mem+W   [51, 68, 63, 12]       | 1.20 1.05 0.94 0.76 | nan nan | 1.00 1.00 | 104 nan nan
+
+the last days before the end (300 hPa: eddy energy m2/s2, largest zonal mean wind, largest wind m/s; mean t500 K)
+fallen1 none start 0, day 90: 58 40 77 261 | 61 38 68 261 | 61 38 73 261 | 62 39 64 261
+fallen1 none start 1, day 58: 75 36 63 262 | 78 39 76 262 | 80 37 74 262 | 82 36 62 262
+fallen1 none start 2, day 103: 71 37 67 261 | 70 37 65 261 | 75 37 71 261 | 72 35 64 261
+fallen1 none start 3, day 55: 72 44 79 262 | 74 46 77 262 | 72 43 76 262 | 89 42 84 262
+fallen1 inst start 0, day 99: 50 44 67 261 | 50 44 66 261 | 57 43 78 261 | 102 39 345 261
+fallen1 inst start 1, day 70: 58 38 63 262 | 61 38 58 262 | 57 37 63 262 | 65 37 77 262
+fallen1 inst start 2, day 114: 47 39 62 260 | 45 39 61 260 | 60 39 111 260 | 58 39 83 260
+fallen1 inst start 3, day 76: 64 41 63 263 | 66 39 59 263 | 69 40 70 263 | 73 38 66 263
+fallen1 inst+W start 0, day 18: 90 32 69 260 | 170 31 465 260 | 111 31 156 260 | 145 31 185 260
+fallen1 inst+W start 1, day 25: 79 35 65 261 | 79 33 64 261 | 75 33 60 261 | 73 37 64 261
+fallen1 inst+W start 2, day 35: 71 35 62 261 | 76 34 62 261 | 82 37 61 261 | 74 37 57 261
+fallen1 inst+W start 3, day 30: 77 38 71 262 | 80 39 69 262 | 78 39 58 262 | 80 40 65 262
+fallen1 mem start 0, day 94: 41 43 67 260 | 43 42 68 260 | 46 42 65 260 | 59 42 71 260
+fallen1 mem start 1, day 71: 76 35 65 262 | 76 36 64 262 | 79 37 62 263 | 75 37 60 263
+fallen1 mem start 2, day 113: 39 40 62 260 | 40 40 61 260 | 43 39 59 260 | 55 39 94 260
+fallen1 mem start 3, day 72: 69 39 62 263 | 71 40 70 263 | 70 37 68 263 | 75 38 61 263
+fallen1 mem+W start 0, day 30: 79 37 57 260 | 80 37 60 260 | 77 36 55 261 | 74 37 58 261
+fallen1 mem+W start 1, day 22: 78 31 61 261 | 75 30 54 261 | 68 32 60 261 | 72 32 55 261
+fallen1 mem+W start 2, day 25: 77 35 53 260 | 79 34 62 260 | 85 32 60 260 | 93 32 121 260
+fallen1 mem+W start 3, day 27: 77 37 61 261 | 77 37 61 261 | 81 37 72 261 | 79 38 62 262
+fallen1 clip+inst+W start 0, day 49: 58 23 44 263 | 57 23 42 263 | 56 22 42 263 | 61 24 41 263
+fallen1 clip+inst+W start 1, day 44: 65 25 53 263 | 63 26 45 264 | 61 26 46 264 | 59 25 43 264
+fallen1 clip+inst+W start 2, day 29: 70 25 53 261 | 71 25 51 261 | 72 27 54 261 | 70 26 59 261
+fallen1 clip+inst+W start 3, day 44: 59 22 43 263 | 59 22 47 263 | 58 22 50 264 | 1350115870589228775687323648 42230651813888 5191651240706048 2201157107712
+fallen1 clip+mem+W start 0, day 37: 60 24 51 262 | 54 22 49 262 | 56 22 47 262 | 63 23 53 262
+fallen1 clip+mem+W start 1, day 42: 70 23 44 263 | 68 22 45 263 | 64 24 48 263 | 350 35 198 263
+fallen1 clip+mem+W start 2, day 39: 74 24 51 262 | 73 25 48 262 | 69 25 50 262 | 71 25 69 262
+fallen1 clip+mem+W start 3, day 31: 70 28 55 262 | 74 27 58 262 | 73 28 55 263 | 71 28 56 263
+fallen2 none start 0, day 67: 56 37 66 260 | 60 36 63 260 | 61 35 63 261 | 71 36 64 261
+fallen2 none start 1, day 49: 52 41 67 261 | 53 41 69 262 | 56 41 62 262 | 77 38 79 262
+fallen2 none start 2, day 62: 43 41 61 260 | 46 40 57 260 | 52 38 64 260 | 57 37 64 260
+fallen2 none start 3, day 45: 46 41 65 262 | 46 41 68 262 | 54 39 74 262 | 111 35 93 262
+fallen2 inst start 0, day 71: 66 38 65 260 | 69 35 59 260 | 70 34 56 260 | 69 36 55 260
+fallen2 inst start 1, day 58: 46 37 54 261 | 47 35 55 261 | 52 35 58 262 | 59 37 59 262
+fallen2 inst start 2, day 101: 49 46 74 260 | 52 44 63 261 | 54 44 66 261 | 57 43 68 261
+fallen2 inst start 3, day 59: 54 40 69 262 | 51 41 72 263 | 50 42 69 263 | 47 41 66 263
+fallen2 inst+W start 0, day 20: 80 33 71 260 | 85 33 68 260 | 88 31 70 260 | 92 32 66 260
+fallen2 inst+W start 1, day 16: 76 32 63 261 | 82 32 66 261 | 80 32 59 261 | 87 32 66 261
+fallen2 inst+W start 2, day 18: 100 33 71 260 | 92 35 62 260 | 89 38 66 260 | 83 35 66 260
+fallen2 inst+W start 3, day 23: 69 39 72 261 | 73 38 52 261 | 76 38 56 261 | 78 38 60 262
+fallen2 mem start 0, day 62: 50 41 63 259 | 51 43 67 259 | 53 41 61 259 | 60 40 67 260
+fallen2 mem start 1, day 57: 55 36 56 261 | 55 37 56 261 | 55 37 57 262 | 56 38 61 262
+fallen2 mem start 2, day 107: 62 39 71 261 | 63 38 65 261 | 63 37 58 261 | 72 35 61 261
+fallen2 mem start 3, day 57: 42 41 62 262 | 43 40 67 262 | 43 41 69 262 | 45 41 61 263
+fallen2 mem+W start 0, day 17: 95 35 73 259 | 93 34 62 259 | 83 34 66 260 | 87 32 64 260
+fallen2 mem+W start 1, day 16: 85 31 72 261 | 92 30 83 261 | 96 30 67 261 | 98 31 126 261
+fallen2 mem+W start 2, day 19: 88 34 63 260 | 84 34 66 260 | 87 35 61 260 | 97 35 62 260
+fallen2 mem+W start 3, day 9: 79 36 57 260 | 85 35 60 260 | 84 38 73 260 | 85 39 68 260
+fallen2 clip+inst+W start 0, day 21: 64 26 70 260 | 60 26 58 260 | 60 27 56 260 | 64 26 48 260
+fallen2 clip+inst+W start 1, day 42: 65 22 45 264 | 66 22 40 264 | 64 24 57 264 | 61 24 42 264
+fallen2 clip+inst+W start 2, day 24: 73 28 51 261 | 76 30 54 261 | 69 29 56 261 | 68 28 56 261
+fallen2 clip+inst+W start 3, day 36: 60 26 44 263 | 55 26 52 263 | 54 26 44 263 | 61 25 47 263
+fallen2 clip+mem+W start 0, day 22: 73 27 54 260 | 69 27 50 260 | 72 26 49 261 | 70 25 45 261
+fallen2 clip+mem+W start 1, day 31: 68 21 48 263 | 68 22 49 263 | 69 24 47 263 | 73 24 50 263
+fallen2 clip+mem+W start 2, day 25: 67 24 51 261 | 69 25 53 261 | 66 24 47 261 | 72 24 47 261
+fallen2 clip+mem+W start 3, day 25: 75 30 56 262 | 67 29 53 262 | 67 27 51 262 | 75 27 54 262
+fallen3 none start 0, day 92: 92 36 74 261 | 92 35 63 261 | 90 37 66 261 | 83 37 73 261
+fallen3 none start 1, day 66: 110 35 73 262 | 100 34 71 262 | 100 34 67 262 | 101 36 66 262
+fallen3 none start 2, day 93: 69 39 63 261 | 73 38 65 261 | 85 37 62 261 | 93 35 76 260
+fallen3 none start 3, day 68: 79 41 63 263 | 71 41 73 263 | 73 38 69 263 | 85 39 85 263
+fallen3 inst start 0, day 101: 65 39 60 260 | 64 39 58 260 | 64 38 58 260 | 66 39 63 260
+fallen3 inst start 1, day 76: 80 40 68 262 | 83 41 65 263 | 82 42 82 263 | 87 40 70 263
+fallen3 inst start 3, day 16: 36 36 59 260 | 33 36 62 260 | 30 37 57 260 | 30 37 58 260
+fallen3 inst+W start 0, day 26: 87 33 62 260 | 78 33 71 260 | 80 33 55 260 | 87 31 62 260
+fallen3 inst+W start 1, day 18: 88 30 58 261 | 92 31 68 261 | 86 31 63 261 | 84 29 60 261
+fallen3 inst+W start 2, day 36: 85 38 74 261 | 83 38 61 261 | 88 37 59 261 | 87 37 66 261
+fallen3 inst+W start 3, day 6: 91 34 64 260 | 90 33 61 260 | 94 33 60 260 | 91 33 69 260
+fallen3 mem start 0, day 100: 69 43 66 261 | 69 43 65 261 | 74 41 60 261 | 76 41 66 261
+fallen3 mem start 1, day 70: 72 39 64 262 | 79 35 75 262 | 85 37 68 262 | 88 39 68 262
+fallen3 mem start 3, day 76: 85 43 62 263 | 96 40 68 263 | 97 38 66 263 | 91 40 73 263
+fallen3 mem+W start 0, day 25: 95 27 66 260 | 92 29 63 260 | 93 30 55 260 | 90 31 50 260
+fallen3 mem+W start 1, day 5: 133 30 62 260 | 133 29 69 260 | 124 31 74 260 | 117 31 67 260
+fallen3 mem+W start 2, day 18: 104 31 72 260 | 97 31 69 260 | 92 31 67 260 | 93 31 65 260
+fallen3 mem+W start 3, day 8: 90 33 59 260 | 90 35 68 260 | 93 33 63 260 | 100 33 61 260
+fallen3 clip+inst+W start 0, day 55: 56 22 39 263 | 58 21 43 263 | 59 25 71 263 | 65 20 50 263
+fallen3 clip+inst+W start 1, day 68: 59 18 39 265 | 63 18 36 266 | 59 18 44 266 | 59 19 41 266
+fallen3 clip+inst+W start 2, day 63: 61 20 43 264 | 59 19 45 264 | 60 18 43 264 | 64 18 44 264
+fallen3 clip+inst+W start 3, day 11: 71 33 56 260 | 71 33 55 260 | 70 34 55 261 | 72 33 56 261
+fallen3 clip+mem+W start 0, day 51: 59 23 42 263 | 61 22 44 263 | 61 23 43 263 | 58 24 45 263
+fallen3 clip+mem+W start 1, day 68: 67 22 47 265 | 64 23 57 266 | 63 21 49 266 | 70 21 46 266
+fallen3 clip+mem+W start 2, day 63: 62 23 44 264 | 64 22 45 264 | 60 22 45 264 | 62 21 46 264
+fallen3 clip+mem+W start 3, day 12: 73 35 61 260 | 70 35 57 261 | 74 36 58 261 | 68 35 62 261
+DONE 1236 s

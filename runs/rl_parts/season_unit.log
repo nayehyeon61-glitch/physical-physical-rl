@@ -1,0 +1,23 @@
+ncore/discovery/dino_reward.py:375: RuntimeWarning: divide by zero encountered in divide
+  return ((o - t) ** 2 * self.w).sum((0, 2, 3)) / den, np.sqrt(((o - c) ** 2 * self.w).sum((0, 2, 3)) / den)
+ready 23 s, 5184 kinds of term
+the state is from before the season: carried over
+season classes, Jan then Jul, lat [-74.   1.  74.] 
+ [[0.   0.14 0.85]
+ [0.05 0.71 0.24]
+ [1.   0.   0.  ]
+ [1.   0.   0.  ]
+ [0.03 0.64 0.32]
+ [0.   0.12 0.88]]
+best tested: J 0.725 heat +4.2 W/m2, costs 0.026
+GUIDE beside the bare core
+  main stream T: best 0.233 mean [T|q] stab·one(0) | best with the season 0.139 mean [T|season] stab·one(1), rank 73 of 1005
+  main stream U: best 0.081 mean [U|q] speed·U(1) | best with the season 0.066 mean [U|season] U(1), rank 27 of 721
+GUIDE beside the best tested
+  main stream T: best 0.189 mean [T|q] stab·one(0) | best with the season 0.102 mean [T|season] stab·one(1), rank 81 of 1001
+  main stream U: best 0.048 mean [U|q] Adv(Chi,U)(1) | best with the season 0.046 mean [U|season] Adv(Chi,U)(1), rank 8 of 679
+PASS terms keep their meaning
+PASS carried features = features made anew (largest difference 0.0)
+PASS heat: the need is free, 1 W/m2 off is free, +4.2 costs, 0 costs
+PASS season: sums to one and turns over in half a year
+ALL PASS

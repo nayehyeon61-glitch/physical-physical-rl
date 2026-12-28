@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=61", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ncore-rl"
+version = "0.1.0"
+description = "The reinforcement-learning part of N-core: search for correction equations in a primitive-equation core."
+requires-python = ">=3.10"
+dependencies = ["torch>=2.4", "numpy>=1.26", "numcodecs>=0.12", "sympy", "jax", "dinosaur"]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["ncore*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q -p no:cacheprovider"
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"

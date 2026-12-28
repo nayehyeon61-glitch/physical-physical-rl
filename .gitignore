@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.venv
+/data
+/models
+jaxcache/
+# large inputs, see README
+runs/split/guide*.npz
+runs/split/prep*.pkl
+runs/split/season_*.pkl
+runs/split/eps_states.pkl
+runs/chaos_toy/*.npz
+runs/memform/states_*.pkl
