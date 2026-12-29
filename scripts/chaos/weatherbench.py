@@ -165,8 +165,9 @@ def ours(a, out, say):
     say(f"{len(days)} analysed states")
     # ---- the models
     res = Residual.load(a.errors)
-    core, gen, bare = copy.copy(m), copy.copy(m), copy.copy(m)
+    core, gen, bare, column = (copy.copy(m) for _ in range(4))
     core.residual, core.given, core.physics = None, res, False
+    column.residual, column.given, column.physics = None, res, True  # P + N(x): also the errors that the state of the air foretells
     bare.residual, bare.given, bare.physics = None, None, False
     gen.residual = res
     found = json.load(open(a.equation)) if a.equation else None
@@ -214,6 +215,11 @@ def ours(a, out, say):
         for name, c in laws.items():
             t = time.time()
             score(name, run(c), time.time() - t)
+    if "physics" in a.what:
+        run = forecasts(column, lambda eq, s, p, k, c: eq.step(s, p, c, k))
+        for name, c in laws.items():
+            t = time.time()
+            score(name.replace("the season's errors", "N(x)").replace("P + eps", "P + N(x) + eps"), run(c), time.time() - t)
     if "flow" in a.what:
         t = time.time()
         score("flow matching model", forecasts(gen, lambda eq, s, p, k, c: s._replace(x=gen.step(s.x, p, jnp.zeros(gen.n_terms), k)))(np.zeros(len(terms))), time.time() - t)
@@ -222,7 +228,7 @@ def ours(a, out, say):
         score("P alone (dry core)", forecasts(bare, lambda eq, s, p, k, c: eq.step(s, p, c, k))(np.zeros(len(terms))), time.time() - t)
 
 
-ORDER = ("climatology", "persistence", "P_alone_(dry_core)", "P_+_the_season's_errors", "P_+_eps(t)_C_(found)", "flow_matching_model", "NeuralGCM_ENS", "ECMWF_HRES", "ECMWF_ENS")
+ORDER = ("climatology", "persistence", "P_alone_(dry_core)", "P_+_the_season's_errors", "P_+_eps(t)_C_(found)", "P_+_N(x)", "P_+_N(x)_+_eps(t)_C_(found)", "flow_matching_model", "NeuralGCM_ENS", "ECMWF_HRES", "ECMWF_ENS")
 
 
 def table(a, out, say):
@@ -267,7 +273,8 @@ def main():
     ap.add_argument("--errors", help="ours: the model's errors of a day (scripts/chaos/learn_errors.py)")
     ap.add_argument("--equation", help="ours: equation.json of scripts/chaos/find_equation.py globe")
     ap.add_argument("--law", nargs="*", default=[], help="ours: further equations, name=term:strength,term:strength")
-    ap.add_argument("--what", nargs="*", default=["law", "flow", "bare"])
+    ap.add_argument("--what", nargs="*", default=["law", "physics", "flow", "bare"], help="ours: the equations with the season's errors given, the same with N(x) given, "
+                    "the flow matching model, the dry core alone")
     ap.add_argument("--members", type=int, default=4)
     ap.add_argument("--eps", type=float, default=0.05, help="ours: the size of the start's perturbation, as in the search")
     ap.add_argument("--tau", type=float, default=5.0)

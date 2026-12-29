@@ -158,23 +158,26 @@ def main():
     cut = int(a.share * len(y))
     fol = [follows(y[:, b], X, cut) for b in range(y.shape[1])]
     real = np.sqrt(np.maximum(y.var(0) - z.var(0), 0.0))
+    of = lambda v, change: [None if c <= 0 else round(float(q / c), 3) for q, c in zip(v, change)]  # noqa: E731  no share of a change that is not there
     rec = {"args": vars(a), "steps": int(len(y)), "time_step": step, "bands": bands,
            "epsilon_over_constant": {"median": np.median(eps, 0).round(3).tolist(), "10%": np.quantile(eps, 0.1, 0).round(3).tolist(), "90%": np.quantile(eps, 0.9, 0).round(3).tolist()},
            "if_constant": {"median": np.median(null, 0).round(3).tolist(), "10%": np.quantile(null, 0.1, 0).round(3).tolist(), "90%": np.quantile(null, 0.9, 0).round(3).tolist()},
            "sd_of_log": y.std(0).round(3).tolist(), "sd_of_log_if_constant": z.std(0).round(3).tolist(), "sd_of_the_change": real.round(3).tolist(),
-           "autocorrelation": {str(round(k * step, 3)): (corr(y, k) * y.var(0) / np.maximum(real**2, 1e-12)).round(3).tolist() for k in lags},
+           # the draws of two steps are independent, so what the two have in common is no scatter of the sample: the change that lasts a step
+           "sd_of_the_change_that_lasts_a_step": np.sqrt(np.maximum(corr(y, 1) * y.var(0), 0.0)).round(3).tolist(),
+           "autocorrelation": {str(round(k * step, 3)): of(corr(y, k) * y.var(0), real**2) for k in lags},
            "foretold_by_the_flow": [round(f[0], 3) for f in fol], "leading_features": [[names[i] for i in np.argsort(-np.abs(f[1]))[:4]] for f in fol]}
     if a.where == "globe":  # the part that comes back every year, and how much of the real change it is
         share, wave = season(y, when)
-        rec["season"] = {"share_of_the_variance": share.round(3).tolist(), "share_of_the_change": (share * y.var(0) / np.maximum(real**2, 1e-12)).round(3).tolist(),
+        rec["season"] = {"share_of_the_variance": share.round(3).tolist(), "share_of_the_change": of(share * y.var(0), real**2),
                          "largest_over_smallest": np.exp(wave.max(0) - wave.min(0)).round(3).tolist(), "day_of_the_largest": (when[wave.argmax(0)] % 365.2425).round(0).tolist()}
         rest = y - wave
-        rec["autocorrelation_without_the_season"] = {str(round(k * step, 3)): (corr(rest, k) * rest.var(0) / np.maximum(rest.var(0) - z.var(0), 1e-12)).round(3).tolist() for k in lags}
+        rec["autocorrelation_without_the_season"] = {str(round(k * step, 3)): of(corr(rest, k) * rest.var(0), rest.var(0) - z.var(0)) for k in lags}
     out = pathlib.Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     json.dump(rec, open(out / "epsilon.json", "w"), indent=1)
     np.savez_compressed(out / "epsilon.npz", when=when, epsilon=eps.astype(np.float32), if_constant=null.astype(np.float32))
-    for k in ("epsilon_over_constant", "if_constant", "sd_of_log", "sd_of_log_if_constant", "sd_of_the_change", "autocorrelation", "foretold_by_the_flow", "leading_features", "season", "autocorrelation_without_the_season"):
+    for k in ("epsilon_over_constant", "if_constant", "sd_of_log", "sd_of_log_if_constant", "sd_of_the_change", "sd_of_the_change_that_lasts_a_step", "autocorrelation", "foretold_by_the_flow", "leading_features", "season", "autocorrelation_without_the_season"):
         if k in rec:
             say(k, rec[k])
 
