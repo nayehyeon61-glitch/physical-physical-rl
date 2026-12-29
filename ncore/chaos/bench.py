@@ -68,10 +68,12 @@ def wind(rec: dict, u: int = NAMES.index("u850"), v: int = NAMES.index("v850")) 
 
 
 def headline(rec: dict) -> dict:
-    """The record of a model ``{measure: [dates, leads, variables]}`` as WeatherBench 2 gives it: ``[leads, variables]``."""
+    """The record of a model ``{measure: [dates, leads, variables]}`` as WeatherBench 2 gives it: ``[leads, variables]``. ``rmse`` is that of the
+    ensemble's mean, which a small ensemble pays for with its noise; ``rmse_many`` is what the mean of endlessly many members of the
+    same model would have, by which ensembles of different sizes can be compared."""
     M = np.asarray(rec["members"], np.float64).mean(0)
     rmse = np.sqrt(rec["mse"].mean(0))
-    return dict(rmse=rmse, rmse_single=np.sqrt(rec["mse1"].mean(0)), acc=rec["acc"].mean(0), crps=rec["crps"].mean(0), bias=rec["bias"].mean(0),
+    return dict(rmse=rmse, rmse_many=np.sqrt(np.maximum(rec["mse"].mean(0) - rec["var"].mean(0) / M, 0.0)), rmse_single=np.sqrt(rec["mse1"].mean(0)), acc=rec["acc"].mean(0), crps=rec["crps"].mean(0), bias=rec["bias"].mean(0),
                 spread=np.sqrt(rec["var"].mean(0) * (1.0 + 1.0 / M)) / np.maximum(rmse, 1e-30))
 
 

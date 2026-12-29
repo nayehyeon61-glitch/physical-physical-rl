@@ -37,6 +37,7 @@ def test_the_scores():
     rec = {k: np.array([[[x[k]]] for x in many]) for k in many[0]}
     head = bench.headline(rec)
     assert abs(head["spread"][0, 0] - 1.0) < 0.02 and abs(head["crps"][0, 0] - 1.0 / np.sqrt(np.pi)) < 0.01
+    assert abs(head["rmse"][0, 0] - np.sqrt(1.0 + 1.0 / 8)) < 0.01 and abs(head["rmse_many"][0, 0] - 1.0) < 0.01  # 8 members, and endlessly many
     d, se = bench.beside(rec, {k: 2.0 * v for k, v in rec.items()})
     assert np.isclose(d[0, 0], -50.0) and se[0, 0] < 1.0
     # the root is taken after the mean over the dates

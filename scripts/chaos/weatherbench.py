@@ -1,15 +1,17 @@
 """WeatherBench 2's scores for what was found, beside the published forecasts of the same days.
 
     python scripts/chaos/weatherbench.py published --out runs/chaos/weatherbench2/2020
-    python scripts/chaos/weatherbench.py ours --out runs/chaos/weatherbench2/2020 --data data/era5 --starts-data data/era5_2020 \\
+    python scripts/chaos/weatherbench.py weather --data data/era5 --weather data/weather
+    python scripts/chaos/weatherbench.py ours --out runs/chaos/weatherbench2/2020 --data data/era5 --starts-data data/era5_2020 --weather data/weather \\
         --errors runs/chaos/earth_errors/errors.npz --equation runs/chaos/equation_globe/equation.json
     python scripts/chaos/weatherbench.py table --out runs/chaos/weatherbench2/2020
 
-``published`` reads the truth (ERA5), its climatology of 1990-2019 and the forecasts of the public store on the dates, and scores ECMWF's
-high-resolution run (HRES), its ensemble (IFS ENS, 50 members) and NeuralGCM's ensemble (50 members, 2020 only), persistence, the climatology
-and an ensemble of past days of the season. ``ours`` runs the models of this repository from the same analyses. ``table``
-prints every model's numbers and the differences with their standard errors. All of them against ERA5, as WeatherBench 2 does for the
-models that start from it; ECMWF's runs start from their own analysis, which costs them something in the first day or two.
+``published`` reads the truth (ERA5), its climatology of 1990-2019 and the forecasts of the public store on the dates, and scores
+ECMWF's high-resolution run (HRES), its ensemble (IFS ENS, 50 members), NeuralGCM's ensemble (50 members, 2020 only), persistence and
+the climatology. ``weather`` fetches the fields that a state of our model is read as (z500, t2m, msl, 10 m wind) for the days of
+``--data``, and ``ours`` runs the models of this repository from the same analyses. ``table`` prints every model's numbers and the
+differences with their standard errors. All of them are scored against ERA5, as WeatherBench 2 does for the models that start from it;
+ECMWF's runs start from their own analysis, which costs them something in the first day or two.
 
 The year 2020 is WeatherBench 2's own; nothing here has learnt from it, and no choice of the loop is made by it. The loop's
 turns are judged on dates of 2018-2019 (``--first 2018-01-05 --every 30``).
@@ -110,6 +112,21 @@ def published(a, out, say):
         rows = many(one, [(e, h) for e in range(len(D)) for h in range(1, H + 1)], a.threads)
         np.savez(out / f"{name.replace(' ', '_')}.npz", **record([rows[e * H:(e + 1) * H] for e in range(len(D))]))
         say(f"{name}: {len(rows)} forecasts scored")
+
+
+def weather(a, out, say):
+    """``era_{z500,t2m,msl,u10,v10}.npy [days, lon, lat]`` of ERA5 for the days of ``--data`` (what the state's reading is learnt from)."""
+    from ncore.chaos.models.earth import load
+    old, meta = load(a.data)
+    n, to, s = old["u"].shape[0], pathlib.Path(a.weather), Store(WB2_64x32)
+    to.mkdir(parents=True, exist_ok=True)
+    lev = (s.level / 100).round().astype(int).tolist()
+    for name, var, level, _ in bench.VARIABLES:
+        if name in ("t850", "u850", "v850"):  # these are in --data
+            continue
+        x = s.read(var, dt.date.fromisoformat(meta["start"]), n, 24, threads=a.threads)
+        np.save(to / f"era_{name}.npy", x if level is None else x[:, lev.index(level)])
+        say(f"{name}: {n} days")
 
 
 def ours(a, out, say):
@@ -236,9 +253,9 @@ def table(a, out, say):
     names = [n for n in ORDER if n in rec] + [n for n in rec if n not in ORDER]
     head = {n: bench.headline(rec[n]) for n in names}
     leads = [d for d in (1, 3, 5, 7, 10) if d <= a.horizon]
-    for key, digits in (("rmse", 2), ("acc", 3), ("crps", 2), ("spread", 2)):
+    for key, digits in (("rmse", 2), ("rmse_many", 2), ("acc", 3), ("crps", 2), ("spread", 2)):
         for i, v in enumerate(bench.VARIABLES):
-            print(f"\n{key} {v[0]}" + (f" ({v[3]})" if key in ("rmse", "crps") else "") + "   day " + " ".join(f"{d:>8d}" for d in leads))
+            print(f"\n{key} {v[0]}" + (f" ({v[3]})" if key in ("rmse", "rmse_many", "crps") else "") + "   day " + " ".join(f"{d:>8d}" for d in leads))
             for n in names:
                 x = head[n][key][:, i]
                 if np.isfinite(x).any() and not (key == "spread" and x.max() == 0):
@@ -257,7 +274,7 @@ def table(a, out, say):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("do", choices=("published", "ours", "table"))
+    ap.add_argument("do", choices=("published", "weather", "ours", "table"))
     ap.add_argument("--out", default="runs/chaos/weatherbench2/2020")
     ap.add_argument("--first", default="2020-01-04", help="the first date (00 UTC)")
     ap.add_argument("--every", type=int, default=15, help="days between two dates")
@@ -286,7 +303,7 @@ def main():
     out, t0 = pathlib.Path(a.out), time.time()
     out.mkdir(parents=True, exist_ok=True)
     say = lambda *v: print(f"{time.time() - t0:6.0f}s", *v, flush=True)  # noqa: E731
-    {"published": published, "ours": ours, "table": table}[a.do](a, out, say)
+    {"published": published, "weather": weather, "ours": ours, "table": table}[a.do](a, out, say)
 
 
 if __name__ == "__main__":

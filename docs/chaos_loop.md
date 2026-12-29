@@ -98,7 +98,15 @@
 - **약점.** 첫 탐색이 채점한 35개 구조 가운데 초점성과 생성·소멸의 짝은 없었습니다. 항이 26개면 구조는 2의 26제곱 개이고, 수십 번의
   시도로는 우연히 만나지 못한 식을 찾을 수 없습니다. 한편 한 걸음의 오차는 이 짝을 바로 요구합니다. 항을 하나씩 더하며 참의 다음
   걸음을 가장 그럴듯하게 만드는 것을 고르면 첫째가 초점성(0.209), 둘째가 생성·소멸 `renew.8`(0.300)입니다. 모델을 돌릴 필요가 없는 계산입니다.
-- **보강.** 탐색을 그 길 위의 식들에서 시작합니다(`find_equation.py --path`).
+- **두 번째 약점: 보상이 무디다.** 좋은 식끼리 견줄 때 보상의 세 번째 부분(생성·소멸)이 거의 구별하지 못했습니다. 빠르기 a(t) 하나로 줄인
+  비교라서, 분포의 폭만 맞으면 어떤 식이든 만점에 가깝습니다.
+- **조사.** 앙상블을 채점할 때 한 시각의 분포만 보면 시간 사이의 의존을 놓치므로, 연속한 시각을 묶어 채점해야 합니다
+  ([Pacchiardi 외](https://arxiv.org/pdf/2112.08217v2), [signature kernel 점수](https://arxiv.org/html/2510.19110v2)).
+- **보강.** (1) 탐색을 그 길 위의 식들에서 시작합니다(`find_equation.py --path`). (2) 세 번째 보상을 구간이 시작된 뒤로 바뀐 양의 에너지
+  점수로 바꿨습니다(1절의 3). 같은 시작 48개에서 초점성에 생성·소멸을 더한 식과 초점성만 둔 식을 견주면, 차이가 표준 오차의 5.1배에서
+  10.6~11.9배로 커집니다.
+- **남은 물음.** 참(촘촘한 격자)으로 채점하면 생성·소멸이 무작위 응력보다 낫지만, 생성된 어트랙터로 채점하면 그렇지 않습니다(표준 오차의
+  -0.7~-1.5배). 생성된 분포가 참보다 넓기 때문이라고 보고 있습니다(퍼짐/오차 1.18, 1.08, 1.09). 아직 가설입니다.
 - **재측정.** 진행 중입니다(바퀴 2-1).
 
 ### 바퀴 3: 세기가 상수다
@@ -149,6 +157,12 @@
   따라 변하는 쪽이 1.2 ± 0.3, 0.9 ± 0.2, 0.8 ± 0.1 % 낮고, 수익은 0.017 ± 0.003 높습니다. 크기는 작지만 표준 오차의 4~8배입니다. 채택하는
   것은 흐름이 정하는 ε(t) = c² R_k(t) (k/k_c)⁸이고, 선행 시간의 함수나 우연한 흔들림은 더하지 않습니다.
 
+- **전 지구에서 다시 재기.** 같은 방법으로 ERA5 2018~2019년 731일을 따라 ε(t)를 읽었습니다(소용돌이도와 온도 각각 초점성과 잡음 한 항).
+  흐름의 회전율과 변형률을 따르는 부분을 빼고도 하루 이상 이어지는 변화는 로그의 표준편차로 4~6%이고, 온도의 행성파만 15%입니다(1단계는
+  20%, 11%, 8%). 온도 행성파의 변화는 절반이 계절에서 옵니다. 9월 말에 가장 크고 가장 작을 때의 1.3배입니다. 어느 스케일에서도 흐름의
+  특징으로 이 변화를 미리 알 수는 없었습니다. 그래서 전 지구에서도 ε(t)는 흐름을 따르는 형태로 두고, 따로 더할 후보는 온도 행성파의
+  계절 변화 하나만 남깁니다. 기록은 `runs/chaos/epsilon_globe/`에 있습니다.
+
 지금까지 1단계에서 가장 좋은 식입니다.
 
     ∂ζ/∂t = P(ζ) - 0.0151 ∇²(Δ⁴/π² S ∇²ζ) - r_k ζ_k + √(2 r_k) |ζ_k| ξ_k,    r_k(t) = ε_k(t) = 0.25 R_k(t) (k/k_c)⁸
@@ -177,6 +191,19 @@
 - **보강.** 구조 하나를 한 가지 세기가 아니라 몇 가지 세기에서 채점하고 가장 좋은 값으로 비교합니다(`find_equation.py --tries`). 세기 때문에
   좋은 항이 버려지지 않게 하기 위해서입니다. 1단계에서 가장 좋았던 생성·소멸의 짝은 태어나는 만큼만 죽으므로 스스로 커질 수 없습니다.
 - **재측정.** 진행 중입니다(바퀴 4).
+
+### 바퀴 5: 주어진 방정식이 약하다
+
+- **약점.** WeatherBench 2로 재면(4절) P의 z500 오차는 하루에 269 m²/s²로 ECMWF 앙상블의 41보다 훨씬 크고, 5일째에 기후값에 닿습니다. 같은 코어를
+  쓰는 flow matching 모델은 P보다 CRPS가 z500에서 22~38%, t2m에서 35~59% 낮습니다. 두 모델의 차이는 둘입니다. 상태가 예고하는 오차
+  N(x)와 무작위로 그리는 나머지입니다. 그러므로 P 위에서 찾는 C는 N(x)가 할 일까지 떠맡고, 물리와 카오스가 섞입니다.
+- **조사.** 해상도가 비슷한 모델(SPEEDY, T30 8층)에 ERA5로 배운 보정을 6시간마다 더한 하이브리드는 원래 모델보다 7~8일 동안 정확합니다
+  ([Arcomano 외](https://par.nsf.gov/servlets/purl/10287977)). ECMWF 모델의 기둥별 신경망 보정은 분석 증분의 10~25%만 미리 알 수 있었고
+  소용돌이도는 거의 알 수 없었습니다([arXiv 2403.03702](https://arxiv.org/html/2403.03702v2)). 미리 알 수 있는 부분은 보정으로 옮기고, 남는
+  부분은 확률로 다루라는 뜻입니다.
+- **보강.** N(x)를 주어진 쪽으로 옮겨 P' = P + N(x)로 둡니다(`find_equation.py globe --given physics`). NeuralGCM의 Φ + Ψ와 같은 꼴입니다.
+  이제 flow matching 모델과 P'의 차이는 무작위로 그리는 부분 하나이므로, 찾는 C는 그 부분을 방정식으로 옮겨 쓴 것이 됩니다.
+- **재측정.** 진행 중입니다(바퀴 5).
 
 ## 4. NeuralGCM을 환경으로
 
@@ -213,4 +240,27 @@
 
 ## 5. 다시 돌리는 방법
 
-진행 중입니다(실행 명령).
+계산은 모두 CPU 4개에서 돌렸습니다. ERA5와 모델의 오차 파일은 저장소에 없으므로 먼저 만듭니다.
+
+```bash
+# 자료: ERA5 10년(1.6 GB), WeatherBench 2의 2020년 시작 상태
+python scripts/chaos/era5_fetch.py --out data/era5 --start 2010-01-01 --years 10
+python scripts/chaos/era5_fetch.py --out data/era5_2020 --start 2019-12-20 --years 1.08
+python scripts/chaos/learn_errors.py --data data/era5 --out runs/chaos/earth_errors            # 하루 오차 = flow matching 모델
+
+# 1단계: 참을 만들고, 오차를 배우고, 방정식을 찾는다
+python scripts/chaos/law.py --truth data/kolmo_truth.npz                                      # HydroGym의 촘촘한 격자
+python scripts/chaos/find_equation.py box --truth data/kolmo_truth.npz --errors runs/chaos/law/errors_1.npz --out runs/chaos/equation_box --path --test-starts 96
+python scripts/chaos/epsilon.py box --truth data/kolmo_truth.npz --terms hyper.one=0.0189 kick.strain=0.474 --out runs/chaos/epsilon_box
+
+# 2단계: 1단계의 식에서 시작해 전 지구에서 찾는다
+python scripts/chaos/find_equation.py globe --data data/era5 --errors runs/chaos/earth_errors/errors.npz \
+    --stage1 runs/chaos/equation_box/equation.json --out runs/chaos/equation_globe --path --tries 1:0.35 1:0.6 --every 4 --tau 5 --horizon 6 --members 3 --episodes 4
+
+# 예보 점수 (WeatherBench 2)
+python scripts/chaos/weatherbench.py published --out runs/chaos/weatherbench2/2020
+python scripts/chaos/weatherbench.py weather --data data/era5 --weather data/weather
+python scripts/chaos/weatherbench.py ours --out runs/chaos/weatherbench2/2020 --data data/era5 --starts-data data/era5_2020 --weather data/weather \
+    --errors runs/chaos/earth_errors/errors.npz --equation runs/chaos/equation_globe/equation.json
+python scripts/chaos/weatherbench.py table --out runs/chaos/weatherbench2/2020
+```
