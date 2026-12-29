@@ -98,6 +98,7 @@ class Pair(NamedTuple):
     x: Any
     slow: Any
     sway: Any = None  # [fields] where the strength of the chaos terms stands in its own random walk (``WithEquation.sway``)
+    born: Any = None  # the random numbers of the births, if they have a memory (``WithEquation.memory``)
 
 
 class WithEquation:
@@ -111,8 +112,9 @@ class WithEquation:
         push(F, H, G)  the change of the state with these for every field: -div F - lap H + G (F, H, G on the grid)
         friction(x, {(field, part): coefficient})  the state's tendency -c q_part, in the state's own space
         renew(key, x, rates {field: (coefficients of the powers, powers)}, h)    the renewal of the eddies over the time h
-        bear(key, x, [(coefficient, power)], h), fade(x, [(coefficient, power)], h)    births without a death and deaths
-                       without a birth, if the vocabulary has them
+        bear(key, x, [(coefficient, power)], h, chance), fade(x, [(coefficient, power)], h)    births without a death and deaths
+                       without a birth, if the vocabulary has them; chance(key) the random numbers of a birth, which ``bear``
+                       takes in the place of the key's for the births that have a memory
         advance(x, p)  the given equations over the time ``h``
         at(p)          (if it is there) the same operators for the time of the year of ``p``
         finish(x, p)   (if it is there) what the given equations add at the end of a step
@@ -120,10 +122,14 @@ class WithEquation:
     stochastic = True
     quiet = False  # True: the renewal forgets but puts nothing in the place (``Fit`` asks what the forgetting alone does)
 
-    def __init__(self, model, ops, terms, tau: float, every: int, sway=None):
+    def __init__(self, model, ops, terms, tau: float, every: int, sway=None, memory: float = 0.0):
         """``tau``: the memory of the slow flow, in the model's time; ``every``: how many of the model's own time steps the
         terms are held for. ``sway`` = (sigma, T): the strength of the random terms sways, sigma the spread of its logarithm
-        (one number, or one for every field) and T its memory in the model's time. Its mean square stays what it was."""
+        (one number, or one for every field) and T its memory in the model's time. Its mean square stays what it was.
+        ``memory``: how long, in the model's time, the births that are alike at all scales (``birth.all``) go on. They stand for the processes that
+        the given equations miss, which do not miss at random from one step to the next: their random numbers are then an
+        Ornstein-Uhlenbeck process and not white. In one step of the environment as much is born as without a memory; only over
+        several does more of it come together. The births that follow the eddies' turnover (``birth.p``) are new at every step."""
         self.model, self.ops, self.terms, self.tau, self.every = model, ops, tuple(terms), float(tau), int(every)
         self.term_names, self.n_terms = tuple(t.name for t in self.terms), len(self.terms)
         self.term_scale = np.ones(self.n_terms, np.float32)
@@ -132,7 +138,7 @@ class WithEquation:
         self.fields = tuple(dict.fromkeys(t.of for t in self.terms))
         self.sway = None if sway is None else (jnp.broadcast_to(jnp.asarray(sway[0], jnp.float32), (len(self.fields),)), float(sway[1]))
         self.field_of = np.array([self.fields.index(t.of) for t in self.terms])
-        self.h, self.n_eq = model.dt * self.every, model.substeps // self.every
+        self.h, self.n_eq, self.memory = model.dt * self.every, model.substeps // self.every, float(memory)
         assert self.n_eq * self.every == model.substeps, "``every`` must divide the model's time steps"
 
     def at(self, p):
@@ -154,8 +160,13 @@ class WithEquation:
         return self.model.flat(s.x)
 
     def perturb(self, key, s, size):
-        s = s._replace(x=self.model.perturb(key, s.x, size))
-        return s if self.sway is None else s._replace(sway=jax.random.normal(jax.random.fold_in(key, 10**7), (len(self.fields),)))
+        return self.wake(key, s._replace(x=self.model.perturb(key, s.x, size)))
+
+    def wake(self, key, s):
+        """A state of the bank as the beginning of a run: what the random parts remember is drawn."""
+        if self.sway is not None:
+            s = s._replace(sway=jax.random.normal(jax.random.fold_in(key, 10**7), (len(self.fields),)))
+        return s._replace(born=self.ops.chance(jax.random.fold_in(key, 10**7 + 1))) if self.memory else s
 
     def pairs(self, states, step_time: float, past: int = 0):
         """The states of a bank (consecutive, ``step_time`` apart) with their slow parts."""
@@ -198,8 +209,9 @@ class WithEquation:
         return {"one": lambda: ops.rms(strain) * jnp.ones_like(strain), "strain": lambda: strain,
                 "leith": lambda: ops.delta * root(a["zx"] ** 2 + a["zy"] ** 2), "fast": lambda: root(f["u"] ** 2 + f["v"] ** 2) / ops.delta}[name]()
 
-    def change(self, x, slow, c, key=None):
-        """The change of the state by all the terms with the coefficients ``c`` over the time ``h``."""
+    def change(self, x, slow, c, key=None, chance=None):
+        """The change of the state by all the terms with the coefficients ``c`` over the time ``h``; ``chance``: the random numbers of
+        the births that have a memory."""
         ops, D, h = self.ops, self.ops.delta, self.h
         a = ops.look(x)
         s = ops.look(slow)
@@ -243,7 +255,7 @@ class WithEquation:
         if key is not None and ren:
             dx = jax.tree.map(jnp.add, dx, ops.renew(jax.random.fold_in(key, 10**6), x, ren, h, self.quiet))
         if key is not None and new:
-            dx = jax.tree.map(jnp.add, dx, ops.bear(jax.random.fold_in(key, 10**6 + 1), x, new, h))
+            dx = jax.tree.map(jnp.add, dx, ops.bear(jax.random.fold_in(key, 10**6 + 1), x, new, h, chance))
         if old:
             dx = jax.tree.map(jnp.add, dx, ops.fade(x, old, h))
         return ops.carry(dx) if getattr(ops, "balanced", False) else dx
@@ -253,17 +265,23 @@ class WithEquation:
         c, today = jnp.zeros(self.n_terms) if a is None else jnp.asarray(a) * self.term_scale, self.at(p)
         forget = float(np.exp(-self.h / self.tau))
         keys = jax.random.split(jax.random.key(0) if key is None else key, self.n_eq)
+        if self.memory:
+            stays = float(np.exp(-self.h / self.memory))
+            apart = np.abs(np.subtract.outer(np.arange(self.n_eq), np.arange(self.n_eq)))
+            even = float(np.sqrt(self.n_eq / (stays**apart).sum()))  # numbers that are alike add up: with this a step has as many births as without a memory
 
         def one(s, k):
-            x, slow, eta = s
+            x, slow, eta, nu = s
             ck = c
+            if nu is not None and key is not None:
+                nu = stays * nu + np.sqrt(1.0 - stays**2) * self.ops.chance(jax.random.fold_in(k, 10**7 + 1))
             if self.sway is not None and eta is not None and key is not None:
-                (sigma, T), keep = self.sway, float(np.exp(-self.h / self.sway[1]))
+                sigma, keep = self.sway[0], float(np.exp(-self.h / self.sway[1]))
                 eta = keep * eta + np.sqrt(1.0 - keep**2) * jax.random.normal(jax.random.fold_in(k, 10**7), eta.shape)
                 ck = jnp.where(jnp.asarray(self.random), c * jnp.exp(sigma * eta - sigma**2)[self.field_of], c)
-            dx = today.change(x, slow, ck, None if key is None else k)
+            dx = today.change(x, slow, ck, None if key is None else k, None if nu is None else even * nu)
             x = self.ops.advance(jax.tree.map(jnp.add, x, dx), p)
-            return Pair(x, jax.tree.map(lambda u, v: forget * u + (1.0 - forget) * v, slow, x), eta), None
+            return Pair(x, jax.tree.map(lambda u, v: forget * u + (1.0 - forget) * v, slow, x), eta, nu), None
 
         s = jax.lax.scan(one, Pair(*s), keys)[0]
         return s._replace(x=self.ops.finish(s.x, p)) if hasattr(self.ops, "finish") else s

@@ -62,6 +62,10 @@ def main():
     ap.add_argument("--kin", action="store_true")
     ap.add_argument("--waves", type=float)
     ap.add_argument("--grow", type=float, help="random stresses grow as this power of the flow's own (WithEquation.settled)")
+    ap.add_argument("--memory", type=float, default=0.0, help="days that the births alike at all scales go on (WithEquation.memory)")
+    ap.add_argument("--place", type=float, default=0.0, help="more is born where the living eddies are strong (GlobeOps.placed)")
+    ap.add_argument("--thin", type=float, default=0.0, help="scale heights over which the births alike at all scales are alike (GlobeOps.chance)")
+    ap.add_argument("--lean", type=float, default=0.0, help="the share of the births that lean against the living waves (GlobeOps.rephased)")
     ap.add_argument("--starts", type=int, default=6)
     ap.add_argument("--days", type=int, default=90)
     ap.add_argument("--skip", type=int, default=30)
@@ -91,8 +95,8 @@ def main():
         core = copy.copy(gen)
         core.residual, core.given, core.physics = None, gen.residual, given == "physics"
         terms = tuple(v for v in Q.vocabulary(("z", "T"), second=False, births=True) if v.name in law) or Q.vocabulary(("z",), second=False)[:1]
-        eq = Q.WithEquation(core, GlobeOps(core, a.every), terms, a.tau * core.day, a.every)
-        eq.ops.births(a.depth, a.balanced, a.kin, a.waves, lambda: (jax.tree.map(lambda v: v[: starts[0] - 2], att.states), att.context[: starts[0] - 2]))
+        eq = Q.WithEquation(core, GlobeOps(core, a.every), terms, a.tau * core.day, a.every, memory=a.memory * core.day)
+        eq.ops.births(a.depth, a.balanced, a.kin, a.waves, lambda: (jax.tree.map(lambda v: v[: starts[0] - 2], att.states), att.context[: starts[0] - 2]), a.place, a.thin, a.lean)
         if a.grow is not None:
             eq = eq.settled(jax.tree.map(lambda v: v[np.linspace(1, starts[0] - 3, 192).astype(int)], att.states), a.grow)
         P = "P" if given == "season" else "P + N(x)"
@@ -123,6 +127,8 @@ def main():
 
         day = spread(jax.vmap(one))
         s = jax.tree.map(lambda v: v[starts], pairs if paired else att.states)
+        if paired:
+            s = jax.vmap(model.wake)(jax.random.split(jax.random.key(2), len(starts)), s)
         ema, F, key, reg = {b: att.ema[b][starts] for b in blocks_of(att)}, [], jax.random.key(1), []
         for t in range(T):
             key, k = jax.random.split(key)

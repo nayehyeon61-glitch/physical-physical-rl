@@ -221,6 +221,142 @@ def test_what_stands_still_is_neither_born_nor_dies(earth):
     np.testing.assert_allclose(alike.vorticity * jnp.sqrt(R / R.max()), own.vorticity, rtol=0, atol=1e-4 * float(jnp.abs(own.vorticity).max()))
 
 
+def test_births_that_remember_add_up_over_the_days(earth):
+    """Births alike at all scales go on: as many in one step of the environment as without a memory, and more over several. The others stay new."""
+    import copy
+
+    from ncore.chaos import equation as Q
+    from ncore.chaos.models.earth import EarthParams, GlobeOps
+    m, att, _ = earth
+    turn = jnp.linspace(0.0, 6.0, len(att.track))
+    context = jnp.stack([jnp.sin(turn), jnp.cos(turn)], -1)
+    terms = tuple(t for t in Q.vocabulary(("z", "T"), second=False, births=True) if t.name in ("z:birth.all", "z:birth.0"))
+    white = Q.WithEquation(m, GlobeOps(m, 1), terms, 5 * m.day, 1)
+    white.ops.births(waves=40.0, learnt=lambda: (att.states, context))
+    white.ops.advance = lambda x, p: x  # an air that does nothing by itself
+    if hasattr(white.ops, "finish"):
+        white.ops.finish = lambda x, p: x
+    red = copy.copy(white)
+    red.memory = 2.0 * white.n_eq * white.h
+    p, keys = EarthParams()._replace(context=context[4]), jax.random.split(jax.random.key(3), 400)
+    s0 = jax.tree.map(lambda v: v[4], white.pairs(att.states, m.day))
+
+    def born(eq, steps, c=(0.01, 0.0)):
+        def one(k):
+            s = eq.wake(k, s0)
+            first = s.born
+            for i in range(steps):
+                s = eq.step(s, p, jnp.asarray(c), jax.random.fold_in(k, i))
+            return s.x.vorticity - s0.x.vorticity, first, s.born
+        d, first, last = jax.lax.map(one, keys, batch_size=50)
+        return float((d**2).sum((1, 2, 3)).mean()), first, last
+
+    (w1, none, _), (w4, *_), (r1, first, last), (r4, *_) = born(white, 1), born(white, 4), born(red, 1), born(red, 4)
+    assert none is None and abs(float((first * last).mean()) - np.exp(-0.5)) < 0.02 and abs(float((last**2).mean()) - 1.0) < 0.02
+    n = white.n_eq
+    total = lambda k: np.exp(-0.5 / n * np.abs(np.subtract.outer(np.arange(k), np.arange(k)))).sum()  # noqa: E731
+    np.testing.assert_allclose([r1 / w1, w4 / w1, r4 / w4], [1.0, 4.0, total(4 * n) / (4 * total(n))], rtol=0.12)
+    np.testing.assert_allclose(born(red, 4, (0.0, 0.01))[0], born(white, 4, (0.0, 0.01))[0], rtol=0.12)
+
+
+def test_births_are_put_where_the_living_eddies_are_strong(earth):
+    """Along a circle of latitude the energy born at a place grows with the living eddies' energy there, with about the power asked for; its mean
+    along the circle stays, and no divergence comes out of it."""
+    from dinosaur import primitive_equations, spherical_harmonic
+
+    from ncore.chaos.models.earth import WAVE, EarthParams, GlobeOps
+    m, att, _ = earth
+    turn = jnp.linspace(0.0, 6.0, len(att.track))
+    context = jnp.stack([jnp.sin(turn), jnp.cos(turn)], -1)
+    ops = GlobeOps(m, 1)
+    ops.births(waves=40.0, learnt=lambda: (att.states, context))
+    ops, hz = ops.at(EarthParams()._replace(context=context[5])), m.coords.horizontal
+    x = jax.tree.map(lambda v: v[5], att.states)
+    wind = lambda z, d: sum(q**2 for q in spherical_harmonic.vor_div_to_uv_nodal(hz, z, d))  # noqa: E731
+    alive = primitive_equations.State(**{k: getattr(x, k) - getattr(ops.now, k) for k in WAVE})
+    near = jnp.exp(-0.5 * jnp.asarray(m.l_axis * (m.l_axis + 1.0) * ops.near**2))
+    e = hz.to_nodal(hz.to_modal(jnp.tensordot(m.dsig, wind(alive.vorticity, alive.divergence), 1)) * near)
+    log = lambda v: jnp.log(v) - jnp.log(v).mean(0)  # noqa: E731
+
+    def born(place):
+        ops.place = place
+
+        def one(k):
+            b = ops.bear(k, x, [(0.1, None)], m.day)
+            return jnp.tensordot(m.dsig, wind(b.vorticity, b.divergence), 1), (b.divergence**2).sum()
+        got, div = jax.lax.map(one, jax.random.split(jax.random.key(4), 600), batch_size=50)
+        return got.mean(0), float(div.mean())
+
+    (even, d0), (put, d1) = born(0.0), born(0.5)
+    w, a = jnp.asarray(m.w_lat), log(jnp.maximum(e, 0.02 * e.mean()))
+    slope = lambda v: float((log(v) * a * w).sum() / (a**2 * w).sum())  # noqa: E731
+    assert abs(slope(even)) < 0.06 and 0.3 < slope(put) < 0.6, (slope(even), slope(put))  # less than 0.5 for waves as long as the factor laid on them
+    np.testing.assert_allclose((put * w).sum(), (even * w).sum(), rtol=0.05)
+    assert d1 < 1.5 * d0
+
+
+def test_births_over_a_depth_are_as_strong(earth):
+    """Births that differ from layer to layer have in every layer the wind and the temperature that they have through the whole column; the winds of two
+    layers are as much less alike as ``thin`` says, and the temperature goes its own way."""
+    from ncore.chaos.models.earth import EarthParams, GlobeOps
+    m, att, _ = earth
+    turn = jnp.linspace(0.0, 6.0, len(att.track))
+    context = jnp.stack([jnp.sin(turn), jnp.cos(turn)], -1)
+    ops = GlobeOps(m, 1).births(waves=40.0, learnt=lambda: (att.states, context)).at(EarthParams()._replace(context=context[5]))
+    x = jax.tree.map(lambda v: v[5], att.states)
+    K = len(m.sigma)
+
+    def born(thin):
+        ops.thin = thin
+
+        def one(k):
+            b = ops.bear(k, x, [(0.1, None)], m.day)
+            return b.vorticity.reshape(K, -1) @ b.vorticity.reshape(K, -1).T, (b.temperature_variation**2).sum((-2, -1))
+        zz, tt = jax.lax.map(one, jax.random.split(jax.random.key(4), 600), batch_size=50)
+        zz = np.asarray(zz.mean(0), np.float64)
+        return np.diag(zz), zz / np.sqrt(np.outer(np.diag(zz), np.diag(zz))), np.asarray(tt.mean(0))
+
+    (whole, c0, t0), (layers, c1, t1) = born(0.0), born(0.5)
+    ln = np.log(np.asarray(m.sigma, np.float64))
+    np.testing.assert_allclose(layers, whole, rtol=0.15)
+    np.testing.assert_allclose(t1, t0, rtol=0.15)
+    np.testing.assert_allclose(c1, c0 * np.exp(-np.abs(ln[:, None] - ln) / 0.5), atol=0.12)
+
+
+def test_a_mirrored_wave_takes_momentum_out_of_the_jets(earth):
+    """The energy at every total wavenumber stays, and the flux of momentum turns around; births of which the share q leans the other way carry 1 - 2 q
+    of the living waves' momentum."""
+    from dinosaur import spherical_harmonic
+
+    from ncore.chaos.models.earth import WAVE, EarthParams, GlobeOps
+    m, att, _ = earth
+    ops, hz = GlobeOps(m, 1), m.coords.horizontal
+    waves = lambda s: s.replace(**{k: getattr(s, k) * m.eddies for k in WAVE})  # noqa: E731
+    x = waves(jax.tree.map(lambda v: v[5], att.states))
+    y = ops.mirror(x)
+    by_l = lambda v: (v**2).sum((0, 1))  # noqa: E731
+    np.testing.assert_allclose(by_l(y.vorticity), by_l(x.vorticity), rtol=1e-3)
+    assert float(jnp.abs(jnp.where(m.eddies > 0, 0.0, y.vorticity)).max()) == 0.0
+
+    def momentum(s):
+        u, v = spherical_harmonic.vor_div_to_uv_nodal(hz, s.vorticity, jnp.zeros_like(s.vorticity))
+        return (u * v).mean(-2)
+    M, w = momentum(x), jnp.asarray(m.globe.w_lat * m.globe.cos**2)
+    slope = lambda F: float((w * M * F).sum() / (w * M * M).sum())  # noqa: E731
+    assert slope(momentum(y)) < -0.7
+
+    turn = jnp.linspace(0.0, 6.0, len(att.track))
+    context = jnp.stack([jnp.sin(turn), jnp.cos(turn)], -1)
+    ops = ops.births(waves=40.0, learnt=lambda: (att.states, context)).at(EarthParams()._replace(context=context[5]))
+    ops.now = jax.tree.map(jnp.zeros_like, ops.now)
+
+    def born(lean):
+        ops.lean = lean
+        return slope(jax.lax.map(lambda k: momentum(ops.rephased(k, x)), jax.random.split(jax.random.key(2), 400), batch_size=50).mean(0))
+    a, b = born(0.0), born(1.0)
+    assert a > 0.4 and b < -0.4 and abs(born(0.5) - 0.5 * (a + b)) < 0.35
+
+
 def test_an_eddy_takes_its_temperature_and_pressure_along(earth):
     """The pressure force of a balanced eddy holds its Coriolis force: little divergence comes out of it, and out of wind alone much.
     The zonal mean is left as it is."""

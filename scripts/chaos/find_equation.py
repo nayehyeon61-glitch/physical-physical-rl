@@ -35,7 +35,7 @@ from ncore.chaos import equation as Q  # noqa: E402
 from ncore.chaos import generate  # noqa: E402
 from ncore.chaos.env import DENSITY, EnsembleEnv, EnvConfig, on_attractor  # noqa: E402
 from ncore.chaos.spread import parts, spread  # noqa: E402
-from ncore.chaos.structure import Scored, search  # noqa: E402
+from ncore.chaos.structure import search  # noqa: E402
 
 PARTS = ("r_given", "r_inside", "r_change")  # the balances of the given equations, inside the attractor, structures that die and are born
 READ = ("r_track", "r_energy", "r_cycle", "r_scale", "r_geometry", "r_wave", "r_entropy")
@@ -192,7 +192,8 @@ def summary(ret, info, first, marks, members):
                 score=info["score_b"].mean((0, 1)).round(4).tolist(), score_end=info["score_b"][:, -1].mean(0).round(4).tolist(),
                 spread_over_error=(spread * np.sqrt(1 + 1 / members) / np.maximum(err, 1e-9))[[0, H // 2, H - 1]].round(2).tolist(),
                 dying=rates(info["spread_b"], marks, H), by_step=info["score_b"].mean(0).round(4).tolist(),
-                each=ret.round(3).tolist(), score_each=info["score_b"].mean(1).round(5).tolist(), **{k: round(float(info[k].mean()), 3) for k in READ if k in info})
+                each=ret.round(3).tolist(), score_each=info["score_b"].mean(1).round(5).tolist(), late_each=info["score_b"][:, H // 2:].mean(1).round(5).tolist(),
+                **{k: round(float(info[k].mean()), 3) for k in READ if k in info})
 
 
 def table(run, laws, starts, a, members, seed=7, first=None):
@@ -284,7 +285,6 @@ def globe(a, say):
     year (the season's part of the learnt errors) is given; the equation that is looked for is of the rest."""
     from ncore.chaos import tasks
     from ncore.chaos.models.earth import TRACK_BANDS, GlobeOps
-    from ncore.chaos.residual import Residual
     t = tasks.make("earth", data=a.data, residual=a.errors)
     gen, p, truth = t.model, t.p_model, A.sized(t.attractor)
     core = copy.copy(gen)
@@ -296,7 +296,7 @@ def globe(a, say):
     pick = lambda names: tuple(v for v in Q.vocabulary(("z", "T"), second=False, births=True) if v.name[2:] in names and v.name != "T:fric[m]")  # noqa: E731
     terms = pick(GLOBE)
     eq = Q.WithEquation(core, GlobeOps(core, a.every), terms, a.tau * core.day, a.every)
-    eq.ops.births(a.depth, a.balanced, a.kin, a.waves, learnt)
+    eq.ops.births(a.depth, a.balanced, a.kin, a.waves, learnt, a.place, a.thin, a.lean)
     pairs = eq.pairs(truth.states, core.day)
     # the numbers of a state by variable and total wavenumber; divergence and surface pressure follow the other two
     L, K = int(core.wavenumber.max()) + 1, len(core.sigma)
@@ -315,8 +315,8 @@ def globe(a, say):
     if a.stop_after_fit:
         sys.exit()
     terms = pick(GLOBE + FOLLOW)
-    eq = Q.WithEquation(core, GlobeOps(core, a.every), terms, a.tau * core.day, a.every)
-    eq.ops.births(a.depth, a.balanced, a.kin, a.waves, learnt)
+    eq = Q.WithEquation(core, GlobeOps(core, a.every), terms, a.tau * core.day, a.every, memory=a.memory * core.day)
+    eq.ops.births(a.depth, a.balanced, a.kin, a.waves, learnt, a.place, a.thin, a.lean)
     fit = fit.with_power(eq, np.r_[np.arange(L), np.arange(L), 0], float(L - 1), None if eq.ops.usual is None else np.r_[np.tile(np.asarray(eq.ops.usual[1])[:L], 2), 1.0])
     starts = np.unique(np.linspace(12, cut - a.horizon - 2, a.starts).astype(int))
     f = pathlib.Path(a.out) / "density.npz"
@@ -348,7 +348,8 @@ def globe(a, say):
         say("the box's equation on the globe:", book)
     known["hyperviscosity"] = ["z:hyper.one", "T:hyper.one"]
     H = a.test_horizon or a.horizon
-    pb = Problem(eq, p, att, starts, np.linspace(cut + 2, n - H - 2, a.test_starts).astype(int), fit, bands, a)
+    first, last = a.test_span or (cut + 2, n - H - 2)
+    pb = Problem(eq, p, att, starts, np.linspace(first, last, a.test_starts).astype(int), fit, bands, a)
     pb.book = book
     return pb, truth, known, gen
 
@@ -405,10 +406,16 @@ def main():
     ap.add_argument("--balanced", action="store_true", help="globe: eddies that die or are born take the temperature and the surface pressure with them that belong to "
                     "their wind (GlobeOps.carry)")
     ap.add_argument("--kin", action="store_true", help="globe: newborn eddies are random mixtures of the living ones of the same wavenumber (GlobeOps.born)")
+    ap.add_argument("--place", type=float, default=0.0, help="globe: more is born where the living eddies are strong, in every equation that is tried (GlobeOps.placed)")
+    ap.add_argument("--thin", type=float, default=0.0, help="globe: scale heights over which the births alike at all scales are alike, 0 for the whole column (GlobeOps.chance)")
+    ap.add_argument("--lean", type=float, default=0.0, help="globe: the share of the births that lean against the living waves (GlobeOps.rephased)")
+    ap.add_argument("--memory", type=float, default=0.0, help="globe: days that the births alike at all scales go on, in every equation that is tried (WithEquation.memory)")
     ap.add_argument("--waves", type=float, help="globe: newborn eddies are the living waves with new phases, alike at latitudes closer than this many degrees (GlobeOps.rephased)")
     ap.add_argument("--pairs", type=int, default=112, help="globe: days whose error is read by every term")
     ap.add_argument("--stop-after-fit", action="store_true")
     ap.add_argument("--only-test", nargs="*", help="no search: test the known equations and these (terms joined by +; hyper.one=0.015+renew.8=0.5 for strengths other than those of the fit)")
+    ap.add_argument("--test-span", type=int, nargs=2, metavar=("FIRST", "LAST"), help="globe: days between which the test begins (the last fifth, which nothing was "
+                    "learnt from, if not given); for a choice that must not see the test, days of the pairs that ``learn_errors.py`` only looked at")
     ap.add_argument("--brief", action="store_true", help="test only the given equations and what was found; with --only-test: only on the days that nothing was learnt from")
     ap.add_argument("--no-flow", action="store_true", help="do not test the flow matching model once more")
     ap.add_argument("--known", nargs="*", help="with --only-test: which of the known equations beside the given one alone (all if not given)")
@@ -546,7 +553,9 @@ def main():
 def variant(eq, options, states):
     """``eq`` as the options after an equation of --only-test say (``z:renew.2=1.2@kin@balanced``): "constant": epsilon held at its mean
     over ``states``; "kin", "balanced", "depth=0.35", "waves=40": how eddies are born on the globe (``GlobeOps``); "grow=0.33": random stresses that the attractor
-    holds back (``WithEquation.settled``)."""
+    holds back (``WithEquation.settled``); "memory=2": the births that are alike at all scales go on for so many days (``WithEquation.memory``);
+    "place=0.3": more is born where the living eddies are strong (``GlobeOps.placed``); "thin=0.5": the births alike at all scales differ from layer to
+    layer (``GlobeOps.chance``)."""
     eq = copy.copy(eq)
     eq.ops = copy.copy(eq.ops)
     for q in options:
@@ -558,6 +567,14 @@ def variant(eq, options, states):
             eq.ops.depth = dict.fromkeys(eq.fields, float(q[6:]))
         elif q.startswith("waves=") and hasattr(eq.ops, "waves"):
             eq.ops.waves = float(q[6:])
+        elif q.startswith("memory="):  # in days
+            eq.memory = float(q[7:]) * eq.model.day
+        elif q.startswith("place=") and hasattr(eq.ops, "place"):
+            eq.ops.place = float(q[6:])
+        elif q.startswith("thin=") and hasattr(eq.ops, "thin"):
+            eq.ops.thin = float(q[5:])
+        elif q.startswith("lean=") and hasattr(eq.ops, "lean"):
+            eq.ops.lean = float(q[5:])
         elif q.startswith("grow="):
             eq = eq.settled(states.x, float(q[5:]))
         else:
@@ -577,7 +594,6 @@ def law_of(text, index, fit):
 def judge_all(pb, truth, gen, laws, a, say):
     """The equations and the flow matching model itself on the starts of the test: against the truth's own path (the energy
     score by scale) and against the truth's attractor."""
-    eq = pb.eq
     final = pb.runner(truth, a.members, a.test_horizon or a.horizon, a.batch, judge=False)
     H, ways = a.test_horizon or a.horizon, {}
     for k, v in laws.items():

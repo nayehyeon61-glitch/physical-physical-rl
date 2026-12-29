@@ -222,9 +222,11 @@ def ours(a, out, say):
 
     def forecasts(model, step):
         """``step(pair, params, key, c)``: all the members from all the dates."""
-        eq = Q.WithEquation(model, GlobeOps(model, a.steps), terms, a.tau * model.day, a.steps)
         of = (found or {}).get("args", {})
-        eq.ops.births(a.depth or of.get("depth", (0.0, 0.0)), a.balanced or bool(of.get("balanced")), a.kin or bool(of.get("kin")), of.get("waves") if a.waves is None else a.waves, learnt)
+        memory = of.get("memory") or 0.0 if a.memory is None else a.memory
+        eq = Q.WithEquation(model, GlobeOps(model, a.steps), terms, a.tau * model.day, a.steps, memory=memory * model.day)
+        eq.ops.births(a.depth or of.get("depth", (0.0, 0.0)), a.balanced or bool(of.get("balanced")), a.kin or bool(of.get("kin")), of.get("waves") if a.waves is None else a.waves, learnt,
+                      of.get("place") if a.place is None else a.place, of.get("thin") if a.thin is None else a.thin, of.get("lean") if a.lean is None else a.lean)
         grow = of.get("grow") if a.grow is None else a.grow
         if grow is not None:
             eq = eq.settled(jax.tree.map(lambda v: v[::5], learnt()[0]), grow)
@@ -314,6 +316,10 @@ def main():
     ap.add_argument("--waves", type=float, help="ours: newborn eddies are the living waves with new phases, alike at latitudes closer than this many degrees (GlobeOps.rephased)")
     ap.add_argument("--new", action="store_true", help="ours: leave out the models whose scores --out holds already")
     ap.add_argument("--members", type=int, default=4)
+    ap.add_argument("--memory", type=float, help="ours: days that the births alike at all scales go on (WithEquation.memory)")
+    ap.add_argument("--place", type=float, help="ours: more is born where the living eddies are strong (GlobeOps.placed)")
+    ap.add_argument("--thin", type=float, help="ours: scale heights over which the births alike at all scales are alike (GlobeOps.chance)")
+    ap.add_argument("--lean", type=float, help="ours: the share of the births that lean against the living waves (GlobeOps.rephased)")
     ap.add_argument("--eps", type=float, default=0.05, help="ours: the size of the start's perturbation, as in the search")
     ap.add_argument("--tau", type=float, default=5.0)
     ap.add_argument("--steps", type=int, default=4, help="ours: the core's time steps that the equation's terms are held for")

@@ -86,6 +86,8 @@ def wanderer(model, p, att: Attractor):
         S = starts.shape[0]
         a = a if a is None else jnp.broadcast_to(a, (S, a.shape[1]))
         x, out = jax.tree.map(lambda s: s[starts], att.states), []
+        if hasattr(model, "wake"):  # what the random parts of an equation remember
+            x = jax.vmap(model.wake)(jax.random.split(jax.random.fold_in(key, 10**7), S), x)
         for t in range(steps):
             key, k = jax.random.split(key)
             x, f, tr = step(x, starts + t, jax.random.split(k, S), a)
