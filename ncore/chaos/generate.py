@@ -23,6 +23,7 @@ import numpy as np
 
 from ncore.chaos import attractor as A
 from ncore.chaos.attractor import Attractor, blocks_of
+from ncore.chaos.spread import spread
 
 
 class Density(NamedTuple):
@@ -63,7 +64,8 @@ def density(model, p, att: Attractor, starts, members: int, horizon: int, key, a
         return track, jax.vmap(lambda v: _distance(v, att.band))(track)
 
     starts = jnp.asarray(starts, jnp.int32)
-    track, half = jax.jit(lambda s, k: jax.lax.map(one, (s, k), batch_size=batch))(starts, jax.random.split(key, starts.shape[0]))
+    each = max(1, batch // jax.local_device_count())
+    track, half = spread(lambda s, k: jax.lax.map(one, (s, k), batch_size=each))(starts, jax.random.split(key, starts.shape[0]))
     return Density(track, jnp.maximum(half, 1e-6), jnp.full(n, -1, jnp.int32).at[starts].set(jnp.arange(starts.shape[0])), starts)
 
 
@@ -72,20 +74,21 @@ def wanderer(model, p, att: Attractor):
     bank's offset), and the tracks ``[S, steps, D]``. ``a``: the action of all the runs, or ``[S, K]`` one for every run."""
     env_like = getattr(model, "needs_prev", False)
 
-    @jax.jit
-    def step(x, i, k, a):
-        def one(x, i, k, a):
-            y = model.step(x, _params(p, att, i), a, k)
-            raw = model.blocks(y, p, None, x) if env_like else model.blocks(y, p, None)
-            return y, {b: raw[b] - (0.0 if att.offset is None else att.offset[b][i + 1]) for b in blocks_of(att)}, model.track(y, p).reshape(-1)
-        return jax.vmap(one, (0, 0, 0, 0 if a is not None and a.ndim == 2 else None))(x, i, jax.random.split(k, i.shape[0]), a)
+    def one(x, i, k, a):
+        y = model.step(x, _params(p, att, i), a, k)
+        raw = model.blocks(y, p, None, x) if env_like else model.blocks(y, p, None)
+        return y, {b: raw[b] - (0.0 if att.offset is None else att.offset[b][i + 1]) for b in blocks_of(att)}, model.track(y, p).reshape(-1)
+
+    step = spread(jax.vmap(one))
 
     def go(starts, steps: int, key, a=None):
-        starts, a = jnp.asarray(starts, jnp.int32), None if a is None else jnp.asarray(a, jnp.float32)
+        starts, a = jnp.asarray(starts, jnp.int32), None if a is None else jnp.atleast_2d(jnp.asarray(a, jnp.float32))
+        S = starts.shape[0]
+        a = a if a is None else jnp.broadcast_to(a, (S, a.shape[1]))
         x, out = jax.tree.map(lambda s: s[starts], att.states), []
         for t in range(steps):
             key, k = jax.random.split(key)
-            x, f, tr = step(x, starts + t, k, a)
+            x, f, tr = step(x, starts + t, jax.random.split(k, S), a)
             out.append(({b: np.asarray(v) for b, v in f.items()}, np.asarray(tr)))
         return {b: np.stack([o[0][b] for o in out], 1) for b in out[0][0]}, np.stack([o[1] for o in out], 1)
 

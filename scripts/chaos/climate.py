@@ -32,6 +32,7 @@ from ncore.chaos import tasks
 from ncore.chaos.attractor import blocks_of
 from ncore.chaos.env import CorrectionEnv
 from ncore.chaos.models.earth import GlobeOps
+from ncore.chaos.spread import spread
 
 
 def read(gen, flat):
@@ -120,7 +121,7 @@ def main():
             y = model.step(s, p._replace(context=att.context[i]), c, k)  # noqa: B023
             return y, gen.flat(air(y)), env._blocks(att, air(y), None, air(s), i + 1)[1]  # noqa: B023
 
-        day = jax.jit(jax.vmap(one))
+        day = spread(jax.vmap(one))
         s = jax.tree.map(lambda v: v[starts], pairs if paired else att.states)
         ema, F, key, reg = {b: att.ema[b][starts] for b in blocks_of(att)}, [], jax.random.key(1), []
         for t in range(T):

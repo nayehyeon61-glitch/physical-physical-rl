@@ -140,6 +140,7 @@ def ours(a, out, say):
     from ncore.chaos.era5 import day_of_year
     from ncore.chaos.models.earth import Earth, EarthParams, GlobeOps, load
     from ncore.chaos.residual import Residual
+    from ncore.chaos.spread import spread
     d = np.load(out / "truth.npz")
     truth, climate, lat, D, H, M = d["truth"], d["climate"], d["lat"], dates(a), a.horizon, a.members
     assert [str(v) for v in D] == d["dates"].tolist(), "the truth was read for other dates"
@@ -240,8 +241,10 @@ def ours(a, out, say):
 
             return jax.lax.scan(go, pair, jnp.arange(H))[1]
 
-        run = jax.jit(lambda c: jax.lax.map(lambda q: one(q, c), (jnp.repeat(jnp.arange(len(D)), M), jax.random.split(jax.random.key(a.seed), len(D) * M)), batch_size=a.batch))
-        return lambda c: np.asarray(run(jnp.asarray(c, jnp.float32))).reshape((len(D), M, H, len(bench.NAMES), 64, 32))
+        N, each = len(D) * M, max(1, a.batch // jax.local_device_count())
+        run = spread(lambda e, k, c: jax.lax.map(lambda q: one(q[:2], q[2]), (e, k, c), batch_size=each))
+        who = jnp.repeat(jnp.arange(len(D)), M), jax.random.split(jax.random.key(a.seed), N)
+        return lambda c: np.asarray(run(*who, jnp.tile(jnp.asarray(c, jnp.float32), (N, 1)))).reshape((len(D), M, H, len(bench.NAMES), 64, 32))
 
     if "law" in a.what:
         run = forecasts(core, lambda eq, s, p, k, c: eq.step(s, p, c, k))

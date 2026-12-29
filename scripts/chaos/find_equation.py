@@ -34,6 +34,7 @@ from ncore.chaos import attractor as A  # noqa: E402
 from ncore.chaos import equation as Q  # noqa: E402
 from ncore.chaos import generate  # noqa: E402
 from ncore.chaos.env import DENSITY, EnsembleEnv, EnvConfig, on_attractor  # noqa: E402
+from ncore.chaos.spread import spread  # noqa: E402
 from ncore.chaos.structure import Scored, search  # noqa: E402
 
 PARTS = ("r_given", "r_inside", "r_change")  # the balances of the given equations, inside the attractor, structures that die and are born
@@ -64,7 +65,8 @@ class Problem:
             _, info, ret = env.rollout(const, c, k, att, i)
             return ret, info
 
-        f = jax.jit(lambda c, k, i: jax.lax.map(one, (c, k, i), batch_size=batch))
+        each = max(1, batch // jax.local_device_count())
+        f = spread(lambda c, k, i: jax.lax.map(one, (c, k, i), batch_size=each))
 
         def run(coeffs, keys, starts):
             """``coeffs [B, K]``, or ``[B, J, K]`` for strengths that change from interval to interval; ``starts [E]``: the returns
@@ -407,7 +409,7 @@ def main():
     ap.add_argument("--pairs", type=int, default=112, help="globe: days whose error is read by every term")
     ap.add_argument("--stop-after-fit", action="store_true")
     ap.add_argument("--only-test", nargs="*", help="no search: test the known equations and these (terms joined by +; hyper.one=0.015+renew.8=0.5 for strengths other than those of the fit)")
-    ap.add_argument("--brief", action="store_true", help="test only the given equations and what was found")
+    ap.add_argument("--brief", action="store_true", help="test only the given equations and what was found; with --only-test: only on the days that nothing was learnt from")
     ap.add_argument("--no-flow", action="store_true", help="do not test the flow matching model once more")
     ap.add_argument("--known", nargs="*", help="with --only-test: which of the known equations beside the given one alone (all if not given)")
     a = ap.parse_args()
@@ -427,6 +429,8 @@ def main():
             say(f"{k:28s} {({short[i]: round(float(c[i]), 4) for i in np.nonzero(c)[0]})}  one step: takes off {np.round(pb.fit.taken(c, pb.bands), 3)}  likelihood {pb.fit.score(c):.3f}")
         res = judge_all(pb, truth, gen, laws, a, say)
         json.dump(dict(args=vars(a), laws={k: v.tolist() for k, v in laws.items()}, terms=names, test=res), open(out / "known.json", "w"), indent=1)
+        if a.brief:
+            return
         run = pb.runner(pb.att, a.members, a.horizon, a.batch)
         starts = np.asarray(pb.learn)[:: max(1, len(pb.learn) // 24)][:24]
         laws = {k: v for k, v in laws.items() if "@" not in k}
@@ -588,7 +592,8 @@ def judge_all(pb, truth, gen, laws, a, say):
     first = next(iter(laws))
     if not a.no_flow:
         env = EnsembleEnv(Wrapped(gen), pb.p, EnvConfig(horizon=H, clip=5.0, centred=a.around == "analysis", **DENSITY), None, a.members)
-        f = jax.jit(lambda k, i: jax.lax.map(lambda q: (lambda tr, info, ret: (ret, info))(*env.rollout(lambda c, o: c, jnp.zeros(gen.n_terms), q[0], truth, q[1])), (k, i), batch_size=a.batch))
+        each = max(1, a.batch // jax.local_device_count())
+        f = spread(lambda k, i: jax.lax.map(lambda q: (lambda tr, info, ret: (ret, info))(*env.rollout(lambda c, o: c, jnp.zeros(gen.n_terms), q[0], truth, q[1])), (k, i), batch_size=each))
         ret, info = f(jax.random.split(jax.random.key(7), len(pb.test)), jnp.asarray(pb.test, jnp.int32))
         res["flow matching model"] = summary(ret, info, res[first]["each"], a.marks, a.members)
     for k, v in res.items():

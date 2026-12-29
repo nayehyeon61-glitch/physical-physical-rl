@@ -86,7 +86,8 @@ def main():
     ap.add_argument("--whole", action="store_true", help="one flow of the global patterns instead of the columns' mean and flow")
     ap.add_argument("--patterns", type=int, default=512, help="of the errors, that the Gaussian's draws are made of; more need more years")
     ap.add_argument("--state-patterns", type=int, default=256, help="of the forecast, that the global regression reads")
-    ap.add_argument("--lam", type=float, default=0.3, help="the penalty of the regression on the state's patterns; less with more pairs")
+    ap.add_argument("--lam", type=float, nargs="+", default=[0.3], help="the penalty of the regression on the state's patterns; of several every variable and "
+                    "wavenumber gets the best")
     ap.add_argument("--recent", type=int, default=0, help="the columns' nets learn from the last so many pairs (0: all)")
     ap.add_argument("--hold", type=float, default=0.15, help="the last share of the pairs that is looked at and not learnt")
     ap.add_argument("--immortal", action="store_true", help="leave out the deaths")

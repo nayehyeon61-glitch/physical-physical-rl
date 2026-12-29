@@ -109,7 +109,7 @@ class Residual:
     keep = less = None  # [D] the share of the forecast's eddies that does not die, and the size of the draws beside it (``let_die``)
 
     # ---- learning
-    def fit(self, x, r, context, key, model=None, patterns: int = 512, state_patterns: int = 256, lam: float = 0.3, hold: float = 0.15, folds: int = 5,
+    def fit(self, x, r, context, key, model=None, patterns: int = 512, state_patterns: int = 256, lam=0.3, hold: float = 0.15, folds: int = 5,
             recent: int | None = None, flow_patterns: int = 48, flow_state: int = 4, steps: int = 3000, check: int = 250, hidden: tuple = (128, 128), weight_decay: float = 1e-2,
             columns: dict | None = None, log=None):
         """``x [n, D]`` the model's forecasts of a step, ``r [n, D]`` = what came less the forecast, ``context [n, 2]``
@@ -144,18 +144,34 @@ class Residual:
 
         patterns, state_patterns = (min(v, last - 4, x.shape[1]) for v in (patterns, state_patterns))
         f32 = lambda q: jnp.asarray(q, jnp.float32)  # noqa: E731
+        group = self.part * (self.wavenumber.max() + 1) + self.wavenumber
         # the part that the forecast's patterns foretell
-        (Vx, sx), (V, s) = axes(anom, state_patterns), axes(rest, patterns)
-        z, a = anom @ Vx.T / sx, rest @ V.T / s  # amplitudes of variance 1 on the learnt pairs
-        W, told = ridge(z[:last], a[:last], lam), np.zeros_like(a)
-        told[last:], fold = z[last:] @ W, np.minimum(np.arange(last) * folds // last, folds - 1)
-        for f in range(folds):  # a learnt pair is foretold without its neighbours in time
-            told[:last][fold == f] = z[:last][fold == f] @ ridge(z[:last][fold != f], a[:last][fold != f], lam)
+        Vx, sx = axes(anom, state_patterns)
+        z = anom @ Vx.T / sx  # amplitudes of variance 1 on the learnt pairs
         alive, anom = anom[last:] + rest[last:], None
-        rest -= (told * s) @ V
+        fold, sums = np.minimum(np.arange(last) * folds // last, folds - 1), lambda i: (z[i].T @ z[i], z[i].T @ rest[i])  # noqa: E731
+        parts = [sums(np.flatnonzero(fold == f)) for f in range(folds)]
+        ZZ, ZR = (sum(v) for v in zip(*parts))
+        of = lambda Z, R, m, q: np.linalg.solve(Z + q * m * np.eye(len(Z)), R)  # noqa: E731
+        lams = tuple(np.atleast_1d(lam))  # of several penalties every variable, layer and wavenumber gets the one that foretells the pairs looked at best
+        off = np.stack([np.bincount(group, ((rest[last:] - z[last:] @ of(ZZ, ZR, last, q)) ** 2).mean(0)) for q in lams])
+        which = off.argmin(0)[group]
+
+        def coefficients(Z, R, m):
+            C = np.empty_like(R)
+            for i, q in enumerate(lams):
+                C[:, which == i] = of(Z, R[:, which == i], m, q)
+            return C
+
+        W = coefficients(ZZ, ZR, last)
+        rest[last:] -= z[last:] @ W
+        for f, (Z, R) in enumerate(parts):  # a learnt pair is foretold without its neighbours in time
+            i = np.flatnonzero(fold == f)
+            rest[i] -= z[i] @ coefficients(ZZ - Z, ZR - R, last - len(i))
         left = rest
-        self.season, self.clim, self.to_z, self.mean = f32(season / w), f32(clim / w), f32((Vx * w).T / sx), f32((W * s) @ V / w)
-        report = dict(pairs=int(n), learnt=int(last), patterns=int(patterns))
+        self.season, self.clim, self.to_z, self.mean = f32(season / w), f32(clim / w), f32((Vx * w).T / sx), f32(W / w)
+        report = dict(pairs=int(n), learnt=int(last), patterns=int(patterns), state_patterns=int(state_patterns),
+                      penalty_by_wavenumber={int(k): round(float(np.mean(np.asarray(lams)[which[self.wavenumber == k]])), 3) for k in np.unique(self.wavenumber)})
         cols, net = None, dict(columns or {}, log=log)
         if model is not None and hasattr(model, "column"):
             k0, key = jax.random.split(key)
@@ -164,7 +180,6 @@ class Residual:
         V, s = axes(left, patterns)
         a = left @ V.T / s
         size = np.sqrt([(a[last:, max(0, k - k // 8):k + k // 8 + 1] ** 2).mean() for k in range(patterns)])  # neighbours in rank share it
-        group = self.part * (self.wavenumber.max() + 1) + self.wavenumber
         out = left[last:] - (a[last:] * s) @ V
         var = np.bincount(group, (out**2).mean(0), minlength=group.max() + 1) / np.maximum(np.bincount(group, minlength=group.max() + 1), 1)
         self.draws, self.read, self.rough = f32((size * s)[:, None] * V / w), f32((V * w).T / (size * s)), f32(np.sqrt(var)[group] / w)
