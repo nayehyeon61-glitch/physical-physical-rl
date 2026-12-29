@@ -34,7 +34,7 @@ from ncore.chaos import attractor as A  # noqa: E402
 from ncore.chaos import equation as Q  # noqa: E402
 from ncore.chaos import generate  # noqa: E402
 from ncore.chaos.env import DENSITY, EnsembleEnv, EnvConfig, on_attractor  # noqa: E402
-from ncore.chaos.spread import spread  # noqa: E402
+from ncore.chaos.spread import parts, spread  # noqa: E402
 from ncore.chaos.structure import Scored, search  # noqa: E402
 
 PARTS = ("r_given", "r_inside", "r_change")  # the balances of the given equations, inside the attractor, structures that die and are born
