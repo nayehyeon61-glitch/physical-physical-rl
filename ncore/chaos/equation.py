@@ -30,6 +30,7 @@ whose correction terms are the vocabulary and whose action is the vector of coef
 """
 from __future__ import annotations
 
+import copy
 from typing import Any, NamedTuple
 
 import jax
@@ -288,6 +289,13 @@ class Fit:
             self.moments.append(dict(A=A, b=np.stack([self._by(v * rp) for v in d]), e=self._by(rp**2), t=self._by(xp * rp), T=np.stack([self._by(xp * v) for v in d]),
                                      x=self._by(xp**2)))
         self.order = np.concatenate([self.det, self.ran])  # the rows of the moments as terms
+        self._reach()
+
+    def _reach(self):
+        """Leaves out the wavenumbers that no noise can reach: the given equations' own filter at the end of the resolved scales
+        clears them within a step (the last three of T21), whatever a term puts there."""
+        if len(self.V):
+            self.skip = self.skip | (self.V.max(0) < 1e-2 * self.moments[0]["e"])
 
     def save(self, path):
         np.savez(path, names=np.array(self.eq.term_names), order=self.order, **{k: getattr(self, k) for k in self.KEEP},
@@ -303,6 +311,32 @@ class Fit:
         new.G = int(new.group.max()) + 1
         new.skip = np.zeros(new.G, bool) if new.skip is None else new.skip
         new.moments = [{k.split(".")[1]: f[k] for k in f.files if k.startswith(f"m{i}.")} for i in (0, 1)]
+        new._reach()
+        return new
+
+    def with_power(self, eq, wave, k_c: float, floor: float = 1e-2):
+        """The same readings for a runner ``eq`` whose vocabulary has renewals with powers p that this one lacks. A renewal's
+        rate is R_k (k / k_c)^p, so to first order what it does and the noise it makes are, wavenumber by wavenumber, those of
+        the renewal with the next lower power q that was read, times (k / k_c)^(p - q). ``wave [G]``: the wavenumber of every group."""
+        old, new = {n: i for i, n in enumerate(self.eq.term_names)}, copy.copy(self)
+        rows = {int(k): i for i, k in enumerate(self.order)}
+        x, nd = np.clip(np.asarray(wave, float) / k_c, 0.0, 1.0), len(self.det)
+        det, ran = np.nonzero(~eq.random)[0], np.nonzero(eq.random)[0]
+        take, times = [], []
+        for k in np.concatenate([det, ran]):
+            n = eq.term_names[k]
+            if n not in old:
+                head, p = n.rsplit(".", 1)
+                q = max(int(o.rsplit(".", 1)[1]) for o in old if o.startswith(head + ".") and int(o.rsplit(".", 1)[1]) < int(p))
+                take.append(rows[old[f"{head}.{q}"]])
+                times.append(x ** (int(p) - q))
+            else:
+                take.append(rows[old[n]])
+                times.append(np.ones(self.G))
+        take, times = np.array(take), np.stack(times)
+        new.eq, new.det, new.ran, new.order = eq, det, ran, np.concatenate([det, ran])
+        new.V = self.V[take[len(det):] - nd] * times[len(det):]
+        new.moments = [dict(m, A=m["A"][np.ix_(take, take)] * times[:, None] * times[None], b=m["b"][take] * times, T=m["T"][take] * times) for m in self.moments]
         return new
 
     def _by(self, v):
@@ -313,6 +347,29 @@ class Fit:
         """``[G]`` the error's energy that is left with the deterministic coefficients ``c`` (of all rows; a renewal's row has its ``s``)."""
         m = self.moments[which]
         return np.maximum(m["e"] - 2.0 * c @ m["b"] + np.einsum("a,abg,b->g", c, m["A"], c), 1e-30)
+
+    def _noise(self, c, det, ran, use):
+        """The variances ``s`` of the noise terms ``ran`` with which the pairs are most likely, the coefficients of ``det`` held. A
+        renewal also forgets, so the error that its noise has to explain is itself a function of s: L(s) = l0 + s l1 + s A s.
+        Left out of the likelihood (s from L, L from s, by turns) that runs away where the forgetting takes more from
+        the forecast than from its error, as on the globe."""
+        from scipy.optimize import minimize
+        m, V = self.moments[0], self.V[[r - len(self.det) for r in ran]][:, use]
+        cd, A = c[det], m["A"][:, :, use]
+        l0 = m["e"][use] - 2.0 * cd @ m["b"][det][:, use] + np.einsum("a,abg,b->g", cd, A[np.ix_(det, det)], cd)
+        l1 = -2.0 * m["b"][ran][:, use] + 2.0 * np.einsum("rbg,b->rg", A[np.ix_(ran, det)], cd)
+        A = A[np.ix_(ran, ran)]
+
+        def f(u):
+            s = np.exp(u)
+            v, As = np.maximum(s @ V, 1e-300), np.einsum("abg,b->ag", A, s)
+            L = np.maximum(l0 + s @ (l1 + As), 1e-30)
+            return (np.log(v) + L / v).mean(), ((V / v + (l1 + 2.0 * As) / v - L * V / v**2).mean(1)) * s
+
+        first = np.log(np.clip(variances(V, np.maximum(l0, 1e-30)), 1e-8, 1e2))
+        best = min((minimize(f, first + d, jac=True, method="L-BFGS-B", bounds=[(-20.0, 6.0)] * len(ran)) for d in (0.0, -2.0)), key=lambda q: q.fun)
+        s = np.exp(best.x)
+        return np.where(s * V.sum(1) > 1e-5 * l0.sum(), s, 0.0)
 
     def strengths(self, structure, transfer: float = 0.3, rounds: int = 4):
         """The coefficients of all terms ``[K]`` for the terms in ``structure`` (their indices). ``transfer``: the weight of
@@ -333,11 +390,7 @@ class Fit:
                 N = N + self.lam * np.diag(np.diag(N))
                 c[det] = np.linalg.solve(N, rest @ wg + transfer * (m["T"][det] * wt) @ t)
             if ran:
-                c[ran] = s
-                L = self.left(c, s)
-                V = self.V[[r - len(self.det) for r in ran]]
-                s = variances(V[:, use], L[use])
-                c[ran] = s
+                c[ran] = s = self._noise(c, det, ran, use)
         out = np.zeros(self.eq.n_terms)
         out[self.order] = c
         out[self.ran] = np.sqrt(np.maximum(out[self.ran], 0.0))  # a noise is told by its size, not by its variance

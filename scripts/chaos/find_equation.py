@@ -33,7 +33,7 @@ from ncore.chaos import generate  # noqa: E402
 from ncore.chaos.env import DENSITY, EnsembleEnv, EnvConfig  # noqa: E402
 from ncore.chaos.structure import Scored, search  # noqa: E402
 
-PARTS = ("r_energy", "r_geometry", "r_time")
+PARTS = ("r_given", "r_inside", "r_change")  # the balances of the given equations, inside the attractor, structures that die and are born
 READ = ("r_track", "r_energy", "r_cycle", "r_scale", "r_geometry", "r_wave", "r_entropy")
 
 
@@ -44,10 +44,16 @@ class Problem:
     def __init__(self, eq, p, att, learn, test, fit, bands, a):
         self.eq, self.p, self.att, self.learn, self.test, self.fit, self.bands, self.a = eq, p, att, learn, test, fit, bands, a
 
-    def runner(self, att, members, horizon, batch):
-        cfg = EnvConfig(horizon=horizon, clip=5.0, **DENSITY)
+    def runner(self, att, members, horizon, batch, judge=True):
+        """``judge``: with the reward in intervals of time (against the generated attractor); without: the return of the test."""
+        marks = tuple(m for m in self.a.marks if m < horizon) or (0,)
+        cfg = EnvConfig(horizon=horizon, clip=5.0, marks=marks if judge else (), **DENSITY)
         env = EnsembleEnv(self.eq, self.p, cfg, None, members)
-        const = lambda c, o: c  # noqa: E731
+        J, T, ctx = len(marks), att.growth.shape[0] - 1, 0 if att.context is None else att.context.shape[-1]
+        which = jnp.asarray(np.searchsorted(marks, np.arange(T + 1), side="right") - 1)
+
+        def const(c, o):  # the strengths of the interval in which the next step lies; the last ones go on in a longer test
+            return c[jnp.minimum(which[jnp.round(o[-1 - ctx] * T).astype(jnp.int32)], c.shape[0] - 1)]
 
         def one(q):
             c, k, i = q
@@ -57,7 +63,11 @@ class Problem:
         f = jax.jit(lambda c, k, i: jax.lax.map(one, (c, k, i), batch_size=batch))
 
         def run(coeffs, keys, starts):
-            """``coeffs [B, K]``, ``starts [E]``: the returns ``[B, E]`` and the per-step numbers ``{name: [B, E, H, ..]}``."""
+            """``coeffs [B, K]``, or ``[B, J, K]`` for strengths that change from interval to interval; ``starts [E]``: the returns
+            ``[B, E]`` and the per-step numbers ``{name: [B, E, H, ..]}``."""
+            coeffs = np.asarray(coeffs)
+            if coeffs.ndim == 2:
+                coeffs = np.repeat(coeffs[:, None], J, 1)
             B, E = len(coeffs), len(starts)
             c = jnp.repeat(jnp.asarray(coeffs, jnp.float32), E, 0)
             again = jnp.tile(jnp.arange(E), B)
@@ -91,20 +101,80 @@ def tune(run, fit_c, learn, rng, a, seed, say=None):
     return c
 
 
+def march(run, coeff, chaos, learn, rng, a, seed, split=True, say=None):
+    """epsilon(t): a factor for every interval of time and every one of the chaos terms (the mask ``chaos [K]``), so that the
+    equation may change with time not in its strength alone but also in which term carries it. ``[J, K]`` strengths out.
+
+    The cross-entropy method over the factors. With ``split`` every factor is judged by the reward of its own interval and
+    of the later ones, each half as heavy as the one before it: what an interval did cannot be seen in the reward of the
+    intervals before it, which is noise to it. Without: all of them by the return of the whole episode."""
+    marks = [m for m in a.marks if m < a.horizon]
+    J, ic = len(marks), np.nonzero(chaos)[0]
+    mu, sd = np.zeros((J, len(ic))), np.full((J, len(ic)), a.sigma)
+    part = np.searchsorted(marks, np.arange(a.horizon), side="right") - 1
+    heavy = np.array([[0.5 ** (i - j) if i >= j else 0.0 for i in range(J)] for j in range(J)]) if split else np.ones((J, J))
+    path = []
+    for g in range(a.march):
+        x = mu + sd * rng.normal(size=(a.population,) + mu.shape)
+        x[0] = mu
+        c = np.repeat(np.tile(coeff, (a.population, 1))[:, None], J, 1)
+        c[..., ic] *= np.exp(np.clip(x, -2.5, 2.5))
+        starts = rng.choice(learn, a.episodes, replace=False)
+        ret, info = run(c, jax.random.split(jax.random.key(5000 * seed + g), a.episodes), starts)
+        by = np.stack([info["reward"][:, :, part == j].sum(2).mean(1) for j in range(J)], 1)  # [P, J]
+        credit = by @ heavy.T
+        n = a.population // 3
+        w = np.log(n + 0.5) - np.log(np.arange(1, n + 1))
+        w /= w.sum()
+        for j in range(J):
+            best = x[np.argsort(-credit[:, j])[:n], j]
+            old, mu[j] = mu[j].copy(), w @ best
+            sd[j] = np.sqrt(w @ (best - old) ** 2 + (0.1 * a.sigma) ** 2)
+        path.append(mu.copy())
+        if say is not None:
+            say(f"  epsilon(t) {'by interval' if split else 'by the whole return'} {g}: return {ret.mean(1)[0]:.3f} best {ret.mean(1).max():.3f} factors {np.exp(mu).round(2).T.tolist()}")
+    c = np.repeat(coeff[None], J, 0)
+    c[:, ic] *= np.exp(np.clip(mu, -2.5, 2.5))
+    return c, np.array(path)
+
+
+def summary(ret, info, first, marks, members):
+    """What is written down of one equation's runs on the starts of the test: ``ret [E]``, ``info {name: [E, H, ..]}`` and the
+    returns ``first [E]`` of the given equations alone on the same starts with the same noise."""
+    ret, info = np.asarray(ret), {k: np.asarray(v) for k, v in info.items()}
+    H, d = info["w"].shape[1], ret - np.asarray(first)
+    spread, err = (np.sqrt((info[k] ** 2).mean(0)) for k in ("spread_b", "mean_err_b"))
+    return dict(ret=float(ret.mean()), gain=float(d.mean()), gain_se=float(d.std(ddof=1) / np.sqrt(len(d))), alive=float(info["alive"][:, -1].mean()),
+                score=info["score_b"].mean((0, 1)).round(4).tolist(), score_end=info["score_b"][:, -1].mean(0).round(4).tolist(),
+                spread_over_error=(spread * np.sqrt(1 + 1 / members) / np.maximum(err, 1e-9))[[0, H // 2, H - 1]].round(2).tolist(),
+                dying=rates(info["spread_b"], marks, H), by_step=info["score_b"].mean(0).round(4).tolist(),
+                each=ret.round(3).tolist(), score_each=info["score_b"].mean(1).round(5).tolist(), **{k: round(float(info[k].mean()), 3) for k in READ if k in info})
+
+
 def table(run, laws, starts, a, members, seed=7):
     """Every equation on the same starts with the same noise: return, its gain over the first, scores by scale, parts."""
     names = list(laws)
-    ret, info = run(np.stack([laws[n] for n in names]), jax.random.split(jax.random.key(seed), len(starts)), starts)
-    out = {}
-    for i, n in enumerate(names):
-        d = ret[i] - ret[0]
-        spread, err = (np.sqrt((info[k][i] ** 2).mean(0)) for k in ("spread_b", "mean_err_b"))
-        H = ret.shape and info["w"].shape[2]
-        out[n] = dict(ret=float(ret[i].mean()), gain=float(d.mean()), gain_se=float(d.std(ddof=1) / np.sqrt(len(d))), alive=float(info["alive"][i][:, -1].mean()),
-                      score=info["score_b"][i].mean((0, 1)).round(4).tolist(), score_end=info["score_b"][i][:, -1].mean(0).round(4).tolist(),
-                      spread_over_error=(spread * np.sqrt(1 + 1 / members) / np.maximum(err, 1e-9))[[0, H // 2, H - 1]].round(2).tolist(),
-                      each=ret[i].round(3).tolist(), **{k: round(float(info[k][i].mean()), 3) for k in READ if k in info})
-    return out
+    J = max(np.asarray(laws[n]).shape[0] if np.ndim(laws[n]) == 2 else 1 for n in names)
+    ret, info = run(np.stack([laws[n] if np.ndim(laws[n]) == 2 else np.repeat(np.asarray(laws[n])[None], J, 0) for n in names]) if J > 1 else np.stack([laws[n] for n in names]),
+                    jax.random.split(jax.random.key(seed), len(starts)), starts)
+    return {n: summary(ret[i], {k: v[i] for k, v in info.items()}, ret[0], a.marks, members) for i, n in enumerate(names)}
+
+
+def versus(res, one, other):
+    """The energy score of ``one`` beside that of ``other`` by scale, start by start, in per cent of the other's (less is better),
+    with the standard error: the yardstick that says whether a change is kept."""
+    u, v = np.array(res[one]["score_each"]), np.array(res[other]["score_each"])
+    d, m = u - v, v.mean(0)
+    return (100 * d.mean(0) / m).round(1).tolist(), (100 * d.std(0, ddof=1) / np.sqrt(len(d)) / m).round(1).tolist()
+
+
+def rates(spread_b, marks, horizon):
+    """How fast structures die and are born, from interval to interval: the rate a of Lorenz's law dE/dt = a E (1 - E) per step
+    and scale, with E the distance of two members in units of two unrelated states. ``spread_b [starts, H, B]``. The first
+    interval begins at the first step: what comes before it is the size of the start's perturbation."""
+    E = np.clip(np.sqrt(2.0 * (np.asarray(spread_b, np.float64) ** 2).mean(0)), 1e-4, 0.97)
+    L, edge = np.log(E / (1.0 - E)), [1] + [m for m in marks if 1 < m < horizon] + [horizon]
+    return dict(edges=edge, rate=[((L[v - 1] - L[u - 1]) / (v - u)).round(3).tolist() for u, v in zip(edge, edge[1:])], distance=E.round(3).tolist())
 
 
 def weakest(res: dict, w=(0.35, 0.30, 0.35)) -> list:
@@ -155,6 +225,7 @@ def box(a, say):
 
 # the globe's vocabulary: what a run of a day per term and pair can pay for
 GLOBE = ("grad2", "visc.strain", "visc.fast[s]", "hyper.one", "adv[ff]", "adv[fs]", "adv[sf]", "fric[m]", "fric[e]", "fric[f]", "renew.0", "renew.2", "renew.4", "kick.strain")
+FOLLOW = ("renew.8",)  # read from the renewal with the next lower power (``Fit.with_power``)
 
 
 def globe(a, say):
@@ -171,7 +242,8 @@ def globe(a, say):
     n = len(truth.track)
     cut = int(a.share * n)
     say(f"ERA5: {n} days, {cut} of them to learn from")
-    terms = tuple(v for v in Q.vocabulary(("z", "T"), second=False) if v.name[2:] in GLOBE and v.name != "T:fric[m]")
+    pick = lambda names: tuple(v for v in Q.vocabulary(("z", "T"), second=False) if v.name[2:] in names and v.name != "T:fric[m]")  # noqa: E731
+    terms = pick(GLOBE)
     eq = Q.WithEquation(core, GlobeOps(core, a.every), terms, a.tau * core.day, a.every)
     pairs = eq.pairs(truth.states, core.day)
     # the numbers of a state by variable and total wavenumber; divergence and surface pressure follow the other two
@@ -190,6 +262,9 @@ def globe(a, say):
     say("errors of one step read by every term")
     if a.stop_after_fit:
         sys.exit()
+    terms = pick(GLOBE + FOLLOW)
+    eq = Q.WithEquation(core, GlobeOps(core, a.every), terms, a.tau * core.day, a.every)
+    fit = fit.with_power(eq, np.r_[np.arange(L), np.arange(L), 0], float(L - 1))
     starts = np.unique(np.linspace(12, cut - a.horizon - 2, a.starts).astype(int))
     f = pathlib.Path(a.out) / "density.npz"
     if f.exists():
@@ -204,16 +279,19 @@ def globe(a, say):
     feats = {k[2:]: np.swapaxes(w[k], 0, 1) for k in w.files if k.startswith("f_")}
     truth = truth._replace(states=pairs)
     att = generate.generated(truth, dens, feats, w["starts"], skip=30)
-    known = {"nothing": []}
-    if a.stage1:  # what the box has found, for both fields of the globe
+    known, book = {"nothing": []}, {}
+    if a.stage1:  # what the box has found, for both fields of the globe: its terms with strengths read here, and as it stands
         found = json.load(open(a.stage1))
         names = {v.name for v in terms}
-        both = [f"{q}:{x}" for q in ("z", "T") for x in found["structure"]]
-        known["the box's equation"] = [x for x in both if x in names]
-        say("the box's equation on the globe:", known["the box's equation"])
-    for k in ("hyper.one", "renew.2"):
-        known[k] = [f"z:{k}", f"T:{k}"]
-    return Problem(eq, p, att, starts, np.linspace(cut + 2, n - a.horizon - 2, a.test_starts).astype(int), fit, bands, a), truth, known, gen
+        c1 = dict(zip([q.split(":", 1)[1] for q in found["terms"]], found["strengths"]))
+        known["the box's terms"] = [f"{q}:{x}" for q in ("z", "T") for x in found["structure"] if f"{q}:{x}" in names]
+        book["the box's equation as it is"] = {x: c1[x.split(":", 1)[1]] for x in known["the box's terms"]}
+        say("the box's equation on the globe:", book)
+    known["hyperviscosity"] = ["z:hyper.one", "T:hyper.one"]
+    H = a.test_horizon or a.horizon
+    pb = Problem(eq, p, att, starts, np.linspace(cut + 2, n - H - 2, a.test_starts).astype(int), fit, bands, a)
+    pb.book = book
+    return pb, truth, known, gen
 
 
 def main():
@@ -243,6 +321,11 @@ def main():
     ap.add_argument("--tune", type=int, default=6)
     ap.add_argument("--sigma", type=float, default=0.4)
     ap.add_argument("--finalists", type=int, default=3)
+    ap.add_argument("--marks", type=int, nargs="*", default=None, help="the steps at which the intervals of time begin (box: 0 3 6 9, globe: 0 1 2 4 7)")
+    ap.add_argument("--march", type=int, default=4, help="generations for epsilon(t), the factor of the chaos terms in every interval")
+    ap.add_argument("--structure", nargs="*", help="no search: these equations are the finalists (terms joined by +)")
+    ap.add_argument("--begin", nargs="*", default=[], help="equations that are scored before the search, beside the known ones")
+    ap.add_argument("--compare", action="store_true", help="learn epsilon(t) also by the return of the whole episode, to see what the intervals are worth")
     ap.add_argument("--test-starts", type=int, default=48)
     ap.add_argument("--batch", type=int, default=32)
     ap.add_argument("--seed", type=int, default=0)
@@ -253,6 +336,7 @@ def main():
     ap.add_argument("--stop-after-fit", action="store_true")
     ap.add_argument("--only-test", nargs="*", help="no search: test the known equations and these (terms joined by +)")
     a = ap.parse_args()
+    a.marks = tuple(a.marks if a.marks is not None else {"box": (0, 3, 6, 9), "globe": (0, 1, 2, 4, 7)}[a.where])
     out, t0 = pathlib.Path(a.out), time.time()
     out.mkdir(parents=True, exist_ok=True)
     say = lambda *v: print(f"{time.time() - t0:6.0f}s", *v, flush=True)  # noqa: E731
@@ -289,9 +373,13 @@ def main():
         ret = np.where(np.isfinite(ret), ret, 0.0).mean(1)
         return ret - a.penalty * np.array([len(s) for s in structs]), ret, parts, c
 
-    archive, flow, history = search(score, eq.n_terms, jax.random.key(a.seed), rounds=a.rounds, children=a.children, max_len=a.max_terms, names=short, log=say,
-                                    begin=[tuple(sorted(index[x] for x in v)) for v in known.values() if v])
-    top = sorted(archive, key=lambda s: -archive[s].score)[: a.finalists]
+    begin = [tuple(sorted(index[x] for x in v)) for v in list(known.values()) + [q.split("+") for q in a.begin] if v]
+    if a.structure:
+        asked = [tuple(sorted(index[x] for x in q.split("+"))) for q in a.structure]
+        begin = sorted(set(begin + asked))
+    archive, flow, history = search(score, eq.n_terms, jax.random.key(a.seed), rounds=0 if a.structure else a.rounds, children=a.children, max_len=a.max_terms, names=short, log=say,
+                                    begin=begin)
+    top = asked if a.structure else sorted(archive, key=lambda s: -archive[s].score)[: a.finalists]
     say("best structures:", *[f"\n        {archive[s].score:.3f} (return {archive[s].ret:.3f})  {[short[i] for i in s]}" for s in sorted(archive, key=lambda s: -archive[s].score)[:8]])
     found = {}
     for j, s in enumerate(top):
@@ -305,6 +393,11 @@ def main():
     say("the equation:", {short[i]: round(float(coeff[i]), 4) for i in best})
     text = "dx/dt = P(x) " + " ".join(eq.terms[i].text.format(c=f"{coeff[i]:.3g}") for i in best)
     say(text)
+    # ---- epsilon(t): the strength of the terms that let structures die and be born, interval by interval
+    chaos, in_time, paths = eq.random & (coeff != 0), {}, {}
+    if chaos.any() and len(a.marks) > 1 and a.march:
+        for split in ((True, False) if a.compare else (True,)):
+            in_time[split], paths[split] = march(run, coeff, chaos, pb.learn, np.random.default_rng(a.seed + 1), a, 77, split, say)
     # ---- the test: starts that nothing was learnt from, against the truth itself
     laws = {k: (pb.fit.strengths([index[x] for x in v]) if v else np.zeros(eq.n_terms)) for k, v in known.items()}
     offline = max(archive, key=lambda s: pb.fit.score(archive[s].strengths) if s else -1e9)
@@ -314,11 +407,15 @@ def main():
     quiet = coeff.copy()
     quiet[eq.random] = 0.0
     laws["found, without its noise"] = quiet
+    for split, c in in_time.items():
+        laws["found, epsilon(t) by interval" if split else "found, epsilon(t) by the return"] = c
     for k, v in pb.book.items():
         laws[k] = np.zeros(eq.n_terms)
-        laws[k][[index[x] for x in v]] = list(v.values())
+        laws[k][[index[x if x in index else x.split(":", 1)[-1]] for x in v]] = list(v.values())
     res = judge_all(pb, truth, gen, laws, a, say)
     json.dump(dict(args=vars(a), terms=names, structure=[short[i] for i in best], strengths=coeff.tolist(), text=text, test=res, offline=[short[i] for i in offline],
+                   epsilon={("by interval" if k else "by the return"): dict(marks=[m for m in a.marks if m < a.horizon], factor={short[i]: (v[:, i] / coeff[i]).tolist() for i in np.nonzero(chaos)[0]},
+                                                                            path=np.exp(paths[k]).tolist()) for k, v in in_time.items()},
                    one_step=dict(found=pb.fit.taken(coeff, pb.bands), score=pb.fit.score(coeff)), history=history,
                    archive=[dict(structure=[short[i] for i in s], score=v.score, ret=v.ret, strengths={short[i]: float(v.strengths[i]) for i in s}, one_step=pb.fit.score(v.strengths) if s else None)
                             for s, v in archive.items()]), open(out / "equation.json", "w"), indent=1)
@@ -328,21 +425,20 @@ def judge_all(pb, truth, gen, laws, a, say):
     """The equations and the flow matching model itself on the starts of the test: against the truth's own path (the energy
     score by scale) and against the truth's attractor."""
     eq = pb.eq
-    final = pb.runner(truth, a.members, a.test_horizon or a.horizon, a.batch)
+    final = pb.runner(truth, a.members, a.test_horizon or a.horizon, a.batch, judge=False)
     res = table(final, laws, pb.test, a, a.members)
     H = a.test_horizon or a.horizon
     env = EnsembleEnv(Wrapped(gen), pb.p, EnvConfig(horizon=H, clip=5.0, **DENSITY), None, a.members)
     f = jax.jit(lambda k, i: jax.lax.map(lambda q: (lambda tr, info, ret: (ret, info))(*env.rollout(lambda c, o: c, jnp.zeros(gen.n_terms), q[0], truth, q[1])), (k, i), batch_size=a.batch))
     ret, info = f(jax.random.split(jax.random.key(7), len(pb.test)), jnp.asarray(pb.test, jnp.int32))
     first = next(iter(laws))
-    d = np.asarray(ret) - np.asarray(res[first]["each"])
-    spread, err = (np.sqrt((np.asarray(info[k]) ** 2).mean(0)) for k in ("spread_b", "mean_err_b"))
-    res["flow matching model"] = dict(ret=float(ret.mean()), gain=float(d.mean()), gain_se=float(d.std(ddof=1) / np.sqrt(len(d))), alive=float(np.asarray(info["alive"])[:, -1].mean()),
-                                      score=np.asarray(info["score_b"]).mean((0, 1)).round(4).tolist(), score_end=np.asarray(info["score_b"])[:, -1].mean(0).round(4).tolist(),
-                                      spread_over_error=(spread * np.sqrt(1 + 1 / a.members) / np.maximum(err, 1e-9))[[0, H // 2, H - 1]].round(2).tolist(), each=np.asarray(ret).round(3).tolist(),
-                                      **{k: round(float(np.asarray(info[k]).mean()), 3) for k in READ if k in info})
+    res["flow matching model"] = summary(ret, info, res[first]["each"], a.marks, a.members)
     for k, v in res.items():
-        say(f"{k:28s} return {v['ret']:.3f}  gain {v['gain']:+.3f} +- {v['gain_se']:.3f}  score {v['score']}  spread/error {v['spread_over_error']}  weakest {weakest(v)[:2]}")
+        say(f"{k:32s} return {v['ret']:.3f}  gain {v['gain']:+.3f} +- {v['gain_se']:.3f}  score {np.round(v['score'], 3).tolist()}  spread/error {np.round(v['spread_over_error'], 2).tolist()}  weakest {weakest(v)[:2]}")
+        say(f"{'':32s} structures die and are born at the rate {v['dying']['rate']} per step between the leads {v['dying']['edges']}")
+    for k in res:
+        if k != first:
+            say(f"{k:32s} score beside the given equations alone, per cent by scale {versus(res, k, first)}" + (f"  beside what was found {versus(res, k, 'found')}" if "found" in res and k != "found" else ""))
     return res
 
 

@@ -93,6 +93,12 @@ def search(score_fn, n_terms: int, key, rounds: int = 8, children: int = 32, par
         random = rng.random(children) < (1.0 if r == 0 else explore)
         kids = [_random_edit(rng, p, n_terms, max_len) if rnd else c for p, c, rnd in zip(ps, kids, random)]
         new = sorted(set(kids) - set(archive))
+        for _ in range(20 * children):  # the batch is paid for in any case: what the policy leaves empty goes to random edits of the best
+            if len(new) == children:
+                break
+            c = _random_edit(rng, top[int(rng.integers(len(top)))], n_terms, max_len)
+            if c not in archive and c not in new:
+                new.append(c)
         if new:
             pad = new + [()] * (children - len(new))  # a fixed batch, so that the scorer is compiled once
             archive.update({s: v for s, v in evaluate(pad, k1).items() if s in new})

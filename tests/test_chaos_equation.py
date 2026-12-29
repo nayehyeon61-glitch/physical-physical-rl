@@ -95,3 +95,37 @@ def test_the_generated_density_rewards_its_own_kind(box):
     run = jax.jit(jax.vmap(lambda c, i: env.rollout(lambda q, o: q, c, jax.random.key(6), gen, i)[1]["r_track"].mean(), (None, 0)))
     own, none = (float(run(c, jnp.asarray([20, 60, 100, 140])).mean()) for c in (noisy, jnp.zeros(eq.n_terms)))
     assert own > 0.85 and own > none + 0.1
+
+
+def test_a_renewal_with_another_power_follows_from_the_one_that_was_read(box):
+    m, eq, states = box
+    pairs = jax.tree.map(lambda v: v[20::8], eq.pairs(states, m.step_time))
+    nxt = states[21::8][: pairs.x.shape[0]]
+    pairs = jax.tree.map(lambda v: v[: nxt.shape[0]], pairs)
+    part = lambda *names: Q.WithEquation(m, eq.ops, [t for t in eq.terms if t.name in names], eq.tau, eq.every)  # noqa: E731
+    both, one = part("z:hyper.one", "z:renew.2", "z:renew.4"), part("z:hyper.one", "z:renew.2")
+    direct = Q.Fit(both, pairs, nxt, P, jax.random.key(7))
+    follow = Q.Fit(one, pairs, nxt, P, jax.random.key(7)).with_power(both, np.arange(direct.G), eq.ops.k_c)
+    assert follow.eq is both and list(follow.order) == list(direct.order)
+    high = np.arange(direct.G) >= 5
+    assert np.allclose(follow.V[1][high] / direct.V[1][high], 1.0, atol=0.35)
+
+
+def test_the_reward_of_an_interval_asks_for_the_rate_of_dying_and_being_born(box):
+    m, eq, states = box
+    apart = np.tile(np.exp(0.2 * np.arange(41))[:, None] * 1e-3, (1, m.shell.max() + 1))
+    att = A.sized(local_bank(m, np.asarray(states), apart, 1, 6))._replace(states=eq.pairs(states, m.step_time))
+    noisy = law(eq, renew_0=0.4, hyper_one=0.01)
+    starts = jnp.asarray([20, 60, 100, 140])
+    gen = generate.generated(att, generate.density(eq, P, att, starts, 12, 6, jax.random.key(5), a=noisy))
+    env = EnsembleEnv(eq, P, EnvConfig(horizon=6, clip=5.0, marks=(0, 3), **DENSITY), None, 6)
+    assert env._begins().tolist() == [0, 0, 0, 0, 3, 3, 3]
+    at = lambda c, o: c[(jnp.round(o[-1] * (gen.growth.shape[0] - 1)) >= 3).astype(int)]  # noqa: E731  the strengths of two intervals
+    run = jax.jit(jax.vmap(lambda c, i: env.rollout(at, c, jax.random.key(6), gen, i)[1], (None, 0)))
+    zero = jnp.zeros(eq.n_terms)
+    own, none, late = (run(jnp.stack(c), starts) for c in ((noisy, noisy), (zero, zero), (zero, noisy)))
+    assert np.allclose(own["reward"], (own["r_given"] + own["r_inside"] + own["r_change"]) / 3, atol=1e-5)
+    change = lambda i: np.asarray(i["r_change"]).mean(0)  # noqa: E731
+    assert change(own)[:3].mean() > change(none)[:3].mean() + 0.1
+    # what changes in the second interval alone is seen in the second interval alone
+    assert np.allclose(change(late)[:3], change(none)[:3], atol=1e-5) and not np.allclose(change(late)[3:], change(none)[3:], atol=1e-3)

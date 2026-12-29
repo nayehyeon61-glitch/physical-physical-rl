@@ -48,6 +48,7 @@ from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from ncore.chaos import attractor as A
 from ncore.chaos.attractor import Attractor, blocks_of
@@ -70,6 +71,10 @@ class EnvConfig(NamedTuple):
     last: float = 1.0
     even: bool = True  # against a density every scale counts alike. Weighed with their energy the largest scale of the box has 95 %,
     #                    and an equation that is wrong about its turbulence loses nothing
+    marks: tuple = ()  # the leads at which the intervals of time begin, as (0, 3, 6, 9): the reward is then given interval by interval in
+    #                    three equal parts: the balances of the given equations, the region of the attractor at that time, and how
+    #                    fast structures die and are born in the interval (``EnsembleEnv._change``)
+    change: float = 0.5  # the rate of dying and being born may miss the attractor's by this share of it for half of the reward
     agree: float = 0.5  # against a density (``Attractor.density``): the excess of the score, in units of the perfect one, that halves the reward
     clip: float = 0.0  # > 0: a step's features enter the running mean within this many spreads of the truth's (one bad
     #                    day, as the shock of a start from an analysis, must not blot out a week); 0: as they are
@@ -245,6 +250,7 @@ class EnsState(NamedTuple):
     sig: jnp.ndarray  # [M, 2]
     alive: jnp.ndarray
     key: Any  # of the model's noise
+    mark: Any = None  # [B] the members' distance (``_apart_b``) at the beginning of the interval
 
 
 class EnsembleEnv(CorrectionEnv):
@@ -267,7 +273,11 @@ class EnsembleEnv(CorrectionEnv):
         ema = {b: jnp.tile(att.ema[b][i0], (M, 1)) for b in blocks_of(att)}
         t = jnp.zeros((), jnp.int32)
         obs = jax.vmap(lambda u: self._obs(att, self._blocks(att, u, None, before, i0)[1], t, i0))(x)
-        return EnsState(x, t, i0, ema, jnp.zeros((M, 2)), jnp.ones((), bool), keys[M]), obs
+        mark = None
+        if self.cfg.marks:
+            tr = jax.vmap(lambda u: self.model.track(u, self.p).reshape(-1))(x)
+            mark = self._logit(energy_score(tr, tr[0], att.band)[2] / att.e_inf_b)
+        return EnsState(x, t, i0, ema, jnp.zeros((M, 2)), jnp.ones((), bool), keys[M], mark), obs
 
     def _agree(self, att, t, ok, track, i0):
         """The reward of the short-term attractor where it is a density (``att.density``: what a generative model says
@@ -286,6 +296,31 @@ class EnsembleEnv(CorrectionEnv):
         follow = (jnp.full_like(share, 1.0 / share.shape[0]) if self.cfg.even else share) * w_b[:, t]
         w = follow.sum()
         return w, (follow * r).sum() / jnp.maximum(w, 1e-6)
+
+    @staticmethod
+    def _logit(E):
+        E = jnp.clip(E, 1e-4, 0.97)
+        return jnp.log(E / (1.0 - E))
+
+    def _begins(self):
+        """[H + 1] the lead at which the interval of every lead begins (a lead that begins an interval ends the one before)."""
+        t = np.arange(self.cfg.horizon + 1)
+        return np.array([max([m for m in self.cfg.marks if m < max(v, 1)]) for v in t])
+
+    def _change(self, att, t, E, mark, i0):
+        """The reward of the structures that die and are born. ``E``: the distance of two members in units of the distance of two
+        unrelated states, scale by scale: the share of what differs from member to member (born by chance since the start), and
+        1 - E of what they still have in common (not dead yet). Lorenz's (1982) law dE/dt = a E (1 - E) turns the one into the
+        other at the rate a, which is the change of log(E / (1 - E)) per unit of time. It is not a constant: in the ensembles
+        of ECMWF and of NeuralGCM it falls to a third and less from the first day to the last. So it is asked interval by
+        interval whether the equation has the rate that the generated attractor has from the same start."""
+        d = att.density
+        table = self._logit(2.0 * d.half / att.e_inf_b)  # [S, H + 1, B]
+        begin = jnp.asarray(self._begins())[t]
+        far = jnp.maximum(t - begin, 1)
+        own, ref = (self._logit(E) - mark) / far, (table[:, t] - table[:, begin]) / far
+        unit = self.cfg.change * jnp.maximum(ref.mean(0), 0.02)
+        return A.kernel((own - ref[d.row[i0]]) / unit).mean(), own, ref.mean(0)
 
     def step(self, state: EnsState, action, att: Attractor):
         """``action [members, act_dim]``: every member's own."""
@@ -307,16 +342,26 @@ class EnsembleEnv(CorrectionEnv):
         gate = m["gate"].mean()
         r_time = gate * (w * r_track + (1.0 - w) * 0.5 * (r["wave"] + r["entropy"]))
         r_energy = jnp.stack([r[b] for b in ENERGY_PARTS if b in r]).mean()
-        reward = jnp.where(alive, cfg.w_energy * r_energy + cfg.w_geometry * r["geometry"] + cfg.w_time * r_time, 0.0)
+        reward = cfg.w_energy * r_energy + cfg.w_geometry * r["geometry"] + cfg.w_time * r_time
+        size, mark, three = att.e_inf[None] if att.band is None else att.e_inf_b, state.mark, {}
+        if cfg.marks:
+            E = between / size
+            r_change, rate, rate_ref = self._change(att, t, E, mark, state.i0)
+            r_given = 0.5 * (r_energy + r["geometry"])
+            reward = (r_given + r_time + r_change) / 3.0
+            three = dict(r_given=r_given, r_inside=r_time, r_change=r_change, rate_b=rate, rate_ref_b=rate_ref)
+            mark = jnp.where(jnp.isin(t, jnp.asarray(cfg.marks)), self._logit(E), mark)
+        reward = jnp.where(alive, reward, 0.0)
+        if cfg.marks:
+            three["reward"] = reward
         keep = lambda new, old: jax.tree.map(lambda u, v: jnp.where(alive, u, v), new, old)  # noqa: E731
-        new = EnsState(keep(m["x"], state.x), t, state.i0, keep(m["ema"], state.ema), jnp.where(alive, m["sig"], state.sig), alive, state.key)
-        size = att.e_inf[None] if att.band is None else att.e_inf_b
+        new = EnsState(keep(m["x"], state.x), t, state.i0, keep(m["ema"], state.ema), jnp.where(alive, m["sig"], state.sig), alive, state.key, mark)
         mean_err = energy_score(m["track"].mean(0, keepdims=True), truth, att.band)[1]  # the error of the members' mean
         info = dict(r_energy=r_energy, r_geometry=r["geometry"], r_wave=r["wave"], r_entropy=r["entropy"], r_track=r_track, r_time=r_time,
                     gate=gate, w=w, err=m["err"].mean() / att.e_inf, alive=alive, d_energy=m["d"]["energy"].mean(), d_geometry=m["d"]["geometry"].mean(),
                     **({"r_cycle": r["energy"], "r_scale": r["scale"]} if "scale" in r else {}),
                     **({} if att.band is None else {"err_b": err_b / size}),
-                    score_b=score / size, spread_b=between / jnp.sqrt(2.0) / size, mean_err_b=mean_err / size)
+                    score_b=score / size, spread_b=between / jnp.sqrt(2.0) / size, mean_err_b=mean_err / size, **three)
         obs = jax.vmap(lambda b: self._obs(att, b, t, state.i0 + t))(m["blocks"])
         return new, obs, reward, ~alive, info
 
