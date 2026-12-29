@@ -74,7 +74,6 @@ class EnvConfig(NamedTuple):
     marks: tuple = ()  # the leads at which the intervals of time begin, as (0, 3, 6, 9): the reward is then given interval by interval in
     #                    three equal parts: the balances of the given equations, the region of the attractor at that time, and how
     #                    fast structures die and are born in the interval (``EnsembleEnv._change``)
-    change: float = 0.5  # the rate of dying and being born may miss the attractor's by this share of it for half of the reward
     agree: float = 0.5  # against a density (``Attractor.density``): the excess of the score, in units of the perfect one, that halves the reward
     clip: float = 0.0  # > 0: a step's features enter the running mean within this many spreads of the truth's (one bad
     #                    day, as the shock of a start from an analysis, must not blot out a week); 0: as they are
@@ -250,7 +249,7 @@ class EnsState(NamedTuple):
     sig: jnp.ndarray  # [M, 2]
     alive: jnp.ndarray
     key: Any  # of the model's noise
-    mark: Any = None  # [B] the members' distance (``_apart_b``) at the beginning of the interval
+    mark: Any = None  # the members' distances by scale ``[B]`` (their log-odds) and their tracks ``[M, D]`` at the beginning of the interval
 
 
 class EnsembleEnv(CorrectionEnv):
@@ -276,7 +275,7 @@ class EnsembleEnv(CorrectionEnv):
         mark = None
         if self.cfg.marks:
             tr = jax.vmap(lambda u: self.model.track(u, self.p).reshape(-1))(x)
-            mark = self._logit(energy_score(tr, tr[0], att.band)[2] / att.e_inf_b)
+            mark = (self._logit(energy_score(tr, tr[0], att.band)[2] / att.e_inf_b), tr)
         return EnsState(x, t, i0, ema, jnp.zeros((M, 2)), jnp.ones((), bool), keys[M], mark), obs
 
     def _agree(self, att, t, ok, track, i0):
@@ -285,17 +284,24 @@ class EnsembleEnv(CorrectionEnv):
         density, averaged over them, is least for an ensemble drawn from the same density, and then it is half the mean
         distance of two members (``half``). What a score has above that is the energy distance of the two densities. In
         units of ``half`` it is a number that means the same at a lead of one day, when the region is narrow, and at one
-        of ten, when it has grown to the whole attractor: 1 for the same density, 0.59 for the right mean without a spread."""
+        of ten, when it has grown to the whole attractor: 1 for the same density, 0.55 for the right mean without a spread."""
         d = att.density
         j = d.row[i0]
-        score = jax.vmap(lambda y: energy_score(track, y, att.band)[0])(d.track[j, t]).mean(0)
-        r = A.kernel(jnp.where(ok, jax.nn.relu(score / d.half[j, t] - 1.0), 1e3) / self.cfg.agree)
+        r = self._alike(track, d.track[j, t], d.half[j, t], att.band, ok)
         if att.band is None:
             return A.weight(att)[t], r[0]
         w_b, share = A.weight_b(att)
         follow = (jnp.full_like(share, 1.0 / share.shape[0]) if self.cfg.even else share) * w_b[:, t]
         w = follow.sum()
         return w, (follow * r).sum() / jnp.maximum(w, 1e-6)
+
+    def _alike(self, x, y, half, band, ok):
+        """[B] how alike the ensembles ``x [M, D]`` and ``y [N, D]`` are, scale by scale: 1 / (1 + e / agree) with e the excess of the
+        energy score over that of the same density (``half``). The score's excess is a squared distance already, so its
+        square in the reward (1 / (1 + e^2)) would be flat where good equations have to be told from better ones: from the
+        same runs this form tells an equation from the density's own model with two to three times as many standard errors."""
+        score = jax.vmap(lambda v: energy_score(x, v, band)[0])(y).mean(0)
+        return 1.0 / (1.0 + jnp.where(ok, jnp.maximum(score / half - 1.0, -0.5 * self.cfg.agree), 1e3) / self.cfg.agree)
 
     @staticmethod
     def _logit(E):
@@ -307,20 +313,23 @@ class EnsembleEnv(CorrectionEnv):
         t = np.arange(self.cfg.horizon + 1)
         return np.array([max([m for m in self.cfg.marks if m < max(v, 1)]) for v in t])
 
-    def _change(self, att, t, E, mark, i0):
-        """The reward of the structures that die and are born. ``E``: the distance of two members in units of the distance of two
-        unrelated states, scale by scale: the share of what differs from member to member (born by chance since the start), and
-        1 - E of what they still have in common (not dead yet). Lorenz's (1982) law dE/dt = a E (1 - E) turns the one into the
-        other at the rate a, which is the change of log(E / (1 - E)) per unit of time. It is not a constant: in the ensembles
-        of ECMWF and of NeuralGCM it falls to a third and less from the first day to the last. So it is asked interval by
-        interval whether the equation has the rate that the generated attractor has from the same start."""
+    def _change(self, att, t, ok, track, E, mark, i0):
+        """The reward of the structures that die and are born: is what has changed since the beginning of the interval, member by
+        member, distributed as on the attractor? The energy score of the changes x(t) - x(begin) against those of the density's
+        members, scale by scale. (To score the states of every lead by themselves is not enough: two processes can have the same
+        densities at every lead and still change in different ways, Pacchiardi et al. 2024.)
+
+        For the record also the rate behind it. ``E``: the distance of two members in units of the distance of two unrelated states:
+        the share of what differs from member to member (born by chance since the start), and 1 - E of what they still have in
+        common (not dead yet). Lorenz's (1982) law dE/dt = a E (1 - E) turns the one into the other at the rate a, the change of
+        log(E / (1 - E)) per unit of time. As a reward the rate was tried first; from a few members it is mostly sampling error."""
         d = att.density
-        table = self._logit(2.0 * d.half / att.e_inf_b)  # [S, H + 1, B]
-        begin = jnp.asarray(self._begins())[t]
-        far = jnp.maximum(t - begin, 1)
-        own, ref = (self._logit(E) - mark) / far, (table[:, t] - table[:, begin]) / far
-        unit = self.cfg.change * jnp.maximum(ref.mean(0), 0.02)
-        return A.kernel((own - ref[d.row[i0]]) / unit).mean(), own, ref.mean(0)
+        j, begin = d.row[i0], jnp.asarray(self._begins())[t]
+        new = d.track[j, t] - d.track[j, begin]
+        half = 0.5 * energy_score(new, new[0], att.band)[2]
+        r = self._alike(track - mark[1], new, half, att.band, ok).mean()
+        table, far = self._logit(2.0 * d.half / att.e_inf_b), jnp.maximum(t - begin, 1)  # [S, H + 1, B]
+        return r, (self._logit(E) - mark[0]) / far, ((table[:, t] - table[:, begin]) / far).mean(0)
 
     def step(self, state: EnsState, action, att: Attractor):
         """``action [members, act_dim]``: every member's own."""
@@ -346,11 +355,11 @@ class EnsembleEnv(CorrectionEnv):
         size, mark, three = att.e_inf[None] if att.band is None else att.e_inf_b, state.mark, {}
         if cfg.marks:
             E = between / size
-            r_change, rate, rate_ref = self._change(att, t, E, mark, state.i0)
+            r_change, rate, rate_ref = self._change(att, t, ok, m["track"], E, mark, state.i0)
             r_given = 0.5 * (r_energy + r["geometry"])
             reward = (r_given + r_time + r_change) / 3.0
             three = dict(r_given=r_given, r_inside=r_time, r_change=r_change, rate_b=rate, rate_ref_b=rate_ref)
-            mark = jnp.where(jnp.isin(t, jnp.asarray(cfg.marks)), self._logit(E), mark)
+            mark = jax.tree.map(lambda u, v: jnp.where(jnp.isin(t, jnp.asarray(cfg.marks)), u, v), (self._logit(E), m["track"]), mark)
         reward = jnp.where(alive, reward, 0.0)
         if cfg.marks:
             three["reward"] = reward

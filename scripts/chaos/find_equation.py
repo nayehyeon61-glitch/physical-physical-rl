@@ -392,7 +392,12 @@ def main():
     look = np.sort(rng.choice(pb.learn, a.episodes, replace=False))
     keys = jax.random.split(jax.random.key(a.seed + 5), a.episodes)
 
-    fitted = lambda s: pb.fit.strengths(s) if s else np.zeros(eq.n_terms)  # noqa: E731
+    smooth = np.array([v.kind == "hyper" for v in eq.terms])
+
+    def fitted(s):  # a negative strength for the smallest scales' damping, which the regression may ask for, has no solution
+        c = pb.fit.strengths(s) if s else np.zeros(eq.n_terms)
+        return np.where(smooth, np.maximum(c, 0.0), c)
+
     tries = np.array([[float(v) for v in q.split(":")] for q in a.tries])
     tries = np.where(eq.random[None], tries[:, 1:], tries[:, :1])  # [F, K] the factors on the strengths of the fit
 
