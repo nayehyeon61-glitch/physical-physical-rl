@@ -22,6 +22,11 @@ two states one step apart, ``blocks(x, p, a, prev)``, as a reanalysis has to be 
 The truth need not be a model: ``era5.attractor_from`` makes the same object from the reanalysis itself (the features
 as anomalies from the march of the seasons, ``offset``; the short-term attractor from the growth of the distance
 between analogues), and ``build`` is then not used.
+
+The parts of the reward are the keys of ``ema`` (``blocks_of``): the four of BLOCKS, and "scale" (the turbulence by
+total wavenumber, ``scales``) where the truth is read on the sphere. Where the track is sorted by scale (``band``),
+every scale has its own tube and its own share that is still predictable (``growth_b``, ``weight_b``): the small
+scales are forgotten first (Lorenz 1969; Palmer & Hagedorn 2006 ch. 3).
 """
 from __future__ import annotations
 
@@ -49,6 +54,14 @@ class Attractor(NamedTuple):
     sigma: jnp.ndarray  # [2] the truth's mean entropy productions (scale of the second-law gate)
     offset: Any = None  # block -> [N, d] what is taken off the features at every state of the bank (the seasons' march)
     context: Any = None  # [N, c] what the policy is told about every state of the bank (the time of the year)
+    band: Any = None  # [B, D] the scale (largest first) every number of the track belongs to
+    growth_b: Any = None  # [B, H + 1] the tube of every scale, with sum_b growth_b^2 the whole distance as ``growth``
+    e_inf_b: Any = None  # [B] the size of the attractor in every scale
+
+
+def blocks_of(att: Attractor) -> tuple:
+    """The parts of the reward this attractor has, in their order."""
+    return tuple(att.ema)
 
 
 def knn(ref, z, k: int = 5):
@@ -76,6 +89,12 @@ def region(att: Attractor, block: str, feat, k: int = 5, width: float = 1.0):
 def weight(att: Attractor):
     """[H + 1] the share of a forecast that is still predictable at each lead: 1 - (E(tau) / E_inf)^2, from 1 to 0."""
     return jnp.clip(1.0 - (att.growth / att.e_inf) ** 2, 0.0, 1.0)
+
+
+def weight_b(att: Attractor):
+    """``[B, H + 1]`` the predictable share of every scale at each lead, and ``[B]`` every scale's share of the
+    attractor's size (of the squared distance of two unrelated states)."""
+    return jnp.clip(1.0 - (att.growth_b / att.e_inf_b[:, None]) ** 2, 0.0, 1.0), att.e_inf_b**2 / (att.e_inf_b**2).sum()
 
 
 def running_mean(feats: dict, steps: int) -> dict:
@@ -145,7 +164,8 @@ def build(model, p, key, n: int = 4096, spinup: int = 500, horizon: int = 64, tw
 def loosen(att: Attractor, factor: float) -> Attractor:
     """The same attractor with a tolerance ``factor`` times as wide (the regions' inside-distance and the tube). A
     curriculum starts loose, where a model that is far off still feels which way is better, and tightens to 1."""
-    return att._replace(d0={b: v * factor for b, v in att.d0.items()}, growth=att.growth * factor)
+    return att._replace(d0={b: v * factor for b, v in att.d0.items()}, growth=att.growth * factor,
+                        growth_b=None if att.growth_b is None else att.growth_b * factor)
 
 
 def with_cloud(att: Attractor, samples: dict, k: int = 5, quantile: float = 0.9) -> Attractor:

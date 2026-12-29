@@ -78,7 +78,12 @@ def test_the_reanalysis_and_the_model_are_read_alike(earth):
     assert data["w"].shape == model["w"].shape == (8, 64, 32)
     # the bank: the model's states of the days, the data's features and maps
     n = 47
-    assert att.track.shape == (n, 2 * 64 * 32) and att.context.shape == (n, 2) and att.states.vorticity.shape[0] == n
+    kept = m.keep.size  # the track: the spherical-harmonic coefficients of the two maps that the truncation keeps
+    assert att.track.shape == (n, 2 * kept) and att.context.shape == (n, 2) and att.states.vorticity.shape[0] == n
+    # every number of the track belongs to one scale; the scales' sizes add up to the attractor's, and each has its tube
+    assert att.band.shape == (3, 2 * kept) and bool((att.band.sum(0) == 1).all())
+    assert float((att.e_inf_b**2).sum()) == pytest.approx(float(att.e_inf) ** 2, rel=1e-3) and att.growth_b.shape == (3, 7)
+    assert bool((att.growth_b[:, 0] < att.growth_b[:, -1]).all()) and bool((att.growth_b[:, -1] <= 1.001 * att.e_inf_b).all())
     assert all(att.offset[b].shape == att.ema[b].shape for b in att.ema) and np.all(rep["track_sd"] > 0)
     x = jax.tree.map(lambda s: s[5], att.states)
     assert float(jnp.sqrt(((m.track(x) - att.track[5]) ** 2).mean())) < 0.05 * float(att.e_inf)  # a state of the bank is on its own track
@@ -103,8 +108,9 @@ def test_condensation_heats_only_rising_air(earth):
 def test_an_episode_against_the_data(earth):
     m, att, _ = earth
     env = CorrectionEnv(m, S.SphereParams(), EnvConfig(horizon=3, clip=5.0, ema_steps=4), m.term_names)
-    assert env.obs_dim(att) == 10 + 13 + 6 + 3 + 1 + 2
+    assert env.obs_dim(att) == 10 + 13 + (6 + 6) + 3 + 10 + 1 + 2  # the waves with their packets, and the part "scale"
     tr, info, ret = jax.jit(lambda k: env.rollout(lambda p, o: p, jnp.zeros(env.act_dim), k, att, 7))(jax.random.key(0))
     assert tr["obs"].shape == (3, env.obs_dim(att)) and bool(jnp.isfinite(tr["obs"]).all()) and bool(jnp.isfinite(tr["rew"]).all())
+    assert info["err_b"].shape == (3, 3) and bool((info["err_b"] > 0).all()) and bool(jnp.isfinite(info["r_scale"]).all())
     assert 0.0 <= float(ret) <= 3.0 and bool(info["alive"].all())
     assert np.allclose(np.asarray(tr["obs"][:, -2:]), np.asarray(att.context[7:10]), atol=1e-6)  # the policy is told the time of the year

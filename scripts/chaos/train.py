@@ -5,6 +5,7 @@
     python scripts/chaos/train.py --task qg --generations 40 --out runs/chaos/qg
     python scripts/chaos/train.py --task earth --data DIR --generations 30 --out runs/chaos/earth    (needs dinosaur and the
                                                  reanalysis written by scripts/chaos/era5_fetch.py into DIR)
+    python scripts/chaos/train.py --task earth --data DIR --roadmap --generations 20 --out runs/chaos/earth_roadmap
 
 Writes ``log.jsonl`` (one line per generation), ``policy.npz`` and ``result.json``: the return on the same held-out
 episodes of the model without a correction, with the exact repair (known in a twin experiment) and with the policy.
@@ -12,6 +13,12 @@ Where the truth is the reanalysis there is no exact repair; the policy is traine
 part of the years and tested on the last part (``--holdout``), and its mean action is given for the two halves of the
 year. ``--generated 2048`` trains with a generated attractor as the reward's region and also reports the result
 judged with the truth's own cloud.
+
+``--roadmap`` learns in the stages that the truth's own loss of predictability sets (``ncore.chaos.roadmap``): the
+horizon grows from the lead at which the smallest scale is lost to the whole episode, with the same number of model
+days in every generation (more episodes while they are short). After every stage the gate is read on days that are
+neither learnt on nor in the test (``--validate``). ``--plain`` (task earth) is the reading of the first runs, without
+the scales.
 """
 import argparse
 import json
@@ -29,20 +36,29 @@ from ncore.chaos import tasks  # noqa: E402
 from ncore.chaos.cemrl import CEMRL, CEMRLConfig  # noqa: E402
 from ncore.chaos.env import CorrectionEnv, EnvConfig  # noqa: E402
 
-PARTS = ("r_energy", "r_geometry", "r_time", "r_track", "r_wave", "r_entropy", "gate", "alive")
+from ncore.chaos import roadmap  # noqa: E402
+
+PARTS = ("r_energy", "r_cycle", "r_scale", "r_geometry", "r_time", "r_track", "r_wave", "r_entropy", "gate", "alive")
 
 
-def evaluate(env, att, policy, params, keys):
-    tr, info, ret = jax.jit(lambda p: jax.vmap(lambda k: env.rollout(policy, p, k, att))(keys))(params)
+def evaluate(env, att, policy, params, keys, run=None):
+    """The episodes ``keys`` with ``policy(params, obs)``. ``run``: an already compiled ``runner`` of this policy."""
+    tr, info, ret = (run or runner(env, att, policy))(params, keys)
     out = {"return": float(ret.mean()), "stderr": float(ret.std() / np.sqrt(len(keys))), "err_end": float(info["err"][:, -1].mean()),
            "returns": np.round(np.asarray(ret), 3).tolist()}
-    out.update({k: float(info[k].mean()) for k in PARTS})
+    out.update({k: float(info[k].mean()) for k in PARTS if k in info})
     out["action"] = np.round(np.asarray(tr["act"].mean((0, 1))), 3).tolist()
+    if "err_b" in info:  # the error of every scale at every lead, in units of that scale's size on the attractor
+        out["err_by_scale"] = np.round(np.asarray(info["err_b"].mean(0)), 3).tolist()
     if att.context is not None:  # the last number the policy reads is the cosine of the time of the year: > 0 around January
         act, january = np.asarray(tr["act"].mean(1)), np.asarray(tr["obs"][:, 0, -1]) > 0
         for name, sel in (("action_oct_mar", january), ("action_apr_sep", ~january)):
             out[name] = np.round(act[sel].mean(0), 3).tolist() if sel.any() else None
     return out
+
+
+def runner(env, att, policy):
+    return jax.jit(lambda p, keys: jax.vmap(lambda k: env.rollout(policy, p, k, att))(keys))
 
 
 def main():
@@ -60,12 +76,16 @@ def main():
     ap.add_argument("--tolerance-gens", type=int, default=0, help="generations over which the tolerance falls to 1")
     ap.add_argument("--data", default="", help="the directory of the reanalysis (task earth)")
     ap.add_argument("--holdout", type=float, default=0.2, help="with a reanalysis: the last share of the days, kept for the test")
+    ap.add_argument("--validate", type=float, default=None, help="with a reanalysis: the share of the days before the test that is "
+                    "not learnt on and on which the roadmap's gates are read (0.1 with --roadmap, else 0)")
     ap.add_argument("--generated", type=int, default=0, help="> 0: the reward's region is this many samples of a generative model "
                     "(flow matching) of the attractor in place of the truth's own cloud")
+    ap.add_argument("--roadmap", action="store_true", help="learn in stages of growing horizon, set by when each scale stops being predictable")
+    ap.add_argument("--plain", action="store_true", help="task earth: the reading of the first runs (no scales, one tube)")
     a = ap.parse_args()
     out = pathlib.Path(a.out or f"runs/chaos/{a.task}")
     out.mkdir(parents=True, exist_ok=True)
-    task = tasks.make(a.task, **({"n": a.grid} if a.grid else {}), **({"data": a.data} if a.data else {}))
+    task = tasks.make(a.task, **({"n": a.grid} if a.grid else {}), **({"data": a.data} if a.data else {}), **({"by_scale": False} if a.plain else {}))
     t0 = time.time()
     att = task.attractor if task.attractor is not None else A.build(task.model, task.p_true, jax.random.key(a.seed), horizon=task.horizon, **task.bank)
     print(f"attractor of the truth: {att.track.shape[0]} states in {time.time() - t0:.0f}s; predictable share at the last lead {float(A.weight(att)[-1]):.2f}", flush=True)
@@ -73,36 +93,70 @@ def main():
     if a.generated:
         from ncore.chaos import flow
         att, _, report = flow.generated_attractor(att, jax.random.key(a.seed + 1), n=a.generated)
-        print("generated attractor:", {k: round(float(v), 4) for k, v in report.items() if np.ndim(v) == 0}, flush=True)
-    split = (1.0 - a.holdout) if task.attractor is not None else None  # data: learn on the first years, test on the last
+        generated = {k: (int(v) if isinstance(v, (int, np.integer)) else float(v)) for k, v in report.items() if np.ndim(v) == 0}
+        print("generated attractor:", generated, flush=True)
+    # data: learn on the first years, read the gates on the next part, test on the last
+    data = task.attractor is not None
+    test_from = (1.0 - a.holdout) if data else 0.0
+    learn_to = test_from - ((0.1 if a.roadmap else 0.0) if a.validate is None else a.validate) if data else 1.0
     cfg = EnvConfig(horizon=task.horizon, **(task.env or {}))
-    env = CorrectionEnv(task.model, task.p_model, cfg if split is None else cfg._replace(last=split), task.terms)
-    test = env if split is None else CorrectionEnv(task.model, task.p_model, cfg._replace(first=split), task.terms)
+    make_env = lambda h, first, last: CorrectionEnv(task.model, task.p_model, cfg._replace(horizon=h, first=first, last=last), task.terms)  # noqa: E731
+    test = make_env(task.horizon, test_from, 1.0)
     keys = jax.random.split(jax.random.key(10_000 + a.seed), a.eval_episodes)
     const = lambda p, o: p  # noqa: E731
     exact = jnp.asarray([task.exact.get(t, 0.0) for t in task.terms], jnp.float32)
     result = {"task": a.task, "terms": list(task.terms), "exact_action": np.asarray(exact).tolist() if task.exact else None, "horizon": task.horizon,
-              "no_correction": evaluate(test, att, const, 0.0 * exact, keys)}
-    if task.exact:
-        result["exact_repair"] = evaluate(test, att, const, exact, keys)
-    print("no correction", result["no_correction"]["return"], " exact repair", result.get("exact_repair", {}).get("return"), flush=True)
-    agent = CEMRL(env, att, CEMRLConfig(episodes=a.episodes, actor_steps=a.actor_steps, use_grad=not a.cem_only), jax.random.key(a.seed))
+              "learnt_on": [0.0, learn_to], "tested_on": [test_from, 1.0]}
+    stages = roadmap.stages(att) if a.roadmap else [task.horizon]
+    if att.band is not None:
+        result["conditions"] = roadmap.conditions(att, task.report)
+        print("roadmap:", [(c["scale"], round(c["rate_per_day"], 2), round(c["lead_half"], 1)) for c in result["conditions"]["scales"]], "stages", stages, flush=True)
     log = open(out / "log.jsonl", "w")
-    t0 = time.time()
+    t0, agent, steps, gates = time.time(), None, 0, []
     tol = (lambda g: max(1.0, a.tolerance ** (1.0 - g / max(1, a.tolerance_gens)))) if a.tolerance > 1.0 else None
-    for g in range(a.generations):
-        h = agent.run(1, every=max(1, a.generations // 20), tolerance=tol)[-1]
-        log.write(json.dumps({k: (v.tolist() if isinstance(v, np.ndarray) else v) for k, v in h.items()}) + "\n")
-        log.flush()
-    result["policy"] = evaluate(test, att, agent.policy, agent.state.mu, keys)
+    per = max(1, a.generations // len(stages))
+    for s, h in enumerate(stages):
+        gens = per if s < len(stages) - 1 else a.generations - per * (len(stages) - 1)
+        episodes = max(a.episodes, int(round(a.episodes * task.horizon / h)))  # the same model days in every generation
+        new = CEMRL(make_env(h, 0.0, learn_to), att, CEMRLConfig(episodes=episodes, actor_steps=a.actor_steps, use_grad=not a.cem_only), jax.random.key(a.seed + s))
+        if agent is not None:  # the next stage starts from the policies of the last one; its critic learns the longer horizon anew
+            new.state = new.state._replace(mu=agent.state.mu, var=agent.state.var, eps=agent.state.eps)
+        agent = new
+        zero = jnp.zeros_like(agent.state.mu)  # an actor with no weights is the model without a correction
+        if s == 0:
+            run_test = runner(test, att, agent.policy)
+            result["no_correction"] = evaluate(test, att, agent.policy, zero, keys, run_test)
+            if task.exact:
+                result["exact_repair"] = evaluate(test, att, const, exact, keys)
+            print("no correction", result["no_correction"]["return"], " exact repair", result.get("exact_repair", {}).get("return"), flush=True)
+        for g in range(gens):
+            row = agent.run(1, every=max(1, a.generations // 20), tolerance=tol)[-1]
+            log.write(json.dumps({"stage": s, "horizon": h, **{k: (v.tolist() if isinstance(v, np.ndarray) else v) for k, v in row.items()}}) + "\n")
+            log.flush()
+        steps += agent.steps_per_gen * gens
+        if a.roadmap and data and learn_to < test_from:  # the gate of this stage, on days between the learning and the test
+            gate_env = make_env(h, learn_to, test_from)
+            run_gate, gate_keys = runner(gate_env, att, agent.policy), jax.random.split(jax.random.key(20_000 + a.seed + s), max(8, a.eval_episodes // 2))
+            ret = [np.asarray(run_gate(p, gate_keys)[2]) for p in (agent.state.mu, zero)]
+            gates.append({"stage": s, "horizon": h, "generations": gens, "episodes": episodes, "policy": float(ret[0].mean()), "no_correction": float(ret[1].mean()),
+                          **roadmap.gate(ret[0], ret[1])})
+            print("gate", gates[-1], flush=True)
+    result["policy"] = evaluate(test, att, agent.policy, agent.state.mu, keys, run_test)
+    if gates:
+        result["gates"] = gates
     if a.generated:  # the same episodes judged with the truth's own cloud
-        result["no_correction_truth_cloud"] = evaluate(test, truth, const, 0.0 * exact, keys)
-        result["policy_truth_cloud"] = evaluate(test, truth, agent.policy, agent.state.mu, keys)
+        result["generated"] = generated
+        run_truth = runner(test, truth, agent.policy)
+        result["no_correction_truth_cloud"] = evaluate(test, truth, agent.policy, zero, keys, run_truth)
+        result["policy_truth_cloud"] = evaluate(test, truth, agent.policy, agent.state.mu, keys, run_truth)
+    d = np.asarray(result["policy"]["returns"]) - np.asarray(result["no_correction"]["returns"])
+    result["paired_gain"] = {"gain": float(d.mean()), "stderr": float(d.std() / np.sqrt(len(d))), "better_in": int((d > 0).sum()), "of": int(len(d))}
     result["seconds"] = time.time() - t0
-    result["env_steps"] = agent.steps_per_gen * a.generations
+    result["env_steps"] = steps
     agent.save(out / "policy.npz")
     (out / "result.json").write_text(json.dumps(result, indent=1))
-    print(json.dumps({k: (v["return"], v["stderr"], v["action"]) for k, v in result.items() if isinstance(v, dict)}, indent=1))
+    print(json.dumps({k: (v["return"], v["stderr"], v["action"]) for k, v in result.items() if isinstance(v, dict) and "return" in v}, indent=1))
+    print("paired gain", result["paired_gain"])
 
 
 if __name__ == "__main__":

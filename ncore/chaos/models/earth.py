@@ -17,6 +17,11 @@ The model's state and the reanalysis are read in the same way (``read``, ``commo
 layers and from there on pressure levels over a surface at 1000 hPa, with the model's truncation, and with the same
 physics (``era5.Globe``). The one difference is the vertical velocity: the analysed omega for the data, the continuity
 equation for the model.
+
+With ``by_scale`` (the default) the state is also read by total wavenumber: the reward has a part "scale" (the spectrum
+and the cascade of the vertical-mean flow, ``scales.Scales``), the waves' part has the form of the wave packets, and
+the track is kept as spherical-harmonic coefficients sorted in three scales (``TRACK_BANDS``), so that every scale has
+its own short-term attractor. ``by_scale=False`` is the reading of the first runs (``runs/chaos/earth``).
 """
 from __future__ import annotations
 
@@ -30,7 +35,10 @@ from dinosaur import filtering, primitive_equations, scales, spherical_harmonic,
 from ncore.chaos import era5
 from ncore.chaos.era5 import GRAVITY, R_DRY, Globe
 from ncore.chaos.models.sphere import Sphere, SphereParams
+from ncore.chaos.scales import Scales
 from ncore.chaos.spectral import Grid
+
+TRACK_BANDS = ((0, 4), (5, 10), (11, 10**6))  # total wavenumbers of the planetary, the cyclone and the smaller waves
 
 # name, scale of a unit action: K, K, share of the cooling of rising air, 1/day, 1/day, 1/day per km of mountain, share
 # of the thermal relaxation rate
@@ -41,7 +49,7 @@ class Earth(Sphere):
     TERMS = TERMS
     needs_prev = True
 
-    def __init__(self, level, lat, zs, grid: str = "T21", layers: int = 8, dt_minutes: float = 30.0, step_hours: float = 24.0):
+    def __init__(self, level, lat, zs, grid: str = "T21", layers: int = 8, dt_minutes: float = 30.0, step_hours: float = 24.0, by_scale: bool = True):
         """``level`` (Pa, top first), ``lat`` (radians, south first), ``zs`` ``[lon, lat]`` (the surface's geopotential,
         m^2/s^2): the levels, rows and orography of the reanalysis. Its longitudes must be the model's."""
         super().__init__(grid, layers, dt_minutes, step_hours)
@@ -61,7 +69,12 @@ class Earth(Sphere):
         self.pc, self.pc_read = vertical_interpolation.PressureCoordinates(self.level), vertical_interpolation.PressureCoordinates(self.p_read)
         self._down = vertical_interpolation.vectorize_vertical_interpolation(vertical_interpolation.linear_interp_with_linear_extrap)
         self._flat = vertical_interpolation.vectorize_vertical_interpolation(vertical_interpolation.vertical_interpolation)
-        self.globe = Globe(self.p_read, self.lat, hz.nodal_shape[0], orography=self.h)
+        self.globe = Globe(self.p_read, self.lat, hz.nodal_shape[0], orography=self.h, packets=by_scale)
+        self.scales, self.band = (Scales(hz, self.globe.dm) if by_scale else None), None
+        if by_scale:  # the track as the coefficients that the truncation keeps, and the scale of each
+            m_mesh, l_mesh = (np.asarray(x).reshape(-1) for x in hz.modal_mesh)
+            self.keep = np.nonzero((np.abs(m_mesh) <= l_mesh) & (l_mesh <= self.scales.top))[0]
+            self.band = np.tile(np.stack([(l_mesh[self.keep] >= a) & (l_mesh[self.keep] <= b) for a, b in TRACK_BANDS]), (1, 2))
         self.w_sqrt = np.sqrt(self.globe.w_lat * len(self.lat)).astype(np.float32)
         self.w500 = np.array([np.interp(5.0e4, self.p_read, e) for e in np.eye(layers)], np.float32)
         self.w850 = np.array([np.interp(8.5e4, self.p_read, e) for e in np.eye(layers)], np.float32)
@@ -124,16 +137,27 @@ class Earth(Sphere):
         sp = ps[0] / self.Pa
         return self._levels(dict(u=u / self.ms, v=v / self.ms, T=T / self.K, w=self._omega(aux) * (self.day / 86400.0) * sp, ps=sp))
 
+    def features(self, f: dict, prev: dict | None = None) -> dict:
+        """The parts of the reward from fields on the reading levels (a state of the model or a day of the data)."""
+        b = self.globe.blocks(f, prev, self.step_days)
+        return b if self.scales is None else {**b, "scale": self.scales.block(f)}
+
     def blocks(self, x, p=None, a=None, prev=None):
-        return self.globe.blocks(self.read(x), None if prev is None else self.read(prev), self.step_days)
+        return self.features(self.read(x), None if prev is None else self.read(prev))
 
     def maps(self, f: dict):
         """The two maps the short-term attractor is measured in: the meridional wind at 500 hPa, the temperature at 850."""
         return jnp.tensordot(self.w500, f["v"], 1), jnp.tensordot(self.w850, f["T"], 1)
 
+    def tracked(self, f: dict):
+        """The two maps as the track keeps them: their spherical-harmonic coefficients (with ``by_scale``) or as they are."""
+        hz = self.coords.horizontal
+        return tuple(hz.to_modal(x).reshape(-1)[self.keep] for x in self.maps(f)) if self.scales is not None else self.maps(f)
+
     def track(self, x, p=None):
-        v, T = self.maps(self.read(x))
-        return jnp.concatenate([(v / self.track_sd[0] * self.w_sqrt).reshape(-1), (T / self.track_sd[1] * self.w_sqrt).reshape(-1)])
+        v, T = self.tracked(self.read(x))
+        w = 1.0 if self.scales is not None else self.w_sqrt
+        return jnp.concatenate([(v / self.track_sd[0] * w).reshape(-1), (T / self.track_sd[1] * w).reshape(-1)])
 
     def _with(self, x, vorticity):
         return primitive_equations.State(vorticity=vorticity, divergence=x.divergence, temperature_variation=x.temperature_variation,
@@ -148,20 +172,39 @@ class Earth(Sphere):
         return self._with(x, x.vorticity + dvor * size / moved)
 
 
-def bank(model: Earth, data: dict, start: dt.date, horizon: int = 16, ema_steps: int = 8, eps: float = 0.05, batch: int = 32, **analogues):
-    """The environment's bank from daily fields of the reanalysis, ``data`` = {u, v, T, w: [N, level, lon, lat], ps:
-    [N, lon, lat]} from the day ``start``: the model's state of every day (where episodes start), and the attractor of
-    the data read as the model is read. Sets the model's ``track_sd``. Returns the attractor and the report."""
+def series(model: Earth, data: dict, batch: int = 32):
+    """Every state of the data (after the first) read as the model is read: the reward's features (from the state and
+    the one before), the track's two maps, the model's state, and with ``by_scale`` the spectrum by total wavenumber
+    (all of it and its zonal part). ``data`` = {u, v, T, w: [N, level, lon, lat], ps: [N, lon, lat]}."""
     dev = {k: jnp.asarray(data[k]) for k in ("u", "v", "T", "w", "ps")}
-    n = dev["u"].shape[0]
     pick = lambda i: {k: dev[k][i] for k in dev}  # noqa: E731
 
     def one(i):
         f, prev = model.common(pick(i)), model.common(pick(i - 1))
-        return model.globe.blocks(f, prev, model.step_days), model.maps(f), model.from_data(pick(i))
+        spectrum = None if model.scales is None else model.scales.spectrum(model.scales.barotropic(f))
+        return model.features(f, prev), model.tracked(f), model.from_data(pick(i)), spectrum
 
-    feats, maps, states = jax.jit(lambda idx: jax.lax.map(one, idx, batch_size=batch))(jnp.arange(1, n))
-    att, report = era5.attractor_from(feats, list(maps), era5.day_of_year(start, n)[1:], model.globe.w_lat, horizon, ema_steps, eps, states, **analogues)
+    return jax.jit(lambda idx: jax.lax.map(one, idx, batch_size=batch))(jnp.arange(1, dev["u"].shape[0]))
+
+
+def band_turnover(model: Earth, k_eddy):
+    """``[B]`` how fast the eddies of every scale of the track turn over (per day), from their mean spectrum ``[L]``."""
+    rate, l = model.scales.turnover(k_eddy), model.scales.l
+    return np.array([(rate * k_eddy)[(l >= a) & (l <= b)].sum() / max(k_eddy[(l >= a) & (l <= b)].sum(), 1e-12) for a, b in TRACK_BANDS])
+
+
+def bank(model: Earth, data: dict, start: dt.date, horizon: int = 16, ema_steps: int = 8, eps: float = 0.05, batch: int = 32, **analogues):
+    """The environment's bank from daily fields of the reanalysis, ``data`` = {u, v, T, w: [N, level, lon, lat], ps:
+    [N, lon, lat]} from the day ``start``: the model's state of every day (where episodes start), and the attractor of
+    the data read as the model is read. Sets the model's ``track_sd``. Returns the attractor and the report."""
+    n = data["u"].shape[0]
+    feats, maps, states, spectrum = series(model, data, batch)
+    k_eddy = None if spectrum is None else np.asarray(spectrum[0] - spectrum[1]).mean(0)
+    turnover = None if spectrum is None else band_turnover(model, k_eddy)
+    att, report = era5.attractor_from(feats, list(maps), era5.day_of_year(start, n)[1:], None if model.scales is not None else model.globe.w_lat,
+                                      horizon, ema_steps, eps, states, band=model.band, turnover=turnover, **analogues)
+    if spectrum is not None:
+        report.update(k_eddy=k_eddy, turnover=turnover)
     model.track_sd = report["track_sd"]
     return att, report
 
@@ -174,13 +217,14 @@ def load(data: str):
     return {k: np.load(os.path.join(data, k + ".npy"), mmap_mode="r") for k in ("u", "v", "T", "w", "ps", "zs")}, meta
 
 
-def make_task(data: str, grid: str = "T21", layers: int = 8, horizon: int = 16, days: int = 0, **kw):
+def make_task(data: str, grid: str = "T21", layers: int = 8, horizon: int = 16, days: int = 0, by_scale: bool = True, **kw):
     """Stage 2 against the reanalysis in the directory ``data``: the dry core with Held & Suarez' forcing is corrected,
-    ERA5 is the bank, the trajectory and the attractor. ``days``: use only the first so many days."""
+    ERA5 is the bank, the trajectory and the attractor. ``days``: use only the first so many days. ``by_scale``: read
+    the state by total wavenumber as well (see the top of this file)."""
     from ncore.chaos.tasks import Task
     fields, meta = load(data)
     if days:
         fields = {k: (v if k == "zs" else v[:days]) for k, v in fields.items()}
-    m = Earth(np.asarray(meta["level"]), np.asarray(meta["lat"]), fields["zs"], grid, layers)
+    m = Earth(np.asarray(meta["level"]), np.asarray(meta["lat"]), fields["zs"], grid, layers, by_scale=by_scale)
     att, report = bank(m, fields, dt.date.fromisoformat(meta["start"]), horizon, **kw)
     return Task(m, None, SphereParams(), m.term_names, {}, horizon, {}, att, report, dict(clip=5.0))

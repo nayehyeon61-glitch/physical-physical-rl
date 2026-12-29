@@ -7,7 +7,7 @@ pytest.importorskip("optax")
 import jax.numpy as jnp  # noqa: E402
 
 from ncore.chaos import attractor as A  # noqa: E402
-from ncore.chaos import flow, tasks  # noqa: E402
+from ncore.chaos import flow, liouville, tasks  # noqa: E402
 from ncore.chaos.cemrl import CEMRL, CEMRLConfig  # noqa: E402
 from ncore.chaos.env import CorrectionEnv, EnvConfig  # noqa: E402
 
@@ -70,3 +70,19 @@ def test_generated_attractor_is_a_region(lorenz):
     assert report["loss_last"] < report["loss_first"] and 0.7 < report["std_ratio"] < 1.3 and report["mean_gap"] < 0.3
     exact = np.array([task.exact.get(t, 0.0) for t in task.terms], np.float32)
     assert _returns(env, gen, exact)[0] > _returns(env, gen, 0.0 * exact)[0] + 2.0
+
+
+def test_generated_attractor_is_more_than_a_gaussian(lorenz):
+    """Lorenz's attractor is far from a Gaussian. The flow starts as the Gaussian of the learnt states and the one that
+    does best on states it only looks at is kept: here a trained one, whose density (Liouville's equation) at states
+    it has not learnt is well above the Gaussian's. Its samples lie in the plane of the truth's states."""
+    _, att, _ = lorenz
+    gen, model, report = flow.generated_attractor(att, jax.random.key(3), n=256, steps=1500)
+    full, _ = flow.pack(att)
+    cut = int(0.75 * full.shape[0])
+    y = flow.to_flow(model, full[cut + (full.shape[0] - cut) // 4:][::8])
+    gain = np.asarray(liouville.flow_log_density(model, y, steps=32)) - np.asarray(-0.5 * (y**2).sum(-1) - 0.5 * y.shape[1] * np.log(2.0 * np.pi))
+    assert report["kept_step"] > 0 and report["loss_looked_at"] < report["loss_looked_at_start"] and gain.mean() > 3.0
+    z = jnp.concatenate([gen.ref[b] for b in A.blocks_of(att)], -1)
+    assert float(jnp.abs(z - flow.from_flow(model, flow.to_flow(model, z))).max()) < 1e-3
+

@@ -18,7 +18,11 @@ the column's heating where there are any). The vectors have the layout of the pl
                troughs with latitude (upper, lower half) and with height, and the standing long wave against the
                mountains: its correlation with the orography and its quadrature (> 0: ridge upstream)
     wave       the eastward angular phase speed (radians per day) of zonal wavenumbers 1-6 in middle latitudes, from
-               the turning of the wave between two states
+               the turning of the wave between two states; with ``packets`` also the form of the wave trains in each
+               hemisphere (north, south): the group speed of the cyclone waves' envelope (radians per day; Rossby
+               waves carry their energy downstream faster than their troughs move), its rms height (m/s) and how
+               much it is gathered in packets (the spread of the squared envelope along the latitude circle over
+               its mean; 0 for an even wave train)
     entropy    -<Q' / T>, the entropy the heating takes out (heat in where it is warm, out where it is cold), the
                dissipation implied by the kinetic-energy budget over T, and a free place
 """
@@ -37,6 +41,7 @@ import numpy as np
 from ncore.chaos import plane
 from ncore.chaos.spectral import Grid
 
+PACKET = (4, 10)  # the zonal wavenumbers whose envelope is the wave packet (Lee & Held 1993; Zimin et al. 2003)
 WB2_64x32 = "https://storage.googleapis.com/weatherbench2/datasets/era5/1959-2023_01_10-6h-64x32_equiangular_conservative.zarr"
 RADIUS, GRAVITY, R_DRY, CP, KAPPA, P0 = 6.371e6, 9.80665, 287.0, 1004.0, 287.0 / 1004.0, 1.0e5
 
@@ -106,8 +111,8 @@ class Globe:
     """The reward's physics for fields ``[level, lon, lat]`` on pressure levels ``p`` (Pa, top first) and latitudes
     ``lat`` (radians, south first)."""
 
-    def __init__(self, p, lat, nlon: int, orography=None, p_surface: float = 1.013e5):
-        self.p, self.lat = np.asarray(p, np.float64), np.asarray(lat, np.float64)
+    def __init__(self, p, lat, nlon: int, orography=None, p_surface: float = 1.013e5, packets: bool = False):
+        self.p, self.lat, self.packets = np.asarray(p, np.float64), np.asarray(lat, np.float64), packets
         edges = np.concatenate([[0.0], 0.5 * (self.p[1:] + self.p[:-1]), [p_surface]])
         self.dm = (np.diff(edges) / p_surface).astype(np.float32)  # the share of the mass in every layer
         half = 0.5 * np.gradient(self.lat)
@@ -121,6 +126,10 @@ class Globe:
         self.upper, self.lower = (self.p < 5.0e4).astype(np.float32), (self.p >= 5.0e4).astype(np.float32)
         self.mid = ((np.abs(self.lat) > np.radians(30)) & (np.abs(self.lat) < np.radians(60))).astype(np.float32)
         self.north = ((self.lat > np.radians(30)) & (self.lat < np.radians(60))).astype(np.float32)
+        hemi = [self.w_lat * self.north, self.w_lat * self.mid * (1.0 - self.north)]
+        self.w_hemi = np.stack([h / h.sum() for h in hemi]).astype(np.float32)  # [2, lat]: the middle latitudes, north and south
+        self.analytic = np.zeros((nlon, 1), np.float32)
+        self.analytic[PACKET[0]:PACKET[1] + 1] = 2.0  # twice the positive wavenumbers: the analytic signal of the cyclone waves
         self.g = Grid(nlon, len(self.lat))  # for the zonal Fourier helpers of ``plane`` only
         self.m = np.arange(1, nlon // 2 + 1, dtype=np.float32)
         self.h = None if orography is None else np.asarray(orography, np.float32)
@@ -184,6 +193,22 @@ class Globe:
             o["C_TOPO"] = (uz[-1] * drag * self.w_lat).sum() / self.mass
         return o
 
+    def envelope(self, v):
+        """``[2, lon]`` the squared envelope of the cyclone waves of ``v [lon, lat]`` in the middle latitudes, north and
+        south: |v + i H(v)|^2 with the Hilbert transform H along the latitude circle."""
+        e2 = jnp.abs(jnp.fft.ifft(jnp.fft.fft(v, axis=0) * self.analytic, axis=0)) ** 2
+        return jnp.einsum("hy,xy->hx", self.w_hemi, e2)
+
+    def packet(self, v, v0=None, dt_days: float = 1.0):
+        """The wave trains of ``v [lon, lat]``: group speed (radians per day, from the move of the envelope's first three
+        harmonics since ``v0``), rms envelope and gathering, each for north and south: ``[6]``."""
+        e = self.envelope(v)
+        cg = jnp.zeros(2)
+        if v0 is not None:
+            turn = (jnp.fft.fft(e, axis=-1) * jnp.conj(jnp.fft.fft(self.envelope(v0), axis=-1)))[:, 1:4]
+            cg = (jnp.abs(turn) * (-jnp.angle(turn) / (self.m[:3] * dt_days))).sum(-1) / (jnp.abs(turn).sum(-1) + 1e-20)
+        return jnp.concatenate([cg, jnp.sqrt(e.mean(-1)), e.std(-1) / (e.mean(-1) + 1e-9)])
+
     def blocks(self, f: dict, prev: dict | None = None, dt_days: float = 1.0) -> dict:
         """The four vectors. ``prev``: the fields one step (``dt_days``) earlier, for the phase speeds."""
         g, m = self.g, self.m
@@ -222,6 +247,8 @@ class Globe:
             b_up = g.xfft(layer(prev["v"], self.upper))[1:7]
             turn = ((a_up[:6] * jnp.conj(b_up)) * (self.w_lat * self.mid)).sum(-1)
             wave = -jnp.arctan2(jnp.imag(turn), jnp.real(turn)) / (m[:6] * dt_days)
+        if self.packets:
+            wave = jnp.concatenate([wave, self.packet(layer(v, self.upper), None if prev is None else layer(prev["v"], self.upper), dt_days)])
         Tmean = self.mean(Tz)
         entropy = jnp.stack([e["S_HEAT"], (e["C_EA_EK"] + e["C_ZA_ZK"]) / Tmean, 0.0 * Tmean])
         return {"energy": jnp.stack([e[k] for k in plane.ENERGY_KEYS]), "geometry": geometry, "wave": wave, "entropy": entropy}
@@ -241,12 +268,16 @@ def climatology(x, doy, window: int = 31):
     return smooth[doy].astype(np.float32)
 
 
-def analog_growth(track, doy, horizon: int, pairs: int = 400, season: int = 30, gap: int = 180, seed: int = 0):
+def analog_growth(track, doy, horizon: int, pairs: int = 400, season: int = 30, gap: int = 180, seed: int = 0, select=None, measure=None):
     """The growth of the distance between analogues: for ``pairs`` days the nearest other state of the same season
     (within ``season`` days of the year, at least ``gap`` days away), followed for ``horizon`` days. Returns the rms
     distance at every lead ``[horizon + 1]``, the rms distance of unrelated states of the same season and the rate
-    ``a`` (per day) of Lorenz's law dE/dt = a E (1 - E / E_inf) fitted to the curve."""
+    ``a`` (per day) of Lorenz's law dE/dt = a E (1 - E / E_inf) fitted to the curve. ``select``, ``measure`` (masks
+    over the track's numbers): the analogue is looked for in one part of the track and the distance is measured in
+    another (the mean over that part)."""
     track, doy = np.asarray(track, np.float32), np.asarray(doy) % 365
+    near = track if select is None else track[:, np.asarray(select, bool)]
+    track = track if measure is None else track[:, np.asarray(measure, bool)]
     n = track.shape[0] - horizon - 1
     rng = np.random.default_rng(seed)
     starts = rng.choice(n, size=min(pairs, n), replace=False)
@@ -256,9 +287,8 @@ def analog_growth(track, doy, horizon: int, pairs: int = 400, season: int = 30, 
         ok = np.where((np.minimum(dd, 365 - dd) <= season) & (np.abs(np.arange(n) - i) > gap))[0]
         if ok.size == 0:  # a day with no other year to look in
             continue
-        d2 = ((track[ok] - track[i]) ** 2).mean(-1)
-        j = ok[np.argmin(d2)]
-        far.append(d2.mean())
+        j = ok[np.argmin(((near[ok] - near[i]) ** 2).mean(-1))]
+        far.append(((track[ok] - track[i]) ** 2).mean())
         curve += ((track[i:i + horizon + 1] - track[j:j + horizon + 1]) ** 2).mean(-1)
     if not far:
         raise ValueError(f"no analogues: {track.shape[0]} states are too few for a gap of {gap} and a season of {season} days")
@@ -280,7 +310,8 @@ def day_of_year(start: dt.date, n: int):
     return np.array([min((start + dt.timedelta(days=int(i))).timetuple().tm_yday - 1, 364) for i in range(n)])
 
 
-def attractor_from(feats: dict, fields, doy, w_lat, horizon: int = 32, ema_steps: int = 8, eps: float = 0.05, states=None, **analogues):
+def attractor_from(feats: dict, fields, doy, w_lat, horizon: int = 32, ema_steps: int = 8, eps: float = 0.05, states=None, band=None,
+                   turnover=None, **analogues):
     """The attractor of a reanalysis as the reward's region (``attractor.Attractor``) from what was read of it day by
     day: ``feats`` block -> ``[N, d]`` (``Globe.blocks``), ``fields`` a list of maps ``[N, lon, lat]`` that the
     short-term attractor is measured in, ``doy`` the days of the year, ``w_lat`` the latitudes' share of the area.
@@ -289,7 +320,14 @@ def attractor_from(feats: dict, fields, doy, w_lat, horizon: int = 32, ema_steps
     attractor around the march of the seasons. The track is the maps in units of their anomalies' spread; the tube
     around a trajectory comes from the analogues (``analog_growth``, ``lorenz_tube``), since the atmosphere cannot be
     run twice (``analogues``: further arguments of ``analog_growth``). ``context`` tells the time of the year. Returns
-    the attractor and a report (``track_sd``: the spreads)."""
+    the attractor and a report (``track_sd``: the spreads).
+
+    ``w_lat`` None: the ``fields`` are already numbers of equal weight (spherical-harmonic coefficients). ``band``
+    ``[B, D]``: the scale, largest first, of every number of the track; then every scale gets its own tube, from
+    analogues that are alike in that scale and the larger ones (what the smaller scales do is by then forgotten).
+    The record is too short for analogues of the small scales (they start near saturation and show no growth): such a
+    scale takes the rate of the next larger one times the ratio of their eddy-turnover rates ``turnover [B]``, which
+    is how errors grow in a turbulence (Lorenz 1969); without ``turnover`` the same rate."""
     from ncore.chaos import attractor as A
     feats = {b: np.asarray(v) for b, v in feats.items()}
     n = len(doy)
@@ -297,19 +335,33 @@ def attractor_from(feats: dict, fields, doy, w_lat, horizon: int = 32, ema_steps
     anom = {b: jnp.asarray(feats[b] - offset[b]) for b in feats}
     ema = A.running_mean(anom, ema_steps)
     mu, white, ref, d0 = A.cloud(ema)
-    w = np.sqrt(np.asarray(w_lat) * len(w_lat))
+    w = 1.0 if w_lat is None else np.sqrt(np.asarray(w_lat) * len(w_lat))
     anomaly = [np.asarray(x) - climatology(x, doy) for x in fields]
     sd = [float(a.std()) for a in anomaly]
-    curve, e_inf, rate = analog_growth(np.concatenate([(a / s_ * w).reshape(n, -1) for a, s_ in zip(anomaly, sd)], -1), doy, horizon, **analogues)
+    flat = np.concatenate([(a / s_ * w).reshape(n, -1) for a, s_ in zip(anomaly, sd)], -1)
+    curve, e_inf, rate = analog_growth(flat, doy, horizon, **analogues)
     growth = lorenz_tube(e_inf, rate, eps, horizon)
     track = np.concatenate([(np.asarray(x) / s_ * w).reshape(n, -1) for x, s_ in zip(fields, sd)], -1).astype(np.float32)
     year = 2.0 * np.pi * np.asarray(doy) / 365.0
+    by_scale, extra = {}, {}
+    if band is not None:
+        band = np.asarray(band, bool)
+        part = np.sqrt(band.sum(-1) / band.shape[-1])  # the mean over a scale's numbers -> its part of the mean over all
+        res = [analog_growth(flat, doy, horizon, select=band[:b + 1].any(0), measure=band[b], **analogues) for b in range(len(band))]
+        e_b, rate_b = np.array([r[1] for r in res]) * part, np.array([r[2] for r in res])
+        measured = np.isfinite(rate_b)
+        for b in range(1, len(band)):
+            if not measured[b]:
+                rate_b[b] = rate_b[b - 1] * (1.0 if turnover is None else float(turnover[b] / turnover[b - 1]))
+        g_b = np.stack([lorenz_tube(e, a, eps, horizon) for e, a in zip(e_b, rate_b)])
+        by_scale = dict(band=jnp.asarray(band, jnp.float32), growth_b=jnp.asarray(g_b, jnp.float32), e_inf_b=jnp.asarray(e_b, jnp.float32))
+        extra = dict(rate_b=rate_b, rate_measured=measured, analog_curve_b=np.stack([r[0] for r in res]) * part[:, None], e_inf_b=e_b)
     att = A.Attractor(states=states, track=jnp.asarray(track), ema=ema, obs_mu={b: v.mean(0) for b, v in anom.items()},
                       obs_sd={b: jnp.maximum(v.std(0), 1e-9) for b, v in anom.items()}, mu=mu, white=white, ref=ref, d0=d0,
                       growth=jnp.asarray(growth, jnp.float32), e_inf=jnp.asarray(e_inf, jnp.float32), eps=jnp.asarray(eps * e_inf, jnp.float32),
                       sigma=jnp.maximum(jnp.abs(jnp.asarray(feats["entropy"][:, :2])).mean(0), 1e-12), offset={b: jnp.asarray(v) for b, v in offset.items()},
-                      context=jnp.asarray(np.stack([np.sin(year), np.cos(year)], -1), jnp.float32))
-    return att, dict(features=feats, doy=np.asarray(doy), analog_curve=curve, e_inf=e_inf, rate=rate, track_sd=np.asarray(sd, np.float32))
+                      context=jnp.asarray(np.stack([np.sin(year), np.cos(year)], -1), jnp.float32), **by_scale)
+    return att, dict(features=feats, doy=np.asarray(doy), analog_curve=curve, e_inf=e_inf, rate=rate, track_sd=np.asarray(sd, np.float32), **extra)
 
 
 def data_attractor(data: dict, lat, level, start: dt.date, horizon: int = 32, ema_steps: int = 8, eps: float = 0.05, batch: int = 64):
