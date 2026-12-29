@@ -387,16 +387,35 @@ class GlobeOps:
             d[q] = d.get(q, 0.0) - c * part
         return self._state(**d)
 
+    held = None  # the turnover rates, if they are not to follow the flow (a constant epsilon, for comparison)
+    depth = {}  # {"z": D, "T": D}: over which depth (in sigma) the random eddies of a field stay alike; left out: one eddy for the whole column
+
+    def eddies(self, key, field: str, shape):
+        """``[layer, m, l]`` random numbers of variance 1, new in every (m, l) and alike in layers that lie close to each other: the
+        correlation of two layers is exp(-|sigma - sigma'| / D). The errors of a day are far from being the same in a whole column
+        (a quarter to a half of their energy is), and eddies that are the same in all layers move the pressure fields too much and
+        the temperature too little. The backscatter of ECMWF had the same fault and the same cure (Palmer et al. 2009, 5.2.2)."""
+        D = self.depth.get(field, 0.0)
+        if not D:
+            return jnp.broadcast_to(jax.random.normal(key, shape[-2:]), shape)
+        new = jax.random.normal(key, shape)
+        s = np.asarray(self.m.sigma)
+        like = np.exp(-np.abs(s[:, None] - s[None]) / D).astype(np.float32)
+        return jnp.einsum("ij,j...->i...", jnp.asarray(np.linalg.cholesky(like)), new)
+
+    def turn(self, x):
+        """[layer, l] how fast the eddies of every wavenumber turn over now, per unit of time: what makes epsilon a function of time."""
+        return self.m.turnover(x.vorticity) if self.held is None else self.held
+
     def renew(self, key, x, ren, h, quiet=False):
-        """Every eddy forgets a share of itself and a random one of the same size takes its place (``Earth.kick``); the
-        random eddy is one column of air: the same in all layers."""
+        """Every eddy forgets a share of itself and a random one of the same size takes its place (``Earth.kick``)."""
         m, out = self.m, {}
-        turn, l = m.turnover(x.vorticity), m.l_axis / self.k_c
+        turn, l = self.turn(x), m.l_axis / self.k_c
         for j, (q, terms) in enumerate(ren.items()):
             f = x.vorticity if q == "z" else x.temperature_variation
             keep = jnp.exp(-sum(jax.nn.relu(c) ** 2 * l**p for c, p in terms) * turn * h)
             size = root((f**2 * m.eddies).sum(-2) / m.eddies_n)
-            xi = 0.0 if quiet else jax.random.normal(jax.random.fold_in(key, j), f.shape[-2:])
+            xi = 0.0 if quiet else self.eddies(jax.random.fold_in(key, j), q, f.shape)
             out[q] = m.eddies * ((keep - 1.0) * f + (root(1.0 - keep**2) * size)[:, None, :] * xi)
         return self._state(**out)
 

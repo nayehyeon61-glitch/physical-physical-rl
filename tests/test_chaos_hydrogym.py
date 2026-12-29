@@ -43,5 +43,5 @@ def test_the_step_is_hydrogyms_own(flow):
     act = jnp.asarray([0.1, -0.05, 0.02, 0.0])
     theirs, _ = env._rollout(w, prm, env._control_field(act, prm))
     same = Kolmogorov(n=32, dt=float(prm.dt), substeps=int(round(float(prm.action_time) / float(prm.dt))))
-    ours = same.step(w, p, jnp.concatenate([act / 0.2, jnp.zeros(2)]))  # a unit action of a force term is 0.2 of HydroGym's
+    ours = same.step(w, p, jnp.concatenate([act / 0.2, jnp.zeros(same.n_terms - 4)]))  # a unit action of a force term is 0.2 of HydroGym's
     assert float(jnp.abs(theirs - ours).max()) < 1e-4 * float(jnp.abs(theirs).max())

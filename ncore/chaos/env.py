@@ -75,6 +75,10 @@ class EnvConfig(NamedTuple):
     #                    three equal parts: the balances of the given equations, the region of the attractor at that time, and how
     #                    fast structures die and are born in the interval (``EnsembleEnv._change``)
     agree: float = 0.5  # against a density (``Attractor.density``): the excess of the score, in units of the perfect one, that halves the reward
+    centred: bool = False  # the members of an ensemble are scattered about an analysis, that is the truth and a draw of the start's
+    #                    uncertainty, and not about the truth itself. To be judged by the truth's own path the truth must be one more draw
+    #                    from what the members are drawn from. Scattered about the truth they have a spread at the start for which there is
+    #                    no error, and an equation with the right noise looks as if it had too much
     clip: float = 0.0  # > 0: a step's features enter the running mean within this many spreads of the truth's (one bad
     #                    day, as the shock of a start from an analysis, must not blot out a week); 0: as they are
 
@@ -268,6 +272,8 @@ class EnsembleEnv(CorrectionEnv):
         i0 = jax.random.randint(k0, (), lo, hi) if start is None else jnp.asarray(start, jnp.int32)
         keys = jax.random.split(k1, M + 1)
         x0, before = (jax.tree.map(lambda s: s[i], att.states) for i in (i0, i0 - 1))
+        if self.cfg.centred:
+            x0 = self.model.perturb(jax.random.fold_in(k1, M + 1), x0, att.eps)
         x = jax.vmap(lambda k: self.model.perturb(k, x0, att.eps))(keys[:M])
         ema = {b: jnp.tile(att.ema[b][i0], (M, 1)) for b in blocks_of(att)}
         t = jnp.zeros((), jnp.int32)

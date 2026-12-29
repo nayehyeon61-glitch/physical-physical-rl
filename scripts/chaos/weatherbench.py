@@ -211,6 +211,7 @@ def ours(a, out, say):
     def forecasts(model, step):
         """``step(pair, params, key, c)``: all the members from all the dates."""
         eq = Q.WithEquation(model, GlobeOps(model, a.steps), terms, a.tau * model.day, a.steps)
+        eq.ops.depth = dict(zip("zT", a.depth or (found or {}).get("args", {}).get("depth", (0.0, 0.0))))
         slow = jax.jit(jax.vmap(lambda i: jax.tree.map(lambda v: v[-1], eq.pairs(jax.tree.map(lambda v: v[i], states), model.day))))(jnp.asarray(order))
         P0 = EarthParams()
 
@@ -289,6 +290,7 @@ def main():
     ap.add_argument("--reading-every", type=int, default=3)
     ap.add_argument("--errors", help="ours: the model's errors of a day (scripts/chaos/learn_errors.py)")
     ap.add_argument("--equation", help="ours: equation.json of scripts/chaos/find_equation.py globe")
+    ap.add_argument("--depth", type=float, nargs=2, metavar=("z", "T"), help="ours: the depth of the random eddies (GlobeOps.eddies); if not given, that of the equation's own search")
     ap.add_argument("--law", nargs="*", default=[], help="ours: further equations, name=term:strength,term:strength")
     ap.add_argument("--what", nargs="*", default=["law", "physics", "flow", "bare"], help="ours: the equations with the season's errors given, the same with N(x) given, "
                     "the flow matching model, the dry core alone")

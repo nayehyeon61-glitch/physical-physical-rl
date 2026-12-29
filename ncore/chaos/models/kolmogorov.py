@@ -220,10 +220,15 @@ class BoxOps:
             d = d - jnp.squeeze(c) * part[p]()
         return d
 
+    held = None  # the turnover rates, if they are not to follow the flow (a constant epsilon, for comparison)
+
+    def turn(self, x):
+        """[k] how fast the eddies of every wavenumber turn over now, per unit of time: what makes epsilon a function of time."""
+        return self.m.turns(x) / self.m.step_time if self.held is None else self.held
+
     def renew(self, key, x, ren, h, quiet=False):
         """Every eddy forgets a share of itself and a random one of the same size takes its place (``Earth.kick``)."""
-        m, top = self.m, self.m.shell.max() + 1
-        turn = m.turns(x) / m.step_time  # [k] per unit of time
+        top, turn = self.m.shell.max() + 1, self.turn(x)
         k = np.arange(top, dtype=np.float32) / self.k_c
         rate = sum(jax.nn.relu(c) ** 2 * k**p for c, p in ren["z"]) * turn
         size = A.root(jnp.zeros(top).at[self.shell].add(jnp.abs(x) ** 2 * self.eddies) / self.count)  # rms coefficient in the shell

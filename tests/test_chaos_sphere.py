@@ -145,6 +145,18 @@ def test_the_noise_renews_the_eddies_and_makes_no_energy(earth):
     assert per_day.shape == l.shape and 0.05 < per_day[(l >= 5) & (l <= 10)].max() < 5.0
 
 
+def test_the_random_eddies_are_alike_in_layers_that_lie_close(earth):
+    """With a depth D two layers get random numbers with the correlation exp(-|sigma - sigma'| / D), without one the same numbers."""
+    from ncore.chaos.models.earth import GlobeOps
+    m = earth[0] if isinstance(earth, tuple) else earth
+    ops, shape = GlobeOps(m, m.substeps), (len(m.sigma), 40, 500)
+    ops.depth = {"z": 0.3}
+    xi, column = (np.asarray(ops.eddies(jax.random.key(3), q, shape)).reshape(shape[0], -1) for q in ("z", "T"))
+    want = np.exp(-np.abs(np.asarray(m.sigma)[:, None] - np.asarray(m.sigma)[None]) / 0.3)
+    assert np.allclose(np.corrcoef(xi), want, atol=0.03) and np.allclose(xi.std(1), 1.0, atol=0.02)
+    assert (column == column[:1]).all() and abs(column.std() - 1.0) < 0.02
+
+
 def test_a_step_with_noise_has_a_derivative(earth):
     """In every direction, also where a wavenumber has no eddies and a strength is zero."""
     m, att, _ = earth

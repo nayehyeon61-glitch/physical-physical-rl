@@ -17,6 +17,7 @@ The strengths of a structure's terms come from its fit to the errors of one step
 cross-entropy method on the reward for the structures that are kept.
 """
 import argparse
+import copy
 import json
 import pathlib
 import sys
@@ -45,9 +46,10 @@ class Problem:
         self.eq, self.p, self.att, self.learn, self.test, self.fit, self.bands, self.a = eq, p, att, learn, test, fit, bands, a
 
     def runner(self, att, members, horizon, batch, judge=True):
-        """``judge``: with the reward in intervals of time (against the generated attractor); without: the return of the test."""
+        """``judge``: with the reward in intervals of time (against the generated attractor); without: the return of the test,
+        in which the truth's own path is the judge (``EnvConfig.centred``)."""
         marks = tuple(m for m in self.a.marks if m < horizon) or (0,)
-        cfg = EnvConfig(horizon=horizon, clip=5.0, marks=marks if judge else (), **DENSITY)
+        cfg = EnvConfig(horizon=horizon, clip=5.0, marks=marks if judge else (), centred=not judge and self.a.around == "analysis", **DENSITY)
         env = EnsembleEnv(self.eq, self.p, cfg, None, members)
         J, T, ctx = len(marks), att.growth.shape[0] - 1, 0 if att.context is None else att.context.shape[-1]
         which = jnp.asarray(np.searchsorted(marks, np.arange(T + 1), side="right") - 1)
@@ -268,6 +270,7 @@ def globe(a, say):
     pick = lambda names: tuple(v for v in Q.vocabulary(("z", "T"), second=False) if v.name[2:] in names and v.name != "T:fric[m]")  # noqa: E731
     terms = pick(GLOBE)
     eq = Q.WithEquation(core, GlobeOps(core, a.every), terms, a.tau * core.day, a.every)
+    eq.ops.depth = dict(zip("zT", a.depth))
     pairs = eq.pairs(truth.states, core.day)
     # the numbers of a state by variable and total wavenumber; divergence and surface pressure follow the other two
     L, K = int(core.wavenumber.max()) + 1, len(core.sigma)
@@ -287,6 +290,7 @@ def globe(a, say):
         sys.exit()
     terms = pick(GLOBE + FOLLOW)
     eq = Q.WithEquation(core, GlobeOps(core, a.every), terms, a.tau * core.day, a.every)
+    eq.ops.depth = dict(zip("zT", a.depth))
     fit = fit.with_power(eq, np.r_[np.arange(L), np.arange(L), 0], float(L - 1))
     starts = np.unique(np.linspace(12, cut - a.horizon - 2, a.starts).astype(int))
     f = pathlib.Path(a.out) / "density.npz"
@@ -298,7 +302,13 @@ def globe(a, say):
         dens = generate.density(gen, p, truth, starts, a.draws, a.horizon, jax.random.key(2), batch=2)
         np.savez(f, track=np.asarray(dens.track), half=np.asarray(dens.half), starts=starts)
     say(f"the density of {len(starts)} starts, {dens.track.shape[2]} members, {a.horizon} days")
-    w = np.load(a.wandered)  # the free runs: features without the season's march, as ``generate.wander`` gives them
+    runs = pathlib.Path(a.wandered or pathlib.Path(a.out) / "free_runs.npz")
+    if not runs.exists():  # the climate of the flow matching model: long runs from days of the learning years
+        first = np.linspace(12, cut - a.wander - 2, a.wanderers).astype(int)
+        feats, _ = generate.wander(gen, p, truth, first, a.wander, jax.random.key(3))
+        np.savez(runs, starts=first, **{f"f_{k}": np.swapaxes(v, 0, 1).astype(np.float32) for k, v in feats.items()})
+        say(f"{a.wanderers} free runs of {a.wander} days")
+    w = np.load(runs)  # features without the season's march, as ``generate.wander`` gives them
     feats = {k[2:]: np.swapaxes(w[k], 0, 1) for k in w.files if k.startswith("f_")}
     truth = truth._replace(states=pairs)
     att = generate.generated(truth, dens, feats, w["starts"], skip=30)
@@ -352,16 +362,20 @@ def main():
     ap.add_argument("--path", action="store_true", help="begin the search also at the equations that the errors of one step ask for, term by term")
     ap.add_argument("--compare", action="store_true", help="learn epsilon(t) also by the return of the whole episode, to see what the intervals are worth")
     ap.add_argument("--test-starts", type=int, default=48)
+    ap.add_argument("--around", choices=("analysis", "truth"), default="analysis", help="the test: what the members of an ensemble are scattered about at the start (EnvConfig.centred)")
     ap.add_argument("--batch", type=int, default=32)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--data", help="globe: ERA5 (scripts/chaos/era5_fetch.py)")
-    ap.add_argument("--wandered", help="globe: the free runs of the flow matching model")
+    ap.add_argument("--wandered", help="globe: the free runs of the flow matching model (free_runs.npz in --out if not given; made if it is not there)")
     ap.add_argument("--stage1", help="globe: equation.json of the box, where the search begins")
     ap.add_argument("--given", choices=("season", "physics"), default="season", help="globe: what stands beside the primitive equations: the errors that come back every year, or also "
                     "the part of the errors that the state of the air foretells (P + N, as in NeuralGCM)")
+    ap.add_argument("--depth", type=float, nargs=2, default=(0.0, 0.0), metavar=("z", "T"), help="globe: over which depth, in sigma, the random eddies of the vorticity and "
+                    "of the temperature stay alike (GlobeOps.eddies); 0: one eddy for the whole column")
     ap.add_argument("--pairs", type=int, default=112, help="globe: days whose error is read by every term")
     ap.add_argument("--stop-after-fit", action="store_true")
-    ap.add_argument("--only-test", nargs="*", help="no search: test the known equations and these (terms joined by +)")
+    ap.add_argument("--only-test", nargs="*", help="no search: test the known equations and these (terms joined by +; hyper.one=0.015+renew.8=0.5 for strengths other than those of the fit)")
+    ap.add_argument("--known", nargs="*", help="with --only-test: which of the known equations beside the given one alone (all if not given)")
     a = ap.parse_args()
     a.marks = tuple(a.marks if a.marks is not None else {"box": (0, 3, 6, 9), "globe": (0, 1, 2, 4, 7)}[a.where])
     out, t0 = pathlib.Path(a.out), time.time()
@@ -372,15 +386,16 @@ def main():
     short = [n.split(":", 1)[1] if len(eq.fields) == 1 else n for n in names]
     index = {n: i for i, n in enumerate(short)}
     if a.only_test:  # the equations of the literature and a few of ours, without a search
-        laws = {k: (pb.fit.strengths([index[x] for x in v]) if v else np.zeros(eq.n_terms)) for k, v in known.items()}
+        laws = {k: (pb.fit.strengths([index[x] for x in v]) if v else np.zeros(eq.n_terms)) for k, v in known.items() if a.known is None or k in ("nothing", *a.known)}
         for q in a.only_test:
-            laws[q] = pb.fit.strengths([index[x] for x in q.split("+")])
+            laws[q] = law_of(q.removesuffix(CONSTANT), index, pb.fit)
         for k, c in laws.items():
             say(f"{k:28s} {({short[i]: round(float(c[i]), 4) for i in np.nonzero(c)[0]})}  one step: takes off {np.round(pb.fit.taken(c, pb.bands), 3)}  likelihood {pb.fit.score(c):.3f}")
         res = judge_all(pb, truth, gen, laws, a, say)
         json.dump(dict(args=vars(a), laws={k: v.tolist() for k, v in laws.items()}, terms=names, test=res), open(out / "known.json", "w"), indent=1)
         run = pb.runner(pb.att, a.members, a.horizon, a.batch)
         starts = np.asarray(pb.learn)[:: max(1, len(pb.learn) // 24)][:24]
+        laws = {k: v for k, v in laws.items() if not k.endswith(CONSTANT)}
         ret, info = run(np.stack(list(laws.values())), jax.random.split(jax.random.key(11), len(starts)), starts)
         for i, k in enumerate(laws):
             d = ret[i] - ret[0]
@@ -465,14 +480,39 @@ def main():
                             for s, v in archive.items()]), open(out / "equation.json", "w"), indent=1)
 
 
+CONSTANT = "@constant"  # after an equation of --only-test: with epsilon held at its mean over the days learnt from
+
+
+def constant(eq, states):
+    """``eq`` with the turnover rates, and so epsilon, held at their mean over ``states``."""
+    eq = copy.copy(eq)
+    eq.ops = copy.copy(eq.ops)
+    eq.ops.held = jax.lax.map(eq.ops.turn, states.x, batch_size=32).mean(0)
+    return eq
+
+
+def law_of(text, index, fit):
+    """``hyper.one=0.015+renew.8=0.5``: the strengths of an equation written out; a term without a number has that of the fit of one step."""
+    parts = [q.partition("=") for q in text.split("+")]
+    c = np.array(fit.strengths([index[x] for x, _, _ in parts]), np.float64)
+    for x, _, v in parts:
+        c[index[x]] = float(v) if v else c[index[x]]
+    return c
+
+
 def judge_all(pb, truth, gen, laws, a, say):
     """The equations and the flow matching model itself on the starts of the test: against the truth's own path (the energy
     score by scale) and against the truth's attractor."""
     eq = pb.eq
     final = pb.runner(truth, a.members, a.test_horizon or a.horizon, a.batch, judge=False)
-    res = table(final, laws, pb.test, a, a.members)
-    H = a.test_horizon or a.horizon
-    env = EnsembleEnv(Wrapped(gen), pb.p, EnvConfig(horizon=H, clip=5.0, **DENSITY), None, a.members)
+    H, still = a.test_horizon or a.horizon, {k: v for k, v in laws.items() if k.endswith(CONSTANT)}
+    res = table(final, {k: v for k, v in laws.items() if k not in still}, pb.test, a, a.members)
+    if still:
+        some = np.linspace(1, int(a.share * len(truth.track)) - 1, 192).astype(int)  # of the part that is learnt from
+        follows, pb.eq = pb.eq, constant(pb.eq, jax.tree.map(lambda v: v[some], truth.states))
+        res.update({k: v for k, v in table(pb.runner(truth, a.members, H, a.batch, judge=False), {"nothing": 0.0 * next(iter(still.values())), **still}, pb.test, a, a.members).items() if k != "nothing"})
+        pb.eq = follows
+    env = EnsembleEnv(Wrapped(gen), pb.p, EnvConfig(horizon=H, clip=5.0, centred=a.around == "analysis", **DENSITY), None, a.members)
     f = jax.jit(lambda k, i: jax.lax.map(lambda q: (lambda tr, info, ret: (ret, info))(*env.rollout(lambda c, o: c, jnp.zeros(gen.n_terms), q[0], truth, q[1])), (k, i), batch_size=a.batch))
     ret, info = f(jax.random.split(jax.random.key(7), len(pb.test)), jnp.asarray(pb.test, jnp.int32))
     first = next(iter(laws))

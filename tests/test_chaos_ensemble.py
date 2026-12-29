@@ -59,6 +59,26 @@ def test_an_episode_of_an_ensemble(lorenz):
     assert bool((info["score_b"][..., 0] <= info["err"] * 1.0001 + 1e-6).all())  # what the members' distance takes off the error
 
 
+def test_the_truth_is_one_more_member_of_a_centred_ensemble(lorenz):
+    """About an analysis the error of the members' mean at the start is their spread (times 1 + 1/M), as for a truth that is
+    drawn from what the members are drawn from. Scattered about the truth itself they have the spread without the error."""
+    task, att = lorenz
+    M = 6
+
+    def error_over_spread(centred):
+        env = EnsembleEnv(task.model, task.p_model, EnvConfig(horizon=4, centred=centred), task.terms, members=M)
+
+        def one(k):
+            s = env.reset(k, att)[0]
+            x = jax.vmap(lambda u: env.model.track(u, env.p).reshape(-1))(s.x)
+            return ((x.mean(0) - att.track[s.i0]) ** 2).mean(), x.var(0, ddof=1).mean()
+
+        err, var = jax.jit(jax.vmap(one))(jax.random.split(jax.random.key(8), 400))
+        return float(jnp.sqrt(err.mean() / (var.mean() * (1 + 1 / M))))
+
+    assert error_over_spread(True) == pytest.approx(1.0, abs=0.12) and error_over_spread(False) == pytest.approx(np.sqrt(1 / (M + 1)), abs=0.08)
+
+
 def test_cemrl_learns_from_an_ensemble(lorenz):
     task, att = lorenz
     env = EnsembleEnv(task.model, task.p_model, EnvConfig(horizon=8), task.terms, members=2)
