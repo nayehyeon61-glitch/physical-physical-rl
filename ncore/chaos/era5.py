@@ -1,0 +1,305 @@
+"""ERA5 itself as the truth: reading the reanalysis, and the physics of the reward computed from the data.
+
+``Store`` reads a zarr (version 2) store of ERA5 on pressure levels without any zarr library: the public copies of
+WeatherBench 2 (Rasp et al. 2024) on Google Cloud, or the same layout on a disk. ``WB2_64x32`` is the coarsest one:
+6-hourly 1959-2023, 13 levels, 64 x 32 points, with u, v, T, the vertical velocity omega, the surface pressure, the
+orography and the radiation at the top of the atmosphere. Arrays come as ``[time, level, lon, lat]``.
+
+``Globe`` is the reward's physics in pressure coordinates (Peixoto & Oort ch. 14; Frisius & Fraedrich 4.7.2), written
+for fields ``[level, lon, lat]`` in SI units so that the reanalysis and a model interpolated to the same levels are read
+in exactly the same way. Everything comes from the state: u, v, T, omega (and the surface pressure, the orography and
+the column's heating where there are any). The vectors have the layout of the plane's and of ``models.sphere``:
+
+    energy     A_Z, A_E, K_E, K_Z (J/kg), the generation G_Z by the heating (W/kg; the heating is the residual of the
+               thermodynamic equation: for the data the sun's radiation and the latent heat together), the conversions
+               A_Z -> A_E -> K_E -> K_Z and A_Z -> K_Z, the work of the mountains' pressure drag on the zonal wind
+    geometry   the transfers of the Eliassen-Palm flux's two parts for the long and the cyclone waves, the lean of the
+               troughs with latitude (upper, lower half) and with height, and the standing long wave against the
+               mountains: its correlation with the orography and its quadrature (> 0: ridge upstream)
+    wave       the eastward angular phase speed (radians per day) of zonal wavenumbers 1-6 in middle latitudes, from
+               the turning of the wave between two states
+    entropy    -<Q' / T>, the entropy the heating takes out (heat in where it is warm, out where it is cold), the
+               dissipation implied by the kinetic-energy budget over T, and a free place
+"""
+from __future__ import annotations
+
+import concurrent.futures
+import datetime as dt
+import json
+import os
+import urllib.request
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from ncore.chaos import plane
+from ncore.chaos.spectral import Grid
+
+WB2_64x32 = "https://storage.googleapis.com/weatherbench2/datasets/era5/1959-2023_01_10-6h-64x32_equiangular_conservative.zarr"
+RADIUS, GRAVITY, R_DRY, CP, KAPPA, P0 = 6.371e6, 9.80665, 287.0, 1004.0, 287.0 / 1004.0, 1.0e5
+
+
+class Store:
+    def __init__(self, root: str = WB2_64x32, cache: str | None = None):
+        self.root, self.cache = root.rstrip("/"), cache
+        self.meta = json.loads(self._get(".zmetadata"))["metadata"]
+        self.level = self._array("level", (0,)).astype(np.float64) * 100.0  # Pa
+        self.lat = np.radians(self._array("latitude", (0,)))
+        self.lon = np.radians(self._array("longitude", (0,)))
+        units = self.meta["time/.zattrs"]["units"]  # "hours since 1959-01-01"
+        self.t0 = dt.datetime.fromisoformat(units.split("since")[1].strip()[:10])
+        self.hours = int(units.split()[0] == "hours")
+        self.step_hours = 6
+
+    def _get(self, key: str) -> bytes:
+        if not self.root.startswith("http"):
+            return open(os.path.join(self.root, key), "rb").read()
+        path = os.path.join(self.cache, key.replace("/", "__")) if self.cache else None
+        if path and os.path.exists(path):
+            return open(path, "rb").read()
+        for attempt in range(4):
+            try:
+                data = urllib.request.urlopen(f"{self.root}/{key}", timeout=120).read()
+                break
+            except Exception:  # noqa: BLE001
+                if attempt == 3:
+                    raise
+        if path and key.count("/") == 0:  # only the small files are kept
+            os.makedirs(self.cache, exist_ok=True)
+            open(path, "wb").write(data)
+        return data
+
+    def _array(self, var: str, chunk: tuple) -> np.ndarray:
+        import numcodecs
+        z = self.meta[f"{var}/.zarray"]
+        raw = self._get(f"{var}/" + ".".join(str(c) for c in chunk))
+        if z["compressor"] is not None:
+            raw = numcodecs.get_codec(z["compressor"]).decode(raw)
+        return np.frombuffer(raw, dtype=z["dtype"]).reshape(z["chunks"])[tuple(slice(0, s) for s in z["shape"])] if len(z["shape"]) == 1 \
+            else np.frombuffer(raw, dtype=z["dtype"]).reshape(z["chunks"])
+
+    def index(self, day: dt.date, hour: int = 0) -> int:
+        return ((dt.datetime(day.year, day.month, day.day) - self.t0).days * 24 + hour) // self.step_hours
+
+    def read(self, var: str, start: dt.date, days: int, every_hours: int = 24, threads: int = 8) -> np.ndarray:
+        """``days`` days of ``var`` from ``start`` at 00 UTC, one state every ``every_hours``: ``[T, (level,) lon, lat]``."""
+        z = self.meta[f"{var}/.zarray"]
+        if len(z["shape"]) == 2:
+            return self._array(var, (0, 0))
+        idx = self.index(start) + np.arange(days * 24 // every_hours) * (every_hours // self.step_hours)
+        n = z["chunks"][0]
+        chunks = sorted(set(idx // n))
+        tail = (0,) * (len(z["shape"]) - 1)
+
+        def one(c):
+            a = self._array(var, (int(c),) + tail)
+            return c, a[idx[idx // n == c] % n].astype(np.float32)
+
+        with concurrent.futures.ThreadPoolExecutor(threads) as ex:
+            parts = dict(ex.map(one, chunks))
+        return np.concatenate([parts[c] for c in chunks])
+
+
+class Globe:
+    """The reward's physics for fields ``[level, lon, lat]`` on pressure levels ``p`` (Pa, top first) and latitudes
+    ``lat`` (radians, south first)."""
+
+    def __init__(self, p, lat, nlon: int, orography=None, p_surface: float = 1.013e5):
+        self.p, self.lat = np.asarray(p, np.float64), np.asarray(lat, np.float64)
+        edges = np.concatenate([[0.0], 0.5 * (self.p[1:] + self.p[:-1]), [p_surface]])
+        self.dm = (np.diff(edges) / p_surface).astype(np.float32)  # the share of the mass in every layer
+        half = 0.5 * np.gradient(self.lat)
+        w = np.sin(self.lat + half) - np.sin(self.lat - half)
+        self.w_lat = (w / w.sum()).astype(np.float32)
+        self.cos, self.tan, self.sign = np.cos(self.lat).astype(np.float32), np.tan(self.lat).astype(np.float32), np.sign(self.lat).astype(np.float32)
+        self.ddphi = np.gradient(np.eye(len(self.lat)), self.lat, axis=0).T.astype(np.float32)  # f @ ddphi = df/dphi
+        self.ddp = np.gradient(np.eye(len(self.p)), self.p, axis=0).astype(np.float32)  # ddp @ f = df/dp
+        self.pk = ((self.p / P0) ** KAPPA).astype(np.float32)[:, None]
+        self.pl = self.p.astype(np.float32)[:, None]
+        self.upper, self.lower = (self.p < 5.0e4).astype(np.float32), (self.p >= 5.0e4).astype(np.float32)
+        self.mid = ((np.abs(self.lat) > np.radians(30)) & (np.abs(self.lat) < np.radians(60))).astype(np.float32)
+        self.north = ((self.lat > np.radians(30)) & (self.lat < np.radians(60))).astype(np.float32)
+        self.g = Grid(nlon, len(self.lat))  # for the zonal Fourier helpers of ``plane`` only
+        self.m = np.arange(1, nlon // 2 + 1, dtype=np.float32)
+        self.h = None if orography is None else np.asarray(orography, np.float32)
+        if self.h is not None:  # the mountains' slope to the east and their long waves
+            k = np.fft.fftfreq(nlon, 1.0 / nlon)[:, None]
+            self.dhdx = (np.real(np.fft.ifft(1j * k * np.fft.fft(self.h, axis=0), axis=0)) / (RADIUS * self.cos)).astype(np.float32)
+            self.h_m = (np.fft.fft(self.h, axis=0) / nlon)[1:plane.LONG + 1].astype(np.complex64)
+        self.mass = p_surface / GRAVITY  # kg/m^2: times a per-mass rate gives W/m^2
+
+    def mean(self, a):
+        """Mass-weighted global mean of a profile ``[level, lat]``."""
+        return ((a * self.w_lat).sum(-1) * self.dm).sum()
+
+    def above(self, f: dict):
+        """``[level, lat]`` the share of the longitudes where a pressure level is above the ground (1 without ``ps``):
+        the reanalysis is extrapolated below the ground, and that mass does not exist (Boer 1982)."""
+        return (self.pl[:, :, None] < f["ps"][None]).mean(-2) if "ps" in f else jnp.ones((len(self.p), len(self.lat)))
+
+    def _stability(self, Tz):
+        Tg = (Tz * self.w_lat).sum(-1, keepdims=True)  # the mean over a pressure surface
+        theta_g = Tg / self.pk
+        gamma = -KAPPA * theta_g / (Tg * self.pl * (self.ddp @ theta_g))  # 1/K
+        return Tg, gamma
+
+    def heating(self, f: dict, prev: dict, dt_days: float = 1.0):
+        """The zonal-mean heating ``[level, lat]`` (K/s) that the state asks for: the residual of the thermodynamic
+        equation, d[T]/dt + mean and eddy advection - the adiabatic warming. For the reanalysis this is the sun's
+        radiation, the release of latent heat and the heat from the ground together."""
+        zm, cov = (lambda x: x.mean(-2)), (lambda x, y: (Grid.eddy(x) * Grid.eddy(y)).mean(-2))
+        T, v, w = f["T"], f["v"], f["w"]
+        Tz, vz, wz, vT, wT = zm(T), zm(v), zm(w), cov(v, T), cov(w, T)
+        return ((Tz - zm(prev["T"])) / (dt_days * 86400.0) + vz * (Tz @ self.ddphi) / RADIUS + wz * (self.ddp @ Tz - KAPPA * Tz / self.pl)
+                + ((vT * self.cos) @ self.ddphi) / (RADIUS * self.cos) + self.ddp @ wT - KAPPA * wT / self.pl)
+
+    def energy_cycle(self, f: dict, prev: dict | None = None, dt_days: float = 1.0) -> dict:
+        """f: u, v (m/s), T (K), w (omega, Pa/s) ``[level, lon, lat]``, optional ps (Pa, with the orography given to the
+        Globe). ``prev``: the fields ``dt_days`` earlier, for the heating. Per unit mass: J/kg and W/kg (times ``mass``:
+        per m^2). In a steady state G_ZA = C_ZA_EA + C_ZA_ZK, and all that reaches the kinetic energy is dissipated."""
+        zm, cov = (lambda x: x.mean(-2)), (lambda x, y: (Grid.eddy(x) * Grid.eddy(y)).mean(-2))
+        ddphi = lambda x: x @ self.ddphi  # noqa: E731
+        u, v, T, w = f["u"], f["v"], f["T"], f["w"]
+        uz, vz, Tz, wz = zm(u), zm(v), zm(T), zm(w)
+        Tg, gamma = self._stability(Tz)
+        Td, wd = Tz - Tg, wz - (wz * self.w_lat).sum(-1, keepdims=True)
+        above = self.above(f)
+        mean = lambda a: self.mean(a * above)  # noqa: E731
+        o = {"E_ZA": 0.5 * CP * mean(gamma * Td**2), "E_EA": 0.5 * CP * mean(gamma * cov(T, T)),
+             "E_EK": 0.5 * mean(cov(u, u) + cov(v, v)), "E_ZK": 0.5 * mean(uz**2 + vz**2),
+             "C_ZA_EA": -CP * mean(gamma * (cov(v, T) * ddphi(Tz) / RADIUS + self.pk * cov(w, T) * (self.ddp @ (Td / self.pk)))),
+             "C_EA_EK": -R_DRY * mean(cov(w, T) / self.pl), "C_ZA_ZK": -R_DRY * mean(wd * Td / self.pl),
+             "C_EK_ZK": mean(cov(u, v) * self.cos * ddphi(uz / self.cos) / RADIUS + cov(v, v) * ddphi(vz) / RADIUS - vz * cov(u, u) * self.tan / RADIUS
+                             + cov(w, u) * (self.ddp @ uz) + cov(w, v) * (self.ddp @ vz))}
+        zero = 0.0 * o["E_ZK"]
+        o["G_ZA"], o["C_TOPO"], o["S_HEAT"] = zero, zero, zero
+        if prev is not None:
+            Q = self.heating(f, prev, dt_days)
+            o["G_ZA"] = CP * mean(gamma * (Q - (Q * self.w_lat).sum(-1, keepdims=True)) * Td)
+            o["S_HEAT"] = -CP * mean((Q - mean(Q) / mean(1.0 + 0.0 * Q)) / Tz)  # heat in where it is warm, out where it is cold: > 0
+        if "ps" in f and self.h is not None:  # the pressure drag of the mountains on the atmosphere, -[p_s dh/dx], times [u] at the ground
+            drag = -(Grid.eddy(f["ps"]) * self.dhdx).mean(-2)
+            o["C_TOPO"] = (uz[-1] * drag * self.w_lat).sum() / self.mass
+        return o
+
+    def blocks(self, f: dict, prev: dict | None = None, dt_days: float = 1.0) -> dict:
+        """The four vectors. ``prev``: the fields one step (``dt_days``) earlier, for the phase speeds."""
+        g, m = self.g, self.m
+        e = self.energy_cycle(f, prev, dt_days)
+        u, v, T = f["u"], f["v"], f["T"]
+        zm = lambda x: x.mean(-2)  # noqa: E731
+        ddphi = lambda x: x @ self.ddphi  # noqa: E731
+        above = self.above(f)
+        part = lambda prof, which: ((prof * above * self.w_lat).sum(-1) * self.dm * which).sum(-1)  # noqa: E731  [.., level, lat] -> a share of the mass
+        band = lambda x_m: jnp.stack(plane._bands(x_m))  # noqa: E731
+        mv = lambda a: jnp.moveaxis(a, 1, 0)  # noqa: E731  [level, M, lat] -> [M, level, lat]
+        Tz, uz = zm(T), zm(u)
+        _, gamma = self._stability(Tz)
+        uv_m, vT_m, vv_m = plane._cov_m(g, u, v), plane._cov_m(g, v, T), plane._cov_m(g, v, v)
+        conv_bt = band(jnp.moveaxis(part(-mv(uv_m) * self.cos * ddphi(uz / self.cos) / RADIUS, 1.0), 0, -1))
+        conv_bc = band(jnp.moveaxis(part(-CP * gamma * mv(vT_m) * ddphi(Tz) / RADIUS, 1.0), 0, -1))
+        # psi_m = v_m a cos(lat) / (i m): the waves of the stream function are read from the meridional wind
+        flux = lambda which: band(jnp.moveaxis(part(mv(uv_m) * self.sign * self.cos, which), 0, -1))  # noqa: E731
+        amp = lambda which: band(jnp.moveaxis(part(mv(vv_m) * self.cos**2, which), 0, -1) / m)  # noqa: E731  sum of m var_m(psi / a)
+        tilt_h = jnp.stack([-flux(w_) / (amp(w_) + 1e-6) for w_ in (self.upper, self.lower)])
+        layer = lambda x, which: (x * (which * self.dm)[:, None, None]).sum(0) / (which * self.dm).sum()  # noqa: E731
+        a_up, a_lo = g.xfft(layer(v, self.upper))[1:g.nx // 2 + 1], g.xfft(layer(v, self.lower))[1:g.nx // 2 + 1]  # [M, lat]
+        cross = ((a_up * jnp.conj(a_lo)) * (self.w_lat * self.mid)).sum(-1)
+        co, quad = plane._bands(jnp.real(cross)), plane._bands(jnp.imag(cross))  # the upper wave to the west of the lower one: > 0
+        tilt_v = jnp.stack([jnp.sin(jnp.arctan2(q, c)) for q, c in zip(quad, co)])
+        topo = jnp.zeros(2)
+        if self.h is not None:  # the standing long waves of the lower half against the mountains, 30-60 N
+            psi_m = a_lo[:plane.LONG] * self.cos / (1j * m[:plane.LONG, None])
+            wgt = self.w_lat * self.north
+            norm = jnp.sqrt(((jnp.abs(psi_m) ** 2) * wgt).sum() * float(((np.abs(self.h_m) ** 2) * wgt).sum())) + 1e-9
+            c = (psi_m * np.conj(self.h_m) * wgt).sum()
+            topo = jnp.stack([jnp.real(c), jnp.imag(c)]) / norm  # psi = A cos(m x + theta), h = cos(m x): c ~ exp(i theta), ridge upstream for theta > 0
+        geometry = jnp.concatenate([conv_bt, tilt_h.reshape(-1), conv_bc, tilt_v, -e["C_TOPO"][None], topo])
+        wave = jnp.zeros(6)
+        if prev is not None:
+            b_up = g.xfft(layer(prev["v"], self.upper))[1:7]
+            turn = ((a_up[:6] * jnp.conj(b_up)) * (self.w_lat * self.mid)).sum(-1)
+            wave = -jnp.arctan2(jnp.imag(turn), jnp.real(turn)) / (m[:6] * dt_days)
+        Tmean = self.mean(Tz)
+        entropy = jnp.stack([e["S_HEAT"], (e["C_EA_EK"] + e["C_ZA_ZK"]) / Tmean, 0.0 * Tmean])
+        return {"energy": jnp.stack([e[k] for k in plane.ENERGY_KEYS]), "geometry": geometry, "wave": wave, "entropy": entropy}
+
+
+# ---- the attractor of the reanalysis
+def climatology(x, doy, window: int = 31):
+    """The mean of ``x [N, ..]`` for every day of the year, smoothed over ``window`` days, at each of the N days."""
+    x, doy = np.asarray(x, np.float64), np.asarray(doy) % 365
+    tot, cnt = np.zeros((365,) + x.shape[1:]), np.zeros(365)
+    np.add.at(tot, doy, x)
+    np.add.at(cnt, doy, 1.0)
+    clim = tot / np.maximum(cnt, 1.0).reshape((-1,) + (1,) * (x.ndim - 1))
+    pad = window // 2
+    ext = np.concatenate([clim[-pad:], clim, clim[:pad]])
+    smooth = np.stack([ext[i:i + window].mean(0) for i in range(365)])
+    return smooth[doy].astype(np.float32)
+
+
+def analog_growth(track, doy, horizon: int, pairs: int = 400, season: int = 30, gap: int = 180, seed: int = 0):
+    """The growth of the distance between analogues: for ``pairs`` days the nearest other state of the same season
+    (within ``season`` days of the year, at least ``gap`` days away), followed for ``horizon`` days. Returns the rms
+    distance at every lead ``[horizon + 1]``, the rms distance of unrelated states of the same season and the rate
+    ``a`` (per day) of Lorenz's law dE/dt = a E (1 - E / E_inf) fitted to the curve."""
+    track, doy = np.asarray(track, np.float32), np.asarray(doy) % 365
+    n = track.shape[0] - horizon - 1
+    rng = np.random.default_rng(seed)
+    starts = rng.choice(n, size=min(pairs, n), replace=False)
+    curve, far = np.zeros(horizon + 1), []
+    for i in starts:
+        dd = np.abs(doy[:n] - doy[i])
+        ok = np.where((np.minimum(dd, 365 - dd) <= season) & (np.abs(np.arange(n) - i) > gap))[0]
+        d2 = ((track[ok] - track[i]) ** 2).mean(-1)
+        j = ok[np.argmin(d2)]
+        far.append(d2.mean())
+        curve += ((track[i:i + horizon + 1] - track[j:j + horizon + 1]) ** 2).mean(-1)
+    growth, e_inf = np.sqrt(curve / len(starts)), float(np.sqrt(np.mean(far)))
+    y = np.clip(growth / e_inf, 1e-3, 0.98)
+    lead = np.arange(horizon + 1)
+    use = y < 0.95
+    rate = float(np.polyfit(lead[use], np.log(y[use] / (1 - y[use])), 1)[0]) if use.sum() > 2 else float("nan")
+    return growth, e_inf, rate
+
+
+def lorenz_tube(e_inf: float, rate: float, eps: float, horizon: int):
+    """The short-term attractor's radius at every lead for a first error of ``eps`` times ``e_inf`` under Lorenz's law."""
+    return e_inf / (1.0 + (1.0 / eps - 1.0) * np.exp(-rate * np.arange(horizon + 1)))
+
+
+def data_attractor(data: dict, lat, level, start, horizon: int = 32, ema_steps: int = 8, eps: float = 0.05, batch: int = 64, states=None):
+    """The attractor of the reanalysis as the reward's region (``attractor.Attractor``), from daily fields
+    ``data`` = {u, v, T, w: [N, level, lon, lat], ps: [N, lon, lat], zs: [lon, lat] (the surface's geopotential)}.
+
+    The features of every day are taken as anomalies from the mean of their day of the year (``offset``), so the region
+    is the attractor around the march of the seasons. The track of the short-term attractor is the meridional wind at
+    500 hPa and the temperature at 850 hPa as anomalies in units of their spread. Returns the attractor, the Globe and
+    a report with the raw features."""
+    from ncore.chaos import attractor as A
+    level = np.asarray(level)
+    globe = Globe(level, lat, data["u"].shape[-2], orography=np.asarray(data["zs"]) / GRAVITY)
+    n = data["u"].shape[0]
+    doy = np.array([(start + dt.timedelta(days=int(i))).timetuple().tm_yday - 1 for i in range(n)])
+
+    dev = {k: jnp.asarray(data[k]) for k in ("u", "v", "T", "w", "ps")}
+    feats = jax.jit(lambda idx: jax.lax.map(lambda i: globe.blocks({k: dev[k][i] for k in dev}, {k: dev[k][i - 1] for k in dev}), idx, batch_size=batch))(jnp.arange(1, n))
+    feats = {b: np.asarray(v) for b, v in feats.items()}
+    doy = doy[1:]
+    offset = {b: climatology(v, doy) for b, v in feats.items()}
+    anom = {b: jnp.asarray(feats[b] - offset[b]) for b in feats}
+    ema = A.running_mean(anom, ema_steps)
+    mu, white, ref, d0 = A.cloud(ema)
+    k500, k850 = int(np.argmin(np.abs(level - 5.0e4))), int(np.argmin(np.abs(level - 8.5e4)))
+    w = np.sqrt(globe.w_lat * len(globe.w_lat))
+    fields = [np.asarray(data["v"][1:, k500]), np.asarray(data["T"][1:, k850])]
+    track = np.concatenate([((x - climatology(x, doy)) / (x - climatology(x, doy)).std() * w).reshape(n - 1, -1) for x in fields], -1)
+    curve, e_inf, rate = analog_growth(track, doy, horizon)
+    growth = lorenz_tube(e_inf, rate, eps, horizon)
+    att = A.Attractor(states=states, track=jnp.asarray(track), ema=ema, obs_mu={b: v.mean(0) for b, v in anom.items()},
+                      obs_sd={b: jnp.maximum(v.std(0), 1e-9) for b, v in anom.items()}, mu=mu, white=white, ref=ref, d0=d0,
+                      growth=jnp.asarray(growth, jnp.float32), e_inf=jnp.asarray(e_inf, jnp.float32), eps=jnp.asarray(eps * e_inf, jnp.float32),
+                      sigma=jnp.maximum(jnp.abs(jnp.asarray(feats["entropy"][:, :2])).mean(0), 1e-12), offset={b: jnp.asarray(v) for b, v in offset.items()})
+    return att, globe, dict(features=feats, doy=doy, analog_curve=curve, e_inf=e_inf, rate=rate)

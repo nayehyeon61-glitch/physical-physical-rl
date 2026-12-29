@@ -73,6 +73,7 @@ class Sphere:
         self.lat, self.cos_lat = np.arcsin(self.sin_lat), np.asarray(hz.cos_lat)
         self.w_lat = np.asarray(hz.quadrature_weights)[0] / np.asarray(hz.quadrature_weights)[0].sum()  # [lat], sums to 1
         self.ddphi = np.gradient(np.eye(len(self.lat)), self.lat, axis=0).T.astype(np.float32)  # f @ ddphi = df/dphi along the last axis
+        self.ddsig = np.gradient(np.eye(layers), self.sigma, axis=0).astype(np.float32)  # ddsig @ f = df/dsigma along the first axis
         self.bl = np.maximum(0.0, (self.sigma - sigma_b) / (1.0 - sigma_b))[:, None, None]  # the boundary layer's share
         self.upper, self.lower = (self.sigma < 0.5).astype(np.float32), (self.sigma >= 0.5).astype(np.float32)
         self.mid = ((np.abs(self.lat) > np.radians(30)) & (np.abs(self.lat) < np.radians(60))).astype(np.float32)
@@ -172,18 +173,18 @@ class Sphere:
         uz, vz, Tz, wz = zm(u), zm(v), zm(T), zm(w)
         Tg = area(Tz)
         theta_g = Tg * sig**-kappa
-        dth = jnp.gradient(theta_g[:, 0], self.sigma)[:, None]  # d(theta)/d(sigma) of the global mean, < 0
+        dth = self.ddsig @ theta_g  # d(theta)/d(sigma) of the global mean, < 0
         gamma = -kappa * theta_g / (Tg * sig * dth)  # 1/K
         Td, wd = Tz - Tg, wz - area(wz)
         theta_d = Td * sig**-kappa
-        dth_d = jnp.gradient(theta_d, self.sigma, axis=0)
+        dth_d = self.ddsig @ theta_d
         cosl, tanl = self.cos_lat, np.tan(self.lat)
         o = {"E_ZA": 0.5 * cp * self._mean(gamma * Td**2), "E_EA": 0.5 * cp * self._mean(gamma * cov(T, T)),
              "E_EK": 0.5 * self._mean(cov(u, u) + cov(v, v)), "E_ZK": 0.5 * self._mean(uz**2 + vz**2),
              "C_ZA_EA": -cp * self._mean(gamma * (cov(v, T) * ddphi(Tz) / radius + sig**kappa * cov(w, T) * dth_d)),
              "C_EA_EK": -R * self._mean(cov(w, T) / sig), "C_ZA_ZK": -R * self._mean(wd * Td / sig),
              "C_EK_ZK": self._mean(cov(u, v) * cosl * ddphi(uz / cosl) / radius + cov(v, v) * ddphi(vz) / radius - vz * cov(u, u) * tanl / radius
-                                   + cov(w, u) * jnp.gradient(uz, self.sigma, axis=0) + cov(w, v) * jnp.gradient(vz, self.sigma, axis=0)),
+                                   + cov(w, u) * (self.ddsig @ uz) + cov(w, v) * (self.ddsig @ vz)),
              "G_ZA": cp * self._mean(gamma * (zm(f["Q"]) - area(zm(f["Q"]))) * Td), "G_EA": cp * self._mean(gamma * cov(f["Q"], T)),
              "D_ZK": -self._mean(uz * zm(f["Fu"]) + vz * zm(f["Fv"])), "D_EK": -self._mean(cov(u, f["Fu"]) + cov(v, f["Fv"])),
              "C_TOPO": 0.0 * Tg.sum()}
@@ -206,7 +207,7 @@ class Sphere:
         Tz, uz = zm(T), zm(u)
         Tg = (Tz * self.w_lat).sum(-1, keepdims=True)
         sig = self.sigma[:, None]
-        gamma = -kappa * (Tg * sig**-kappa) / (Tg * sig * jnp.gradient((Tg * sig**-kappa)[:, 0], self.sigma)[:, None])
+        gamma = -kappa * (Tg * sig**-kappa) / (Tg * sig * (self.ddsig @ (Tg * sig**-kappa)))
         mv = lambda a_: jnp.moveaxis(a_, 1, 0)  # noqa: E731  [layer, M, lat] -> [M, layer, lat]
         conv_bt = band(jnp.moveaxis(both(-mv(uv_m) * self.cos_lat * ddphi(uz / self.cos_lat) / radius), 0, -1))
         conv_bc = band(jnp.moveaxis(both(-cp * gamma * mv(vT_m) * ddphi(Tz) / radius), 0, -1))
@@ -219,7 +220,7 @@ class Sphere:
         lo = (psi * (self.lower * self.dsig)[:, None, None]).sum(0) / (self.lower * self.dsig).sum()
         a_up, a_lo = g.xfft(up)[1:g.nx // 2 + 1], g.xfft(lo)[1:g.nx // 2 + 1]  # [M, lat]
         cross = ((a_up * jnp.conj(a_lo)) * (self.w_lat * self.mid)).sum(-1)
-        co, quad = plane._bands(jnp.real(cross)), plane._bands(-jnp.imag(cross))
+        co, quad = plane._bands(jnp.real(cross)), plane._bands(jnp.imag(cross))  # the upper wave to the west of the lower one: > 0
         tilt_v = jnp.stack([jnp.sin(jnp.arctan2(q, c)) for q, c in zip(quad, co)])
         geometry = jnp.concatenate([conv_bt, tilt_h.reshape(-1), conv_bc, tilt_v, jnp.zeros(3)])  # the last three: the mountains' place
         # phase speeds: d(arg a)/dt of the upper half's stream function, zonal wavenumbers 1-6, radians per day to the east

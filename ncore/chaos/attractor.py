@@ -42,6 +42,7 @@ class Attractor(NamedTuple):
     e_inf: jnp.ndarray  # rms distance of two unrelated states of the attractor
     eps: jnp.ndarray  # size of the twins' first distance (the uncertainty of an initial state)
     sigma: jnp.ndarray  # [2] the truth's mean entropy productions (scale of the second-law gate)
+    offset: Any = None  # block -> [N, d] what is taken off the features at every state of the bank (the seasons' march)
 
 
 def knn(ref, z, k: int = 5):
