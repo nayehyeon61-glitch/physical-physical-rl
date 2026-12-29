@@ -1,0 +1,366 @@
+"""The equation of the chaos effect: what the eddies that a model does not follow do to the flow that it does.
+
+    dx/dt = P(x) + sum_k c_k T_k(x, s)          P: the given equations (Navier-Stokes in a box, the primitive equations)
+    ds/dt = (x - s) / tau                       s: the slow flow, what is left of the past; f = x - s: the fast eddies
+
+The terms T_k are written with a small vocabulary (``Term``), the same in the box of stage 1 and on the globe of stage 2,
+and every coefficient is a number without units: lengths are measured with the smallest scale the grid resolves, Delta,
+and times with the rate S at which the flow strains itself. So an equation found in the box can be carried to the globe.
+
+    grad2[ab]    -div( Delta^2 / 12  d_k u_a  d_k q_b )            the stress of the unresolved eddies, first order of its
+                 expansion in the filter's width (Leonard 1974; Clark et al. 1979), of the parts a and b of the flow
+    grad4        -div( Delta^4 / 288  d_kl u  d_kl q )             the second order, which carries the transfer of energy
+                 between the scales that the first lacks (Jakhar, Guan & Hassanzadeh 2025)
+    visc.R[b]     div( Delta^2 R  grad q_b )                       eddy viscosity with the rate R
+    hyper.R      -lap( Delta^4 / pi^2 R  lap q )                   the same for the smallest scales (at k_c as strong as visc.R)
+    adv[ab]      -u_a . grad q_b                                   more (or less) of an interaction that P has already
+    fric[a]      -S q_a                                            friction on a part of the flow
+    renew.p      each wavenumber k forgets a share of itself, at the rate R_k (k / k_c)^p with R_k the turnover rate of its eddies,
+                 and a random eddy of the same energy comes in its place: damping and noise as a pair (the
+                 fluctuation-dissipation relation), which leaves the attractor's energy as it is
+    kick.R        div( Delta^2 / 12 R |grad q| xi ) sqrt(dt / S)   a random stress, strong where the flow strains itself
+
+Parts of the flow: a all of it, s slow, f fast, m the zonal mean, e the eddies. Rates R: ``one`` the domain's rms strain S,
+``strain`` the local strain |S| (Smagorinsky 1963), ``leith`` Delta |grad zeta| (Leith 1996), ``fast`` |u_f| / Delta: the speed of the
+fast eddies (mixing length). The deterministic terms are linear in their coefficients, so a structure's first strengths
+come from a regression on one-step errors (``Fit``); which structure is right is for the reward of many steps to say.
+
+``WithEquation`` puts the terms under a model. Its state is the pair (x, s); to the environment (``ncore.chaos.env``) it is a model
+whose correction terms are the vocabulary and whose action is the vector of coefficients.
+"""
+from __future__ import annotations
+
+from typing import Any, NamedTuple
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from ncore.chaos.attractor import root
+
+
+class Term(NamedTuple):
+    kind: str  # grad2, grad4, visc, hyper, adv, fric | renew, kick
+    rate: str = ""  # one, strain, leith, fast, or the power of ``renew``
+    part: str = "a"  # of the flow; two letters where a wind meets a gradient
+    of: str = "z"  # the field whose equation it stands in: z vorticity, T temperature
+
+    @property
+    def name(self):
+        return f"{self.of}:{self.kind}" + (f".{self.rate}" if self.rate else "") + ("" if self.part in ("a", "aa") or self.kind == "renew" else f"[{self.part}]")
+
+    @property
+    def random(self):
+        return self.kind in ("renew", "kick")
+
+    @property
+    def text(self):
+        """The term as it is written on the right-hand side, with ``{c}`` for its coefficient."""
+        q = {"z": "ζ", "T": "T"}[self.of]
+        sub = lambda v, p: v if p == "a" else v + {"s": "ₛ", "f": "′", "m": "̄", "e": "*"}[p]  # noqa: E731
+        R = {"one": "S", "strain": "|S|", "leith": "Δ|∇ζ|", "fast": "|u′|/Δ"}.get(self.rate, self.rate)
+        a, b = (self.part * 2)[:2] if len(self.part) == 1 else self.part
+        return {"grad2": f"− {{c}} ∇·(Δ²/12 ∂ₖ{sub('u', a)} ∂ₖ{sub(q, b)})", "grad4": f"− {{c}} ∇·(Δ⁴/288 ∂ₖₗu ∂ₖₗ{q})",
+                "visc": f"+ {{c}} ∇·(Δ² {R} ∇{sub(q, b)})", "hyper": f"− {{c}} ∇²(Δ⁴/π² {R} ∇²{q})", "adv": f"− {{c}} {sub('u', a)}·∇{sub(q, b)}",
+                "fric": f"− {{c}} S {sub(q, a)}", "renew": f"− r {q}* + √(2r) |{q}ₖ| ξ,  r = {{c}}² Rₖ (k/k_c)^{self.rate}",
+                "kick": f"+ {{c}} ∇·(Δ²/12 {R} |∇{q}| ξ)/√S"}[self.kind]
+
+
+def vocabulary(of=("z",), second: bool = True) -> tuple:
+    """All the terms for the equations of the fields ``of``. ``second``: also the one with second derivatives of the wind."""
+    out = []
+    for q in of:
+        t = lambda *a: Term(*a, of=q)  # noqa: E731
+        out += [t("grad2", "", p) for p in ("aa", "ss", "ff", "fs")] + ([t("grad4", "", "aa")] if second else [])
+        out += [t("visc", r, p) for r, p in (("one", "a"), ("strain", "a"), ("leith", "a"), ("fast", "a"), ("fast", "s"), ("strain", "f"))]
+        out += [t("hyper", "one", "a"), t("hyper", "strain", "a")]
+        out += [t("adv", "", p) for p in ("ff", "fs", "sf")]
+        out += [t("fric", "", p) for p in ("m", "e", "s", "f")]
+        out += [t("renew", p, "e") for p in ("0", "2", "4", "8")] + [t("kick", "one", "a"), t("kick", "strain", "a")]
+    return tuple(out)
+
+
+class Pair(NamedTuple):
+    x: Any
+    slow: Any
+
+
+class WithEquation:
+    """``model`` with the terms of the vocabulary. ``ops`` gives what the terms are made of:
+
+        delta          the smallest resolved scale, k_c = pi / delta
+        look(x)        a linear map of the state to the fields the terms read, as a dict: u, v, ux, uy, vx, vy, uxx, uxy, uyy, vxx,
+                       vxy, vyy, zx, zy (the vorticity's gradient), and for every field q of the equations a dict
+                       ``q`` -> (x, y, xx, xy, yy) derivatives (all on the grid)
+        rms(f)         the root mean square of a grid field over the domain (kept as a broadcastable array)
+        push(F, H, G)  the change of the state with these for every field: -div F - lap H + G (F, H, G on the grid)
+        friction(x, {(field, part): coefficient})  the state's tendency -c q_part, in the state's own space
+        renew(key, x, rates {field: (coefficients of the powers, powers)}, h)    the renewal of the eddies over the time h
+        advance(x, p)  the given equations over the time ``h``
+        finish(x, p)   (if it is there) what the given equations add at the end of a step
+    """
+    stochastic = True
+    quiet = False  # True: the renewal forgets but puts nothing in the place (``Fit`` asks what the forgetting alone does)
+
+    def __init__(self, model, ops, terms, tau: float, every: int):
+        """``tau``: the memory of the slow flow, in the model's time; ``every``: how many of the model's own time steps the
+        terms are held for."""
+        self.model, self.ops, self.terms, self.tau, self.every = model, ops, tuple(terms), float(tau), int(every)
+        self.term_names, self.n_terms = tuple(t.name for t in self.terms), len(self.terms)
+        self.term_scale = np.ones(self.n_terms, np.float32)
+        self.random = np.array([t.random for t in self.terms])
+        self.needs_prev = getattr(model, "needs_prev", False)
+        self.fields = tuple(dict.fromkeys(t.of for t in self.terms))
+        self.h, self.n_eq = model.dt * self.every, model.substeps // self.every
+        assert self.n_eq * self.every == model.substeps, "``every`` must divide the model's time steps"
+
+    # ---- a model for the environment
+    def blocks(self, s, p, a=None, prev=None):
+        return self.model.blocks(s.x, p, None, prev.x) if self.needs_prev else self.model.blocks(s.x, p, None)
+
+    def track(self, s, p):
+        return self.model.track(s.x, p)
+
+    def flat(self, s):
+        return self.model.flat(s.x)
+
+    def perturb(self, key, s, size):
+        return s._replace(x=self.model.perturb(key, s.x, size))
+
+    def pairs(self, states, step_time: float, past: int = 0):
+        """The states of a bank (consecutive, ``step_time`` apart) with their slow parts."""
+        keep = np.exp(-step_time / self.tau).astype(np.float32)
+        start = jax.tree.map(lambda v: v[: max(1, int(3 * self.tau / step_time))].mean(0), states)
+
+        def f(s, x):
+            s = jax.tree.map(lambda u, v: keep * u + (1.0 - keep) * v, s, x)
+            return s, s
+
+        return Pair(states, jax.lax.scan(f, start, states)[1])
+
+    # ---- the terms
+    def _rates(self, a, f, name):
+        ops = self.ops
+        strain = root((a["ux"] - a["vy"]) ** 2 + (a["uy"] + a["vx"]) ** 2)
+        return {"one": lambda: ops.rms(strain) * jnp.ones_like(strain), "strain": lambda: strain,
+                "leith": lambda: ops.delta * root(a["zx"] ** 2 + a["zy"] ** 2), "fast": lambda: root(f["u"] ** 2 + f["v"] ** 2) / ops.delta}[name]()
+
+    def change(self, x, slow, c, key=None):
+        """The change of the state by all the terms with the coefficients ``c`` over the time ``h``."""
+        ops, D, h = self.ops, self.ops.delta, self.h
+        a = ops.look(x)
+        s = ops.look(slow)
+        part = {"a": a, "s": s, "f": jax.tree.map(jnp.subtract, a, s)}
+        S = ops.rms(root((a["ux"] - a["vy"]) ** 2 + (a["uy"] + a["vx"]) ** 2))
+        F, H, G, fric, ren = {}, {}, {}, {}, {}
+        add = lambda d, q, v: d.__setitem__(q, d[q] + v if q in d else v)  # noqa: E731
+        rates = {}
+        for i, t in enumerate(self.terms):
+            ci, q = c[i], t.of
+            if t.rate and t.kind in ("visc", "hyper", "kick") and t.rate not in rates:
+                rates[t.rate] = self._rates(a, part["f"], t.rate)
+            if t.kind == "grad2":
+                u, g = part[t.part[0]], part[t.part[1]][q]
+                add(F, q, ci * h * D**2 / 12.0 * jnp.stack([u["ux"] * g[0] + u["uy"] * g[1], u["vx"] * g[0] + u["vy"] * g[1]]))
+            elif t.kind == "grad4":
+                g = a[q]
+                add(F, q, ci * h * D**4 / 288.0 * jnp.stack([a["uxx"] * g[2] + 2.0 * a["uxy"] * g[3] + a["uyy"] * g[4], a["vxx"] * g[2] + 2.0 * a["vxy"] * g[3] + a["vyy"] * g[4]]))
+            elif t.kind == "visc":
+                add(F, q, -ci * h * D**2 * rates[t.rate] * part[t.part][q][:2])
+            elif t.kind == "hyper":
+                add(H, q, ci * h * D**4 / np.pi**2 * rates[t.rate] * (a[q][2] + a[q][4]))
+            elif t.kind == "adv":
+                u, g = part[t.part[0]], part[t.part[1]][q]
+                add(G, q, -ci * h * (u["u"] * g[0] + u["v"] * g[1]))
+            elif t.kind == "fric":
+                fric[(q, t.part)] = ci * h * S
+            elif t.kind == "kick" and key is not None:
+                g = a[q]
+                size = ops.rms(rates["one"]) * ops.rms(root(g[0] ** 2 + g[1] ** 2)) if t.rate == "one" else rates[t.rate] * root(g[0] ** 2 + g[1] ** 2)
+                xi = jax.random.normal(jax.random.fold_in(key, i), (2,) + g[0].shape)
+                add(F, q, jax.nn.relu(ci) * D**2 / 12.0 * size * xi * root(h / S))
+            elif t.kind == "renew":
+                ren.setdefault(q, []).append((ci, float(t.rate)))
+        dx = ops.push(F, H, G)
+        dx = jax.tree.map(jnp.add, dx, ops.friction(x, slow, fric))
+        if key is not None and ren:
+            dx = jax.tree.map(jnp.add, dx, ops.renew(jax.random.fold_in(key, 10**6), x, ren, h, self.quiet))
+        return dx
+
+    def step(self, s, p, a=None, key=None):
+        """One step of the environment: the terms and the given equations by turns, each for the time ``h``."""
+        c = jnp.zeros(self.n_terms) if a is None else jnp.asarray(a) * self.term_scale
+        forget = float(np.exp(-self.h / self.tau))
+        keys = jax.random.split(jax.random.key(0) if key is None else key, self.n_eq)
+
+        def one(s, k):
+            x, slow = s
+            dx = self.change(x, slow, c, None if key is None else k)
+            x = self.ops.advance(jax.tree.map(jnp.add, x, dx), p)
+            return Pair(x, jax.tree.map(lambda u, v: forget * u + (1.0 - forget) * v, slow, x)), None
+
+        s = jax.lax.scan(one, Pair(*s), keys)[0]
+        return s._replace(x=self.ops.finish(s.x, p)) if hasattr(self.ops, "finish") else s
+
+
+# ---- the strengths of a structure from the errors of one step
+def variances(V, L, steps: int = 300):
+    """The shares ``s >= 0`` of the spectra ``V [J, G]`` in the spectrum ``L [G]``, by maximum likelihood: every group of
+    numbers is Gaussian with the variance v = s @ V, and sum_g log v + L / v is least (the multiplicative steps of Fevotte,
+    Bertin & Durrieu 2009). Least squares in the place of it are led by the groups where the ratio happens to be large and
+    give a noise that is too weak."""
+    s = (L / np.maximum(V, 1e-300)).mean(1) / len(V)
+    s = np.where(np.isfinite(s), s, 0.0)
+    s = np.minimum(s, (L[None] / np.maximum(V, 1e-300)).min(1) * 1e3)
+    for _ in range(steps):
+        v = np.maximum(s @ V, 1e-300)
+        s = s * np.sqrt((V @ (L / v**2)) / np.maximum(V @ (1.0 / v), 1e-300))
+    return np.where(s > 1e-12 * s.max(), s, 0.0)
+
+
+class Fit:
+    """What every term does in one step, and with it the first strengths of any structure without running the model again.
+
+    For the pairs (x_i, x_{i+1}) of the truth let r_i = x_{i+1} - M(x_i) be the error of the given equations, D_k the change of
+    the forecast by a unit of the term k. A structure's deterministic coefficients are the generalised least squares fit
+    of r on its D_k, every wavenumber weighted with one over its error, so that all scales count alike; the noise terms get
+    the strengths with which their spectrum is most likely that of what is left (``variances``). The same is asked of the pairs that the fit has not
+    seen, as the log-likelihood of a Gaussian with that mean and that spectrum (``score``: 0 for the given equations with
+    the best noise of a free spectrum, and more for an equation that knows more)."""
+
+    KEEP = ("group", "det", "ran", "V", "err", "count", "skip")
+
+    def __init__(self, eq: WithEquation, pairs: Pair, following, p, key, hold: float = 0.25, eps: float = 0.05, noise: float = 0.3, batch: int = 64, group=None,
+                 ridge: float = 1e-3, context=None, log=None, noise_pairs: int = 10**9, skip=()):
+        """``pairs``: states with their slow parts ``[n, ..]`` in order of time; ``following``: the states one step later.
+        ``group [D]``: the numbers of the state that are weighed together (by wavenumber if not given), the groups ``skip`` not at
+        all. ``noise_pairs``: how many of the pairs tell the spectrum of a noise."""
+        model, self.eq, self.lam = eq.model, eq, ridge
+        n = jax.tree.leaves(following)[0].shape[0]
+        of = (lambda i: p) if context is None else (lambda i: p._replace(context=context[i]))
+
+        def run(kind):  # 0: no noise, 1: the forgetting of a renewal alone, 2: with the noise
+            def one(i, c, k):
+                eq.quiet = kind == 1
+                y = eq.flat(eq.step(jax.tree.map(lambda v: v[i], pairs), of(i), c, None if kind == 0 else jax.random.fold_in(k, i)))
+                eq.quiet = False
+                return y
+            which = jnp.arange(n) if kind < 2 else jnp.asarray(some)
+            f = jax.jit(lambda c, k: jax.lax.map(lambda i: one(i, c, k), which, batch_size=batch))
+            return lambda c: np.asarray(f(jnp.asarray(c, jnp.float32), key), np.float64)
+
+        some = np.unique(np.linspace(0, n - 1, min(n, noise_pairs)).astype(int))
+        plain, calm, noisy = run(0), run(1), run(2)
+        y = np.asarray(jax.jit(lambda s: jax.lax.map(model.flat, s, batch_size=batch))(following), np.float64)
+        w = np.asarray(model.weight, np.float64)
+        base = plain(np.zeros(eq.n_terms))
+        self.group = np.asarray(model.wavenumber if group is None else group)
+        self.G = int(self.group.max()) + 1
+        self.count = np.bincount(self.group, minlength=self.G)
+        self.skip = np.isin(np.arange(self.G), np.asarray(skip, int))
+        r, unit = (y - base) * w, np.eye(eq.n_terms)
+        self.det, self.ran = np.nonzero(~eq.random)[0], np.nonzero(eq.random)[0]
+        D, V = [], []
+        for k in self.det:
+            D.append((plain(eps * unit[k]) - base) * w / eps)
+            if log is not None:
+                log(f"{eq.term_names[k]}: a unit changes a step by {np.sqrt((D[-1]**2).sum(1).mean() / (r**2).sum(1).mean()):.3g} of the error")
+        for k in self.ran:  # a noise term: the spectrum of its draws and, for a renewal, what the forgetting alone does
+            m = calm(noise * unit[k]) if eq.terms[k].kind == "renew" else base
+            V.append(self._by(((noisy(noise * unit[k]) - m[some]) * w / noise) ** 2))
+            if log is not None:
+                log(f"{eq.term_names[k]}: the noise of a unit is {np.sqrt(V[-1].sum() / (r**2).sum(1).mean()):.3g} of the error")
+            D.append((m - base) * w / noise**2)
+        cut = int(n * (1.0 - hold))
+        self.V, D = np.stack(V) if V else np.zeros((0, self.G)), np.stack(D)
+        good = np.isfinite(D).all((0, 2)) & np.isfinite(r).all(1)
+        if log is not None and not good.all():
+            log(f"{(~good).sum()} of {n} pairs are not finite and are left out")
+        self.err = np.maximum(self._by(r[:cut][good[:cut]] ** 2), 1e-30)
+        x = base * w  # and what the terms do to the energy of every wavenumber, as the errors do
+        self.moments = []
+        for part in (np.nonzero(good[:cut])[0], cut + np.nonzero(good[cut:])[0]):
+            d, rp, xp = D[:, part], r[part], x[part]
+            A = np.zeros((len(D), len(D), self.G))
+            for i in range(len(D)):
+                for j in range(i, len(D)):
+                    A[i, j] = A[j, i] = self._by(d[i] * d[j])
+            self.moments.append(dict(A=A, b=np.stack([self._by(v * rp) for v in d]), e=self._by(rp**2), t=self._by(xp * rp), T=np.stack([self._by(xp * v) for v in d]),
+                                     x=self._by(xp**2)))
+        self.order = np.concatenate([self.det, self.ran])  # the rows of the moments as terms
+
+    def save(self, path):
+        np.savez(path, names=np.array(self.eq.term_names), order=self.order, **{k: getattr(self, k) for k in self.KEEP},
+                 **{f"m{i}.{k}": v for i, m in enumerate(self.moments) for k, v in m.items()})
+
+    @classmethod
+    def load(cls, path, eq, ridge: float = 1e-3):
+        f, new = np.load(path), cls.__new__(cls)
+        assert tuple(f["names"]) == eq.term_names, "the file was made with another vocabulary"
+        new.eq, new.lam, new.order = eq, ridge, f["order"]
+        for k in cls.KEEP:
+            setattr(new, k, f[k] if k in f.files else None)
+        new.G = int(new.group.max()) + 1
+        new.skip = np.zeros(new.G, bool) if new.skip is None else new.skip
+        new.moments = [{k.split(".")[1]: f[k] for k in f.files if k.startswith(f"m{i}.")} for i in (0, 1)]
+        return new
+
+    def _by(self, v):
+        """The mean over the pairs, summed over the numbers of every group: ``[G]``."""
+        return np.bincount(self.group, v.mean(0), minlength=self.G)
+
+    def left(self, c, s, which=0):
+        """``[G]`` the error's energy that is left with the deterministic coefficients ``c`` (of all rows; a renewal's row has its ``s``)."""
+        m = self.moments[which]
+        return np.maximum(m["e"] - 2.0 * c @ m["b"] + np.einsum("a,abg,b->g", c, m["A"], c), 1e-30)
+
+    def strengths(self, structure, transfer: float = 0.3, rounds: int = 4):
+        """The coefficients of all terms ``[K]`` for the terms in ``structure`` (their indices). ``transfer``: the weight of
+        the energy that the errors give to every wavenumber next to the errors themselves (an equation that is right in
+        the mean square can still move no energy between the scales, and is then unstable: Jakhar et al. 2025)."""
+        rows = {int(k): i for i, k in enumerate(self.order)}
+        det = [rows[k] for k in structure if not self.eq.random[k]]
+        ran = [rows[k] for k in structure if self.eq.random[k]]
+        m, c, s = self.moments[0], np.zeros(len(self.order)), np.zeros(len(ran))
+        use = (m["e"] > 1e-12 * m["e"].max()) & ~self.skip
+        wg = np.where(use, 1.0 / self.err, 0.0) / use.sum()
+        wt = np.where(use, 1.0 / np.maximum(m["e"] * m["x"] / np.maximum(self.count, 1), 1e-60), 0.0) / use.sum()  # the transfer beside sqrt(error x eddy energy)
+        for _ in range(rounds):
+            if det:
+                rest = m["b"][det] - np.einsum("abg,b->ag", m["A"][np.ix_(det, ran)], s) if ran else m["b"][det]
+                t = m["t"] - (s @ m["T"][ran] if ran else 0.0)
+                N = m["A"][np.ix_(det, det)] @ wg + transfer * (m["T"][det] * wt) @ m["T"][det].T
+                N = N + self.lam * np.diag(np.diag(N))
+                c[det] = np.linalg.solve(N, rest @ wg + transfer * (m["T"][det] * wt) @ t)
+            if ran:
+                c[ran] = s
+                L = self.left(c, s)
+                V = self.V[[r - len(self.det) for r in ran]]
+                s = variances(V[:, use], L[use])
+                c[ran] = s
+        out = np.zeros(self.eq.n_terms)
+        out[self.order] = c
+        out[self.ran] = np.sqrt(np.maximum(out[self.ran], 0.0))  # a noise is told by its size, not by its variance
+        return out
+
+    def score(self, coeff, which=1):
+        """The log-likelihood of the pairs per number of the state, above that of the given equations with a free noise."""
+        c = np.asarray(coeff, np.float64)[self.order]
+        nd = len(self.det)
+        c[nd:] = c[nd:] ** 2
+        m = self.moments[which]
+        use = (self.moments[0]["e"] > 1e-12 * self.moments[0]["e"].max()) & ~self.skip
+        count = self.count[use]
+        L = self.left(c, None, which)[use]
+        var = (c[nd:] @ self.V)[use] if len(self.ran) else np.zeros(use.sum())
+        var = np.where(var > 0, var, self.left(c, None, 0)[use]) if not np.any(var > 0) else np.maximum(var, 1e-3 * L)
+        free, own = self.moments[0]["e"][use], m["e"][use]
+        ll = lambda v, e: -0.5 * (count * (np.log(v) + e / v)).sum() / count.sum()  # noqa: E731
+        return float(ll(var, L) - ll(free, own))
+
+    def taken(self, coeff, bands, which=1):
+        """The share of the error's energy that the deterministic part takes off, in the bands of groups (first, last)."""
+        c = np.asarray(coeff, np.float64)[self.order]
+        c[len(self.det):] = c[len(self.det):] ** 2
+        L, e = self.left(c, None, which), self.moments[which]["e"]
+        return [float(1.0 - L[a:b + 1].sum() / e[a:b + 1].sum()) for a, b in bands]

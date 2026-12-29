@@ -66,7 +66,8 @@ def earth():
 
 def test_the_reanalysis_and_the_model_are_read_alike(earth):
     """A day of the data made into the model's state and read back is the data on the reading grid (but for the
-    vertical velocity, which the model takes from its own continuity equation)."""
+    vertical velocity, which the model takes from its own continuity equation), and a forecast without an error is on the
+    attractor: the bank's numbers of a day are those of the model's state of that day."""
     m, att, rep = earth
     assert m.h.max() < ZS.max() / 9.80665 and m.h.max() > 300.0  # the mountain the truncation leaves
     f = {k: jnp.asarray(v) for k, v in day(3.0).items()}
@@ -76,6 +77,12 @@ def test_the_reanalysis_and_the_model_are_read_alike(earth):
     for k in ("u", "v"):
         assert float(jnp.abs(data[k] - model[k])[..., inner].max()) < 0.5
     assert data["w"].shape == model["w"].shape == (8, 64, 32)
+    x0, x1 = (jax.tree.map(lambda v: v[i], att.states) for i in (4, 5))
+    for k, v in m.blocks(x1, prev=x0).items():
+        assert np.allclose(v, rep["features"][k][5], rtol=2e-3, atol=2e-3 * float(np.abs(rep["features"][k]).max(0).max())), k
+    # a column that takes in more air than it gives away does not lift the air below it: omega without the column's part
+    aux = m._nodal(x1)[0]
+    assert float(jnp.abs(((m.rising(aux) - m._omega(aux)) / m.sigma[:, None, None]).std(0)).max()) < 1e-5  # the two differ by a column's tendency times sigma
     # the bank: the model's states of the days, the data's features and maps
     n = 47
     kept = m.keep.size  # the track: the spherical-harmonic coefficients of the two maps that the truncation keeps
@@ -136,6 +143,15 @@ def test_the_noise_renews_the_eddies_and_makes_no_energy(earth):
     # the turnover rates the noise goes by are those of the diagnosis: of the order of one a day in the cyclone waves
     per_day = np.asarray(m.turnover(x.vorticity)) * m.step_time
     assert per_day.shape == l.shape and 0.05 < per_day[(l >= 5) & (l <= 10)].max() < 5.0
+
+
+def test_a_step_with_noise_has_a_derivative(earth):
+    """In every direction, also where a wavenumber has no eddies and a strength is zero."""
+    m, att, _ = earth
+    x, dx = (jax.tree.map(lambda s: s[i], att.states) for i in (5, 6))
+    f = lambda q: m.step(jax.tree.map(lambda u, v: u + q[0] * v, x, dx), S.SphereParams(), jnp.zeros(m.n_terms).at[-1].set(q[1]), jax.random.key(0))  # noqa: E731
+    for d in jnp.eye(2):
+        assert all(bool(jnp.isfinite(v).all()) for v in jax.tree.leaves(jax.jvp(f, (jnp.zeros(2),), (d,))[1]))
 
 
 def test_an_ensemble_with_noise_against_the_data(earth):

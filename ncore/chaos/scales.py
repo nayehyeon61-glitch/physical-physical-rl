@@ -128,7 +128,7 @@ class Scales:
         ke = k - kz
         t_e, t_z = self.transfer(vor)
         pi_e, pi_z = self.flux(t_e) * 1.0e5, self.flux(t_z) * 1.0e15
-        slope = (self.fit_w * jnp.log(ke + 1e-12)).sum()
+        slope = (self.fit_w * jnp.log(jnp.maximum(ke, 0.0) + 1e-12)).sum()  # k - kz can be a rounding error below 0 where there are no eddies
         centre = (self.l * ke).sum() / (ke.sum() + 1e-12)
         return jnp.concatenate([kz.sum()[None], self.band @ ke, slope[None], jnp.stack([pi_e[e] for e in self.edge]),
                                 jnp.stack([pi_z[e] for e in self.edge]), centre[None]])

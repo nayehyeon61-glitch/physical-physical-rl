@@ -56,6 +56,7 @@ class _Forcing(time_integration.ExplicitODE):
 
 class Sphere:
     TERMS = TERMS
+    remat = False  # True: a gradient through a step computes its short steps again instead of keeping them
 
     def __init__(self, grid: str = "T21", layers: int = 8, dt_minutes: float = 30.0, step_hours: float = 24.0, sigma_b: float = 0.7):
         units = scales.units
@@ -117,7 +118,8 @@ class Sphere:
 
     def step(self, x, p: SphereParams, a=None):
         f = time_integration.step_with_filters(time_integration.imex_rk_sil3(self._equation(p, a), self.dt), self.filters)
-        return jax.lax.scan(lambda u, _: (f(u), None), x, None, length=self.substeps)[0]
+        one = lambda u, _: (f(u), None)  # noqa: E731
+        return jax.lax.scan(jax.checkpoint(one) if self.remat else one, x, None, length=self.substeps)[0]
 
     # ---- states
     def rest(self, key, p):

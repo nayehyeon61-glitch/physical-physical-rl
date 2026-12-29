@@ -37,7 +37,8 @@ def make(name: str, **kw) -> Task:
     if name == "kolmogorov":
         from ncore.chaos.models.kolmogorov import KolmoParams, Kolmogorov
         m = Kolmogorov(n=kw.get("n", 32), substeps=100)
-        return Task(m, KolmoParams(), KolmoParams(dforce=-0.2, dnu=0.005), m.term_names, {"force1": 1.0, "visc": -0.5}, 48,
+        terms = tuple(t for t in m.term_names if not t.startswith("err."))  # the strengths of learnt errors: scripts/chaos/law.py
+        return Task(m, KolmoParams(), KolmoParams(dforce=-0.2, dnu=0.005), terms, {"force1": 1.0, "visc": -0.5}, 48,
                     dict(n=kw.get("bank", 4096), spinup=400, twins=64))
     if name == "qg":
         from ncore.chaos.models.qg import QG, QGParams

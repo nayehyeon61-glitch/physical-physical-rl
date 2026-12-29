@@ -1,0 +1,317 @@
+"""What the truth says a model gets wrong in one step: the offline part under the reinforcement learning.
+
+The truth here is data: consecutive states, and no actions that led from one to the next. Two things can still be
+learnt from every pair of days before any trial and error, by running the model for one step from the first state and
+looking at the second (Leith 1978; Danforth, Kalnay & Miyoshi 2007),
+
+    x_{i+1} - M(x_i) = s(season) + m(state) + r
+
+    s   the systematic part: the same every year. It is the drift of the model to a climate of its own, which no noise
+        and no reward for the attractor can take away;
+    m   the part that the forecast M(x_i) foretells: linear in its leading patterns, and place by place from the column
+        of air above every point (``local.Local.mean``);
+    r   what is left. It is not a mistake that can be corrected but a density: its patterns are the ones in which the
+        real atmosphere leaves the model in a day, and flow matching gives it the shape a Gaussian does not have,
+        given the state. The draws from it are the noise of an ensemble (as the archived analysis increments of
+        Piccolo & Cullen 2016 and Crawford et al. 2020, but from a density and conditioned on the state).
+
+So the flow matching does not have to hold the density of all states of the attractor, for which there are a few
+hundred independent examples, but the density of one step from a given state, for which every day is an example. This
+is the stochastic part z of a world model next to its deterministic part h, the model's own step (Hafner et al. 2019;
+Chen et al. 2022), and the generative step around a deterministic forecast of ArchesWeatherGen (Couairon et al. 2024).
+
+What the reinforcement learning adds is what one step cannot show: how strong each of these must be, scale by scale,
+for runs of many days to stay near the truth's trajectory, spread as they err, and remain on the attractor.
+
+A model takes part with ``flat(x) -> [D]`` and ``unflat(v) -> state`` (the numbers of a state that its truncation keeps,
+and a state made of them), and says of every number its scale ``wavenumber [D]``, the variable and layer it belongs to
+``part [D]``, and its ``weight [D]``: the sum of (weight x number)^2 is the energy of a difference between two states.
+Patterns are the principal axes in that norm, as winds and temperatures have no common unit but energy. With the
+interface of ``ncore.chaos.local`` the column's mean and the column's flow are learnt as well.
+"""
+from __future__ import annotations
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from ncore.chaos.flow import FlowModel
+from ncore.chaos.local import Local
+
+
+def harmonics(context):
+    """The seasons as the systematic part sees them: 1, sin, cos of the time of the year (``Attractor.context``); no
+    context (a truth without seasons): 1."""
+    if context is None:
+        return jnp.ones(1)
+    context = jnp.asarray(context)
+    return jnp.concatenate([jnp.ones(context.shape[:-1] + (1,)), context], -1)
+
+
+# The strengths of the learnt parts as a law of the scale: the correction terms a model with a ``Residual`` offers, and
+# the scale of a unit action. 0 is the strength that one step asks for.
+LAW = (("err.season", 0.5), ("err.noise", 1.0), ("err.noise.turn", 1.0), ("err.noise.size", 0.5), ("err.mean", 0.5), ("err.mean.turn", 0.5), ("err.mean.size", 0.25))
+
+
+def law(s, turn, size):
+    """The strengths for every wavenumber from the law's numbers ``s`` (in the order of LAW). The law knows a scale only
+    by two numbers without units, so that it means the same in a box of turbulence and on the globe:
+
+        turn   how often its eddies turn over in one step
+        size   how large the model's error of one step is beside its eddies
+
+    and a strength is c0 turn^c1 (size / 0.3)^c2. Returns (season, noise ``[l]``, mean ``[l]``)."""
+    f = jnp.stack([jnp.ones_like(turn), jnp.log(jnp.clip(turn, 0.03, 3.0)), jnp.log(jnp.clip(size, 0.03, 3.0) / 0.3)])
+    return 1.0 + s[0], jnp.exp(s[1:4] @ f), jnp.exp(s[4:7] @ f)
+
+
+class Corrected:
+    """What a model needs to make good the errors learnt from the truth (mixed into ``models.earth.Earth`` and
+    ``models.kolmogorov.Kolmogorov``). The model has ``flat``, ``unflat``, ``turns(x) [l]`` (how often the eddies of every
+    wavenumber turn over in a step) and the terms of LAW."""
+    residual = None  # a ``Residual``
+
+    def make_good(self, y, context=None, a=None, key=None, actor=None):
+        """The model's step ``y`` with what the model misses in a step added, with the strengths of ``law``: the
+        season's part, the part that the forecast foretells and, with a ``key``, a draw from the density of the rest.
+        ``a``: the strengths of all the model's terms; ``actor``: the weights of the column's mean net, if they are not to
+        be the ones learnt from the pairs.
+
+        The change is made at the end of the step and not as a tendency during it. A steady heating is answered by rising
+        air that cools, so a day's tendency of the size of the mean error took a sixth of that error away; what is
+        added at the end is all of it, and with every strength at one a step of the model has the truth's
+        distribution of the next state given this one, as far as the three parts hold it."""
+        s = jnp.zeros(len(LAW)) if a is None else (jnp.asarray(a) * self.term_scale)[jnp.asarray([self.term_names.index(n) for n, _ in LAW])]
+        season, noise, mean = law(s, self.turns(y), self.residual.relative)
+        dx = self.residual.increment(self.flat(y), context, season, mean, None if key is None else noise, key, self, actor=actor)
+        return jax.tree.map(jnp.add, y, self.unflat(dx))
+
+
+def ridge(X, Y, lam: float):
+    """The coefficients ``[p, q]`` of Y on X (both centred) with the penalty ``lam`` times the number of rows."""
+    X = np.asarray(X, np.float64)
+    return np.linalg.solve(X.T @ X + lam * X.shape[0] * np.eye(X.shape[1]), X.T @ np.asarray(Y, np.float64))
+
+
+class Residual:
+    """The three parts of the one-step error, learnt from pairs of consecutive states (``fit``), and the change of the
+    state they make (``increment``). All in the vector coordinates of the model (``flat``)."""
+
+    def __init__(self, model, bands):
+        """``bands``: ((first, last), ..) the wavenumbers of the scales the report is sorted in."""
+        w = np.asarray(model.wavenumber)
+        self.wavenumber, self.part, self.weight = w, np.asarray(model.part), np.asarray(model.weight, np.float64)
+        self.scale = np.argmax(np.stack([(w >= a) & (w <= b) for a, b in bands]), 0)  # [D] the scale of every number
+        self.n_scales = len(bands)
+        self.flow = self.local = None
+        self.trust = self.level = None  # [l] of the columns' nets: how far the mean is believed, the size of the draws
+
+    # ---- learning
+    def fit(self, x, r, context, key, model=None, patterns: int = 512, state_patterns: int = 256, lam: float = 0.3, hold: float = 0.15, folds: int = 5,
+            flow_patterns: int = 48, flow_state: int = 4, steps: int = 3000, check: int = 250, hidden: tuple = (128, 128), weight_decay: float = 1e-2,
+            columns: dict | None = None, log=None):
+        """``x [n, D]`` the model's forecasts of a step, ``r [n, D]`` = what came less the forecast, ``context [n, 2]``
+        (or None), in order of time. The last share ``hold`` of the pairs is not learnt but looked at. It sets the size
+        of what is left: the errors that were learnt from are smaller than the next ones, by a fifth and more with a
+        few hundred predictors and a thousand pairs, and an ensemble with noise of that size would be too sure of
+        itself. For the same reason what is left of a learnt pair is foretold by a regression on the other ``folds``.
+
+        With a ``model`` that has columns (``ncore.chaos.local``) the column's mean and the column's flow are learnt
+        (``columns``: the settings of ``Local.fit_mean`` and ``Local.fit_flow``).
+        Without, the flow is one of the leading ``flow_patterns`` of the error, told the first ``flow_state`` patterns
+        of the forecast and the season: every number of a condition is one more by which a small bank can be learnt by
+        heart (with 14 of them and 2,500 pairs the flow of the test problem was worse than a Gaussian after 700 steps,
+        with 4 it was better and went on improving). Returns a report."""
+        n, w = x.shape[0], self.weight
+        last = int(n * (1.0 - hold))
+        H = np.broadcast_to(np.asarray(harmonics(context), np.float64), (n, 1 if context is None else 3))
+        x, r = np.asarray(x, np.float64) * w, np.asarray(r, np.float64) * w
+        solve = lambda y: np.linalg.lstsq(H[:last], y[:last], rcond=None)[0]  # noqa: E731
+        season, clim = solve(r), solve(x)
+        rest, anom = r - H @ season, x - H @ clim
+
+        def axes(y, k):  # principal axes in the model's coordinates and the spread along them
+            y = y[:last]
+            wide = y.shape[1] > last
+            lam, vec = np.linalg.eigh(y @ y.T if wide else y.T @ y)
+            lam, vec = lam[::-1][:k], vec[:, ::-1][:, :k]
+            return (vec / np.sqrt(lam)).T @ y if wide else vec.T, np.sqrt(lam / last)
+
+        patterns, state_patterns = (min(v, last - 4, x.shape[1]) for v in (patterns, state_patterns))
+        f32 = lambda q: jnp.asarray(q, jnp.float32)  # noqa: E731
+        # the part that the forecast's patterns foretell
+        (Vx, sx), (V, s) = axes(anom, state_patterns), axes(rest, patterns)
+        z, a = anom @ Vx.T / sx, rest @ V.T / s  # amplitudes of variance 1 on the learnt pairs
+        W, told = ridge(z[:last], a[:last], lam), np.zeros_like(a)
+        told[last:], fold = z[last:] @ W, np.minimum(np.arange(last) * folds // last, folds - 1)
+        for f in range(folds):  # a learnt pair is foretold without its neighbours in time
+            told[:last][fold == f] = z[:last][fold == f] @ ridge(z[:last][fold != f], a[:last][fold != f], lam)
+        left = rest - (told * s) @ V
+        self.season, self.clim, self.to_z, self.mean = f32(season / w), f32(clim / w), f32((Vx * w).T / sx), f32((W * s) @ V / w)
+        report = dict(pairs=int(n), learnt=int(last), patterns=int(patterns))
+        cols, net = None, dict(columns or {}, log=log)
+        if model is not None and hasattr(model, "column"):
+            k0, key = jax.random.split(key)
+            cols, left = self._fit_columns(model, x / w, left / w, context, last, k0, report, net)
+            left = left * w
+        # the density of what is left: a Gaussian in its patterns and, for what they do not hold, in every wavenumber
+        V, s = axes(left, patterns)
+        a = left @ V.T / s
+        size = np.sqrt([(a[last:, max(0, k - k // 8):k + k // 8 + 1] ** 2).mean() for k in range(patterns)])  # neighbours in rank share it
+        group = self.part * (self.wavenumber.max() + 1) + self.wavenumber
+        out = left[last:] - (a[last:] * s) @ V
+        var = np.bincount(group, (out**2).mean(0), minlength=group.max() + 1) / np.maximum(np.bincount(group, minlength=group.max() + 1), 1)
+        self.draws, self.read, self.rough = f32((size * s)[:, None] * V / w), f32((V * w).T / (size * s)), f32(np.sqrt(var)[group] / w)
+        self.relative = f32(self._relative(anom[last:] + rest[last:], left[last:]))
+        report["share_in_patterns_looked_at"] = round(1.0 - float((out**2).mean() / (left[last:] ** 2).mean()), 4)
+        k0, k1 = jax.random.split(key)
+        if cols is not None:
+            gauss = jax.jit(lambda k: jax.lax.map(lambda q: model.to_grid(self._gauss(q)).T, jax.random.split(k, n), batch_size=64))(k0)
+            field = jax.jit(lambda v: jax.lax.map(lambda q: model.to_grid(q).T, v, batch_size=64))(f32(left / w))
+            report["column_flow"] = self.local.fit_flow(cols[:last], field[:last], gauss[:last], (cols[last:], field[last:], gauss[last:]), k1, **net)
+            # and its draws get the energy that the error has at every wavenumber
+            draw = jax.jit(lambda g, c: jax.lax.map(lambda q: model.from_grid(self.local.draw(q[0].T, q[1])), (g, c), batch_size=16))(gauss[last:], cols[last:])
+            seen, drawn = (np.bincount(self.wavenumber, (np.asarray(v, np.float64) ** 2).mean(0)) for v in (left[last:], np.asarray(draw) * w))
+            self.level = f32(np.sqrt(seen / np.maximum(drawn, 1e-30)))
+            report["level"] = np.asarray(self.level).round(3).tolist()
+        else:
+            y = np.concatenate([a[:last], a[last:] / size])[:, :min(flow_patterns, patterns)]
+            self.k_flow, self.k_state = y.shape[1], min(flow_state, z.shape[1])
+            cond = z[:, :self.k_state] if context is None else np.concatenate([z[:, :self.k_state], np.asarray(context)], -1)
+            report.update(self._fit_flow(f32(y), f32(cond), last, k0, k1, steps, check, hidden, weight_decay, log))
+        report.update(self.explained(x[last:] / w, r[last:] / w, None if context is None else np.asarray(context)[last:], model))
+        return report
+
+    def _fit_columns(self, model, x, left, context, last, key, report, net):
+        """The columns' numbers of every pair, and what is left of the errors when the columns' mean is taken off."""
+        f32 = lambda q: jnp.asarray(q, jnp.float32)  # noqa: E731
+        ctx = jnp.zeros((x.shape[0], 0)) if context is None else f32(context)
+        cols = jax.jit(lambda v, c: jax.lax.map(lambda q: model.column(model.unflat(q[0]), None if context is None else q[1]), (v, c), batch_size=64))(f32(x), ctx)
+        grid = jax.jit(lambda v: jax.lax.map(lambda q: model.to_grid(q).T, v, batch_size=64))
+        field = grid(f32(left))  # [n, P, C]
+        size = jnp.sqrt((field[:last] ** 2).mean(0)).T  # [C, P]
+        mu, sd = cols[:last:7].mean((0, 1)), cols[:last:7].std((0, 1)) + 1e-6
+        self.local = Local(jnp.maximum(size, 1e-3 * size.max(1, keepdims=True)), mu, sd, model.channel_weight, model.area)
+        report["column_mean"] = self.local.fit_mean(cols[:last], field[:last], (cols[last:], field[last:]), key, **net)
+        off = np.asarray(jax.jit(lambda c: jax.lax.map(lambda q: model.from_grid(self.local.mean(q)), c, batch_size=64))(cols), np.float64)
+        # A column sees nothing of the size of the largest waves. What the net says there is the sum of its small mistakes
+        # everywhere, so it is believed wavenumber by wavenumber: as far as it was right about the pairs it had not learnt.
+        w2, l = self.weight**2, self.wavenumber
+        both, own = (np.bincount(l, (off[last:] * v[last:]).mean(0) * w2) for v in (left, off))
+        self.trust = f32(np.clip(both / np.maximum(own, 1e-30), 0.0, 1.5))
+        report["trust"] = np.asarray(self.trust).round(3).tolist()
+        return cols, left - off * np.asarray(self.trust)[l]
+
+    def _fit_flow(self, y, cond, last, k0, k1, steps, check, hidden, weight_decay, log):
+        """The flow of the leading amplitudes given the state, on top of the Gaussian."""
+        self.flow = FlowModel(y.shape[1], cond.shape[1], hidden=hidden, key=k0, weight_decay=weight_decay, base=True)
+        judge = jax.random.split(jax.random.fold_in(k1, 1), 8)
+        looked = lambda: float(np.mean([self.flow.loss(self.flow.params, y[last:], cond[last:], q) for q in judge]))  # noqa: E731
+        start = looked()
+        best = (start, self.flow.params, 0)
+        for i in range(steps // check):
+            k1, ka = jax.random.split(k1)
+            learnt = self.flow.fit(y[:last], ka, cond=cond[:last], steps=check)
+            seen = looked()
+            if log is not None:
+                log(f"flow step {(i + 1) * check:5d}  learnt {learnt[-50:].mean():.4f}  looked at {seen:.4f}  (Gaussian {start:.4f})")
+            if seen < best[0]:
+                best = (seen, self.flow.params, (i + 1) * check)
+        self.flow.params = best[1]
+        return dict(kept_step=best[2], loss_looked_at_gaussian=start, loss_looked_at=best[0])
+
+    def _relative(self, anom, left):
+        """``[l]`` the size of what is left of the error beside the size of the truth's eddies, wavenumber by wavenumber."""
+        tot = lambda v: np.bincount(self.wavenumber, (v**2).mean(0))  # noqa: E731
+        return np.sqrt(tot(left) / np.maximum(tot(anom), 1e-30))
+
+    def parts(self, x, r, context, model=None):
+        """The pairs' errors taken apart: what the season makes, what the forecast foretells, the amplitudes of the rest
+        in its patterns (of variance 1 where the Gaussian has the right size) and the forecast's own amplitudes."""
+        H, x, r = np.asarray(harmonics(context)), np.asarray(x), np.asarray(r)
+        season = H @ np.asarray(self.season)
+        z = (x - H @ np.asarray(self.clim)) @ np.asarray(self.to_z)
+        mean = z @ np.asarray(self.mean)
+        if self.local is not None:
+            ctx = jnp.zeros((x.shape[0], 0)) if context is None else jnp.asarray(context)
+            mean = mean + np.asarray(jax.jit(lambda v, c: jax.lax.map(lambda q: model.from_grid(self.local.mean(model.column(
+                model.unflat(q[0]), None if context is None else q[1]))) * self.trust[self.wavenumber], (v, c), batch_size=64))(jnp.asarray(x, jnp.float32), ctx))
+        return season, mean, (r - season - mean) @ np.asarray(self.read), z
+
+    def explained(self, x, r, context, model=None) -> dict:
+        """The share of the error's energy, scale by scale, that is taken off by the season's part, and by it together
+        with the part the forecast foretells."""
+        season, mean, _, _ = self.parts(x, r, context, model)
+        tot = lambda v: np.bincount(self.scale, ((np.asarray(v) * self.weight) ** 2).mean(0), minlength=self.n_scales)  # noqa: E731
+        t = tot(r)
+        return dict(taken_off_by_season=(1.0 - tot(r - season) / t).round(4).tolist(), taken_off_by_season_and_state=(1.0 - tot(r - season - mean) / t).round(4).tolist())
+
+    # ---- use
+    def _gauss(self, key, y=None):
+        """A draw of the Gaussian of what is left (``y``: its leading amplitudes, if they are given)."""
+        k1, k2 = jax.random.split(key)
+        a = jax.random.normal(k1, (self.draws.shape[0],))
+        return (a if y is None else a.at[: y.shape[0]].set(y)) @ self.draws + self.rough * jax.random.normal(k2, self.rough.shape)
+
+    def increment(self, x, context=None, season=1.0, learnt=1.0, noise=None, key=None, model=None, flow_steps: int = 8, actor=None):
+        """The change of the state ``[D]`` at the end of a step, from the forecast's vector ``x``: ``season`` times the
+        season's part, ``learnt`` times the part that the forecast foretells and, with a ``key``, a draw of what is left
+        with the strength ``noise``. The strengths are numbers or one for every wavenumber ``[l]``. ``actor``: other
+        weights for the column's mean net."""
+        by = lambda v: jnp.asarray(v)[self.wavenumber] if jnp.ndim(v) else v  # noqa: E731
+        h = harmonics(context)
+        z = (x - h @ self.clim) @ self.to_z
+        mean, column = z @ self.mean, None
+        if self.local is not None:
+            column = model.column(model.unflat(x), context)
+            mean = mean + model.from_grid(self.local.mean(column, actor)) * self.trust[self.wavenumber]
+        dx = season * (h @ self.season) + by(learnt) * mean
+        if key is None or noise is None:
+            return dx
+        k0, k1 = jax.random.split(key)
+        if self.local is not None and self.local.flow_net is not None:
+            draw = model.from_grid(self.local.draw(model.to_grid(self._gauss(k1)), column, flow_steps)) * self.level[self.wavenumber]
+        elif self.flow is not None:
+            cond = z[:self.k_state] if context is None else jnp.concatenate([z[:self.k_state], jnp.asarray(context)])
+            draw = self._gauss(k1, self.flow._sample(self.flow.params, k0, cond[None], flow_steps)[0])
+        else:
+            draw = self._gauss(k1)
+        return dx + by(noise) * draw
+
+    # ---- keeping
+    ARRAYS = ("season", "clim", "to_z", "mean", "draws", "read", "rough", "relative")
+
+    def save(self, path):
+        d = dict(wavenumber=self.wavenumber, part=self.part, weight=self.weight, scale=self.scale, **{k: np.asarray(getattr(self, k), np.float32) for k in self.ARRAYS})
+        nets = {}
+        if self.flow is not None:
+            d.update(k_flow=self.k_flow, k_state=self.k_state)
+            nets["flow"] = self.flow.params
+        if self.local is not None:
+            d.update({f"local_{k}": np.asarray(getattr(self.local, k)) for k in ("size", "mu", "sd", "weight")}, trust=np.asarray(self.trust), level=np.asarray(self.level))
+            nets.update(column_mean=self.local.mean_net, column_flow=self.local.flow_net)
+        np.savez(path, **d, **{f"net.{name}.{i}.{j}": np.asarray(v) for name, net in nets.items() for i, layer in enumerate(net) for j, v in enumerate(layer)})
+
+    @classmethod
+    def load(cls, path):
+        f, new = np.load(path), cls.__new__(cls)
+        new.wavenumber, new.part, new.weight, new.scale = f["wavenumber"], f["part"], f["weight"], f["scale"]
+        new.n_scales, new.flow, new.local = int(new.scale.max()) + 1, None, None
+        for k in cls.ARRAYS:
+            setattr(new, k, jnp.asarray(f[k]))
+
+        def net(name):
+            layers = sorted({int(k.split(".")[2]) for k in f.files if k.startswith(f"net.{name}.")})
+            return [tuple(jnp.asarray(f[f"net.{name}.{i}.{j}"]) for j in range(2)) for i in layers]
+
+        if "k_flow" in f.files:
+            params, new.k_flow, new.k_state = net("flow"), int(f["k_flow"]), int(f["k_state"])
+            new.flow = FlowModel(new.k_flow, params[0][0].shape[0] - new.k_flow - 16, hidden=tuple(w.shape[1] for w, _ in params[:-1]), base=True)
+            new.flow.params = params
+        if "local_size" in f.files:
+            new.local = Local.__new__(Local)
+            for k in ("size", "mu", "sd", "weight"):
+                setattr(new.local, k, jnp.asarray(f[f"local_{k}"]))
+            new.local.mean_net, new.local.flow_net = net("column_mean"), net("column_flow")
+            new.trust, new.level = jnp.asarray(f["trust"]), jnp.asarray(f["level"])
+        return new

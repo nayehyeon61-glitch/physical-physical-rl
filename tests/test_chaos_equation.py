@@ -1,0 +1,97 @@
+"""The equation of the chaos effect: the vocabulary, the runner, the fit of the strengths and the generated attractor."""
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from ncore.chaos import attractor as A
+from ncore.chaos import equation as Q
+from ncore.chaos import generate
+from ncore.chaos.env import DENSITY, EnsembleEnv, EnvConfig
+from ncore.chaos.models.kolmogorov import BoxOps, KolmoParams, Kolmogorov, local_bank
+
+P = KolmoParams()
+
+
+@pytest.fixture(scope="module")
+def box():
+    m = Kolmogorov(n=32, Re=300.0, dt=0.25 / 12, substeps=12)
+    eq = Q.WithEquation(m, BoxOps(m, 3), Q.vocabulary(("z",)), tau=2.0, every=3)
+    x = m.rest(jax.random.key(0), P)
+    step = jax.jit(lambda u, n: jax.lax.scan(lambda v, _: (lambda w: (w, w))(m.step(v, P)), u, None, length=n), static_argnums=1)
+    states = step(step(x, 300)[0], 260)[1]
+    return m, eq, states
+
+
+def law(eq, **c):
+    v = np.zeros(eq.n_terms, np.float32)
+    for k, x in c.items():
+        v[eq.term_names.index("z:" + k.replace("_", "."))] = x
+    return jnp.asarray(v)
+
+
+def test_without_terms_the_equation_is_the_given_one(box):
+    m, eq, states = box
+    s = Q.Pair(states[10], states[5])
+    assert np.allclose(eq.step(s, P).x, m.step(states[10], P))
+    assert np.allclose(eq.step(s, P, jnp.zeros(eq.n_terms), jax.random.key(1)).x, m.step(states[10], P))
+
+
+def test_the_fields_the_terms_read(box):
+    m, eq, states = box
+    L, g = eq.ops.look(states[3]), m.grid
+    assert np.allclose(L["vx"] - L["uy"], g.ifft(states[3]), atol=1e-3)  # the vorticity
+    assert np.allclose(L["ux"] + L["vy"], 0.0, atol=1e-4)
+    assert np.allclose(g.ifft(g.dy(g.fft(L["ux"]))), L["uxy"], atol=2e-2 * float(jnp.abs(L["uxy"]).max()))
+
+
+def test_a_renewal_keeps_the_energy_and_a_viscosity_takes_it(box):
+    m, eq, states = box
+    n = 128
+    x = Q.Pair(jnp.broadcast_to(states[7], (n,) + states[7].shape), jnp.broadcast_to(states[7], (n,) + states[7].shape))
+    keys = jax.random.split(jax.random.key(2), n)
+    e = lambda y: (np.asarray(jax.vmap(m.flat)(y)) ** 2 * m.weight**2).sum(1).mean()  # noqa: E731
+    change = lambda c: jax.vmap(lambda q, k: q.x + eq.change(q.x, q.slow, c, k))(x, keys)  # noqa: E731
+    before = e(x.x)
+    assert abs(e(change(law(eq, renew_0=1.0))) / before - 1.0) < 0.02
+    assert e(change(law(eq, visc_strain=0.05))) < 0.999 * before
+
+
+def test_the_slow_part_is_a_running_mean(box):
+    m, eq, states = box
+    pairs = eq.pairs(states, m.step_time)
+    assert float(jnp.abs(pairs.slow[200] - states[200]).mean()) > 0
+    later = eq.step(jax.tree.map(lambda v: v[200], pairs), P).slow  # the model carries it on as the bank has it
+    assert float(jnp.abs(later - pairs.slow[201]).max()) < 0.1 * float(jnp.abs(pairs.slow[201]).max())
+
+
+def test_the_fit_finds_the_strengths_that_made_the_pairs(box):
+    m, eq, states = box
+    true = law(eq, hyper_one=0.02, grad2=0.8, renew_4=0.3)
+    pairs = jax.tree.map(lambda v: v[20::4], eq.pairs(states, m.step_time))
+    n = pairs.x.shape[0]
+    nxt = jax.jit(jax.vmap(lambda s, k: eq.step(s, P, true, k).x))(pairs, jax.random.split(jax.random.key(3), n))
+    small = Q.WithEquation(m, eq.ops, [t for t in eq.terms if t.name in ("z:grad2", "z:hyper.one", "z:visc.one", "z:renew.4", "z:renew.0")], eq.tau, eq.every)
+    fit = Q.Fit(small, pairs, nxt, P, jax.random.key(4))
+    name = lambda c: dict(zip(small.term_names, c))  # noqa: E731
+    c = name(fit.strengths([small.term_names.index(k) for k in ("z:grad2", "z:hyper.one", "z:renew.4")]))
+    assert abs(c["z:hyper.one"] - 0.02) < 0.004 and abs(c["z:grad2"] - 0.8) < 0.3 and abs(c["z:renew.4"] - 0.3) < 0.06
+    right = fit.score(fit.strengths([small.term_names.index(k) for k in ("z:grad2", "z:hyper.one", "z:renew.4")]))
+    wrong = fit.score(fit.strengths([small.term_names.index(k) for k in ("z:visc.one", "z:renew.0")]))
+    assert right > wrong and right > 0
+
+
+def test_the_generated_density_rewards_its_own_kind(box):
+    m, eq, states = box
+    apart = np.tile(np.exp(0.2 * np.arange(41))[:, None] * 1e-3, (1, m.shell.max() + 1))
+    att = A.sized(local_bank(m, np.asarray(states), apart, 1, 6))
+    assert set(att.ema) == {"energy", "geometry", "wave", "entropy", "scale"}
+    att = att._replace(states=eq.pairs(states, m.step_time))
+    noisy = law(eq, renew_0=0.4, hyper_one=0.01)
+    dens = generate.density(eq, P, att, [20, 60, 100, 140], 12, 6, jax.random.key(5), a=noisy)
+    assert dens.track.shape[:3] == (4, 7, 12) and (np.diff(np.asarray(dens.half).mean((0, 2))) > 0).all()  # it widens with time
+    env = EnsembleEnv(eq, P, EnvConfig(horizon=6, clip=5.0, **DENSITY), None, 6)
+    gen = generate.generated(att, dens)
+    run = jax.jit(jax.vmap(lambda c, i: env.rollout(lambda q, o: q, c, jax.random.key(6), gen, i)[1]["r_track"].mean(), (None, 0)))
+    own, none = (float(run(c, jnp.asarray([20, 60, 100, 140])).mean()) for c in (noisy, jnp.zeros(eq.n_terms)))
+    assert own > 0.85 and own > none + 0.1

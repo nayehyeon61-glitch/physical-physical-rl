@@ -1,0 +1,129 @@
+"""Learn what the model gets wrong in a day from the reanalysis (``ncore.chaos.residual``): the offline part of stage 2.
+
+    python scripts/chaos/learn_errors.py --data data/era5 --out runs/chaos/earth_errors
+
+The model is run for one day from every ``--every``-th analysed state of the first ``--share`` of the years and
+compared with the next analysis. From these pairs come the season's part of the error, the part that the forecast
+foretells (in patterns of the globe and in the column above every point) and the density of the rest (a Gaussian of
+the globe, given its shape in the columns by flow matching). The report gives the errors of the years after the share, which
+are not learnt from. Writes ``errors.npz`` (what ``--errors`` of train.py reads) and ``report.json``.
+"""
+import argparse
+import json
+import os
+import pathlib
+import sys
+import time
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
+from ncore.chaos import tasks  # noqa: E402
+from ncore.chaos.models.earth import TRACK_BANDS  # noqa: E402
+from ncore.chaos.residual import Residual, harmonics  # noqa: E402
+
+
+def pairs(m, att, p, idx, batch: int = 32):
+    """The model's forecasts for the day after each of the days ``idx`` and what came less the forecast, ``[n, D]``."""
+    def one(i):
+        x, y = (jax.tree.map(lambda s: s[j], att.states) for j in (i, i + 1))
+        v = m.flat(m.step(x, p))
+        return v, m.flat(y) - v
+
+    f, X, R = jax.jit(jax.vmap(one)), [], []
+    for k in range(0, len(idx), batch):
+        ii = np.asarray(idx[k:k + batch])
+        x, r = f(jnp.asarray(np.resize(ii, batch)))
+        X.append(np.asarray(x)[: len(ii)])
+        R.append(np.asarray(r)[: len(ii)])
+    return np.concatenate(X), np.concatenate(R)
+
+
+def density_test(m, res, X, left, context, draws: int = 8):
+    """What is left of the unseen errors against ``draws`` of the learnt density and of its Gaussian, column by column: the
+    energy score (in units of the Gaussian's), and for quintiles of the wind speed at 500 hPa at every place the
+    ratio of the drawn to the seen mean square (1: the density knows where the weather makes the errors large)."""
+    f32, k5 = lambda v: jnp.asarray(v, jnp.float32), int(np.argmin(np.abs(m.sigma - 0.5)))  # noqa: E731
+
+    @jax.jit
+    def one(x, e, c, key):
+        col = m.column(m.unflat(x), c)
+        g = jax.vmap(lambda q: m.to_grid(res._gauss(q)))(jax.random.split(key, draws))
+        d = jax.vmap(lambda y: m.to_grid(m.from_grid(res.local.draw(y, col)) * res.level[res.wavenumber]))(g)
+        w = jnp.sqrt(res.local.weight / m.area)
+        truth = m.to_grid(e)
+
+        def score(y):
+            off = jnp.sqrt(((w * (y - truth)) ** 2).sum(1)).mean(0)
+            apart = jnp.sqrt(((w * (y[:, None] - y[None])) ** 2).sum(2)).sum((0, 1)) / (draws * (draws - 1))
+            return ((off - 0.5 * apart) * m.area).sum()
+
+        K = len(m.sigma)
+        speed = jnp.sqrt(col[:, k5] ** 2 + col[:, K + k5] ** 2)
+        sq = lambda y: ((w * y) ** 2).sum(-2)  # noqa: E731
+        return score(d), score(g), speed, sq(truth), sq(d).mean(0), sq(g).mean(0)
+
+    s_flow, s_gauss, speed, seen, drawn, gauss = (np.stack(v) for v in zip(*[[np.asarray(q) for q in one(f32(X[i]), f32(left[i]), f32(context[i]), jax.random.key(i))]
+                                                                            for i in range(len(X))]))
+    rank = (speed[:, None] > np.quantile(speed, [0.2, 0.4, 0.6, 0.8], axis=0)[None]).sum(1)
+    ratio = lambda y: [round(float((y * m.area * (rank == q)).sum() / (seen * m.area * (rank == q)).sum()), 3) for q in range(5)]  # noqa: E731
+    d = s_flow / s_gauss - 1.0
+    return dict(score_flow_over_gaussian=round(float((s_flow / s_gauss).mean()), 4), score_change_stderr=round(float(d.std() / np.sqrt(len(d))), 4),
+                drawn_over_seen_by_wind=dict(flow=ratio(drawn), gaussian=ratio(gauss)))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--data", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--share", type=float, default=0.8, help="the share of the years that is learnt from")
+    ap.add_argument("--every", type=int, default=2, help="days between two pairs")
+    ap.add_argument("--steps", type=int, default=4000, help="of the nets")
+    ap.add_argument("--whole", action="store_true", help="one flow of the global patterns instead of the columns' mean and flow")
+    ap.add_argument("--state-patterns", type=int, default=256)
+    ap.add_argument("--pairs", default="", help="a file for the pairs (X, R, idx): read if it is there, written if not")
+    a = ap.parse_args()
+    out, t0 = pathlib.Path(a.out), time.time()
+    out.mkdir(parents=True, exist_ok=True)
+    say = lambda *v: print(f"{time.time() - t0:6.0f}s", *v, flush=True)  # noqa: E731
+    ready = bool(a.pairs) and os.path.exists(a.pairs)
+    task = tasks.make("earth", data=a.data, **(dict(days=400) if ready else {}))  # with the pairs at hand only the model is needed
+    m, att = task.model, task.attractor
+    if ready:
+        f = np.load(a.pairs)
+        idx, X, R, context, n = f["idx"], f["X"], f["R"], f["context"], int(f["days"])
+        cut = int(a.share * n)
+    else:
+        n = att.track.shape[0]
+        cut = int(a.share * n)
+        idx = np.concatenate([np.arange(2, cut - 2, a.every), np.arange(cut + 2, n - 2, 3)])
+        X, R = pairs(m, att, task.p_model, idx)
+        context = np.asarray(att.context)[idx]
+        if a.pairs:
+            np.savez(a.pairs, X=X, R=R, idx=idx, context=context, days=n)
+    learn = idx < cut - 1
+    say(int(learn.sum()), "pairs to learn from,", int((~learn).sum()), "of the unseen years")
+    res = Residual(m, TRACK_BANDS)
+    report = res.fit(X[learn], R[learn], context[learn], jax.random.key(0), None if a.whole else m, state_patterns=a.state_patterns, steps=a.steps,
+                     columns=dict(steps=a.steps), log=say)
+    # the years that were not learnt: the energy of a day's error by scale (m2/s2), and the share each part takes off
+    r, w = R[~learn], res.weight
+    season, mean, y, _ = res.parts(X[~learn], r, context[~learn], m)
+    left = r - season - mean
+    tot = lambda v: np.bincount(res.scale, ((v * w) ** 2).mean(0), minlength=res.n_scales).round(3).tolist()  # noqa: E731
+    share = lambda v: (1.0 - np.array(tot(v)) / np.array(tot(r))).round(3).tolist()  # noqa: E731
+    report["unseen_years"] = dict(pairs=int((~learn).sum()), error_energy=tot(r), left_energy=tot(left), taken_off_by_season=share(r - season),
+                                  taken_off_by_season_and_state=share(left), size_of_the_rest_foretold_over_seen=round(float(np.sqrt(1.0 / (y**2).mean())), 3))
+    if res.local is not None:  # the density of the column's error, against the Gaussian it starts from
+        report["unseen_years"].update(density_test(m, res, X[~learn], left, context[~learn]))
+    report["relative_error_by_wavenumber"] = np.asarray(res.relative).round(3).tolist()
+    say(json.dumps(report["unseen_years"]))
+    say("relative error by wavenumber", report["relative_error_by_wavenumber"])
+    res.save(out / "errors.npz")
+    json.dump(report, open(out / "report.json", "w"), indent=1)
+
+
+if __name__ == "__main__":
+    main()

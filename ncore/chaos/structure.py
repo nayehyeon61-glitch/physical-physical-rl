@@ -64,8 +64,9 @@ def _random_edit(rng, s, n_terms, max_len):
 
 
 def search(score_fn, n_terms: int, key, rounds: int = 8, children: int = 32, parents: int = 6, explore: float = 0.3, train_steps: int = 150,
-           max_len: int = 6, names=None, log=print):
-    """Returns the archive {structure (sorted tuple of term indices): Scored}, the flow and one line of numbers per round."""
+           max_len: int = 6, names=None, log=print, begin=()):
+    """Returns the archive {structure (sorted tuple of term indices): Scored}, the flow and one line of numbers per round.
+    ``begin``: structures that are scored first (the closures that are already known, or what an earlier stage has found)."""
     flow = EditFlow(n_terms, max_len, key=key)
     rng = np.random.default_rng(int(jax.random.randint(key, (), 0, 2**31 - 1)))
     name = lambda s: "{" + ", ".join(names[i] if names else str(i) for i in s) + "}"  # noqa: E731
@@ -78,7 +79,11 @@ def search(score_fn, n_terms: int, key, rounds: int = 8, children: int = 32, par
         return {s: Scored(float(out[0][i]), float(out[1][i]), out[2][i], out[3][i]) for i, s in enumerate(structs)}
 
     key, k = jax.random.split(key)
-    archive = evaluate([()], k)
+    first = [()] + [tuple(sorted(set(b))) for b in begin]
+    archive = {}
+    for i in range(0, len(first), children):
+        some = first[i:i + children]
+        archive.update({s: v for s, v in evaluate(some + [()] * (children - len(some)), k).items() if s in first})
     history = []
     for r in range(rounds):
         key, k0, k1, k2 = jax.random.split(key, 4)

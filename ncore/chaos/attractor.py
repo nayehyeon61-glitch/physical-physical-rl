@@ -57,11 +57,19 @@ class Attractor(NamedTuple):
     band: Any = None  # [B, D] the scale (largest first) every number of the track belongs to
     growth_b: Any = None  # [B, H + 1] the tube of every scale, with sum_b growth_b^2 the whole distance as ``growth``
     e_inf_b: Any = None  # [B] the size of the attractor in every scale
+    size: Any = None  # block -> the rms distance of two unrelated points of the cloud (``sized``): the unit of an excess
+    density: Any = None  # a ``generate.Density``: the short-term attractor of some starts as members at every lead
 
 
 def blocks_of(att: Attractor) -> tuple:
     """The parts of the reward this attractor has, in their order."""
     return tuple(att.ema)
+
+
+def root(x):
+    """The square root with the derivative 0 at 0 (there it is infinite, and one such number spoils a whole gradient)."""
+    some = x > 0
+    return jnp.where(some, jnp.sqrt(jnp.where(some, x, 1.0)), 0.0)
 
 
 def knn(ref, z, k: int = 5):
@@ -81,9 +89,13 @@ def kernel(x):
 
 
 def region(att: Attractor, block: str, feat, k: int = 5, width: float = 1.0):
-    """1 inside the attractor's region of this part, ``kernel`` of the excess distance outside; and the distance."""
-    d = knn(att.ref[block], whiten(att, block, feat), k) / att.d0[block]
-    return kernel(jax.nn.relu(d - 1.0) / width), d
+    """1 inside the attractor's region of this part, ``kernel`` of the excess distance outside; and the distance. The
+    excess is measured in inside-distances, or in sizes of the attractor where they are known (``sized``)."""
+    dist = knn(att.ref[block], whiten(att, block, feat), k)
+    d = dist / att.d0[block]
+    if att.size is None:
+        return kernel(jax.nn.relu(d - 1.0) / width), d
+    return kernel(jax.nn.relu(dist - att.d0[block]) / (att.size[block] * width)), d
 
 
 def weight(att: Attractor):
@@ -161,11 +173,21 @@ def build(model, p, key, n: int = 4096, spinup: int = 500, horizon: int = 64, tw
     return Attractor(states, track, ema, obs_mu, obs_sd, mu, white, ref, d0, growth, e_inf, size, sigma)
 
 
+def sized(att: Attractor) -> Attractor:
+    """Measure how far outside a state is in sizes of the attractor and not in inside-distances. The inside-distance is
+    the distance between neighbours of the cloud: with a thousand points it is a tenth of the attractor's size in a
+    part of two numbers (the entropy) and three quarters in a part of ten. Measured in it, a part of few numbers
+    falls to nothing one standard deviation outside, where a part of many hardly notices, and a reward that is
+    nothing everywhere teaches nothing."""
+    return att._replace(size={b: jnp.sqrt(2.0 * z.var(0).sum()) for b, z in att.ref.items()})
+
+
 def loosen(att: Attractor, factor: float) -> Attractor:
     """The same attractor with a tolerance ``factor`` times as wide (the regions' inside-distance and the tube). A
     curriculum starts loose, where a model that is far off still feels which way is better, and tightens to 1."""
     return att._replace(d0={b: v * factor for b, v in att.d0.items()}, growth=att.growth * factor,
-                        growth_b=None if att.growth_b is None else att.growth_b * factor)
+                        growth_b=None if att.growth_b is None else att.growth_b * factor,
+                        size=None if att.size is None else {b: v * factor for b, v in att.size.items()})
 
 
 def with_cloud(att: Attractor, samples: dict, k: int = 5, quantile: float = 0.9) -> Attractor:
@@ -175,4 +197,5 @@ def with_cloud(att: Attractor, samples: dict, k: int = 5, quantile: float = 0.9)
     for b, z in samples.items():
         x = whiten(att, b, att.ema[b])[:: max(1, att.ema[b].shape[0] // 512)]
         d0[b] = jnp.quantile(jax.vmap(lambda v: knn(z, v, k))(x), quantile)
-    return att._replace(ref={**att.ref, **samples}, d0={**att.d0, **d0})
+    new = att._replace(ref={**att.ref, **samples}, d0={**att.d0, **d0})
+    return new if att.size is None else sized(new)

@@ -43,6 +43,7 @@ compares what it predicts with what was observed.
 """
 from __future__ import annotations
 
+import copy
 from typing import Any, NamedTuple
 
 import jax
@@ -60,15 +61,24 @@ class EnvConfig(NamedTuple):
     w_geometry: float = 0.30
     w_time: float = 0.35
     act_scale: float = 1.0  # an action of 1 is this many units of a term's scale
-    tube: float = 3.0  # the short-term attractor's radius in units of the truth's error growth
+    tube: float = 3.0  # the short-term attractor's radius in units of the truth's error growth (for an ensemble: DENSITY)
     width: float = 1.0  # how fast the region reward falls off outside (in units of the inside-distance)
     k: int = 5
     ema_steps: int = 8  # must be the attractor's
     kill: float = 3.0  # early termination when the error is this many times the size of the attractor
     first: float = 0.0  # episodes start in this share of the bank (first, last): the rest can be kept for the test
     last: float = 1.0
+    even: bool = True  # against a density every scale counts alike. Weighed with their energy the largest scale of the box has 95 %,
+    #                    and an equation that is wrong about its turbulence loses nothing
+    agree: float = 0.5  # against a density (``Attractor.density``): the excess of the score, in units of the perfect one, that halves the reward
     clip: float = 0.0  # > 0: a step's features enter the running mean within this many spreads of the truth's (one bad
     #                    day, as the shock of a start from an analysis, must not blot out a week); 0: as they are
+
+
+# The tube for an ensemble. The growth is the distance of two states that were alike, so an ensemble drawn from the right
+# density has a score of half of it and one with no spread at all 0.7 of it: with the radius 3 of a single run
+# the two would get 0.97 and 0.95 of the reward, with 1 they get 0.80 and 0.67.
+DENSITY = dict(tube=1.0)
 
 
 class EnvState(NamedTuple):
@@ -81,18 +91,36 @@ class EnvState(NamedTuple):
 
 
 class CorrectionEnv:
-    def __init__(self, model, p_model, cfg: EnvConfig = EnvConfig(), terms: tuple | None = None):
-        """``terms``: names of the correction terms the agent may use (all of the model's by default); the rest stay 0."""
+    def __init__(self, model, p_model, cfg: EnvConfig = EnvConfig(), terms: tuple | None = None, base: dict | None = None):
+        """``terms``: names of the correction terms the agent may use (all of the model's by default); the rest stay 0.
+        ``base``: term -> strength (in actions) that is there before the agent acts, as what an earlier stage has learnt:
+        the agent's action is added to it, and an agent that does nothing hands the earlier stage's strengths on."""
         self.model, self.p, self.cfg = model, p_model, cfg
         self.terms = tuple(terms) if terms is not None else tuple(model.term_names)
         self._idx = jnp.asarray([model.term_names.index(t) for t in self.terms], jnp.int32)
         self.act_dim = len(self.terms)
+        self.remat = False  # True: a gradient through a rollout keeps the states at the steps' ends and nothing else
+        self.cut = 0  # > 0: a gradient goes no further back than to the last step whose number is a multiple of this
+        self.base = jnp.asarray([float((base or {}).get(t, 0.0)) for t in model.term_names], jnp.float32)
+        self.of_model = None  # a function of the policy's parameters: those of them that are the model's own (a dict of fields of ``p_model``)
 
     def obs_dim(self, att: Attractor) -> int:
         return sum(int(att.obs_mu[b].shape[0]) for b in blocks_of(att)) + 1 + (0 if att.context is None else int(att.context.shape[-1]))
 
+    def _with(self, params):
+        """The environment with the model that these parameters of the policy make (``of_model``)."""
+        if self.of_model is None:
+            return self
+        env = copy.copy(self)
+        env.p = self.p._replace(**self.of_model(params))
+        return env
+
     def strengths(self, action):
-        return jnp.zeros(self.model.n_terms).at[self._idx].set(jnp.asarray(action) * self.cfg.act_scale)
+        return self.base.at[self._idx].add(jnp.asarray(action) * self.cfg.act_scale)
+
+    def _params(self, att, i):
+        """The model's parameters at the state ``i`` of the bank: a model that asks for it is told the time of the year."""
+        return self.p if att.context is None or not hasattr(self.p, "context") else self.p._replace(context=att.context[i])
 
     def _blocks(self, att, x, a, prev, i):
         """The model's features, and the same as the region and the policy see them: without the bank's offset of that
@@ -120,11 +148,12 @@ class CorrectionEnv:
         """One run one step on, to the lead ``t``, with the strengths ``a`` (and the model's noise where there is a
         ``key``): the new state, what the reward reads of it and every part's region reward."""
         cfg, BLOCKS = self.cfg, blocks_of(att)
-        new = self.model.step(x, self.p, a) if key is None else self.model.step(x, self.p, a, key)
+        p = self._params(att, i0 + t - 1)
+        new = self.model.step(x, p, a) if key is None else self.model.step(x, p, a, key)
         raw, blocks = self._blocks(att, new, a, x, i0 + t)
         track = self.model.track(new, self.p).reshape(-1)
         d2 = (track - att.track[i0 + t]) ** 2
-        err = jnp.sqrt(d2.mean())
+        err = A.root(d2.mean())
         ok = jnp.isfinite(err) & (err < cfg.kill * att.e_inf) & jnp.all(jnp.stack([jnp.isfinite(blocks[b]).all() for b in BLOCKS]))
         raw, blocks = jax.tree.map(lambda v: jnp.where(ok, v, 0.0), (raw, blocks))
         if cfg.clip > 0:
@@ -155,7 +184,7 @@ class CorrectionEnv:
         m = self._advance(att, state.x, t, state.i0, state.ema, state.sig, a)
         x, ok, err, d2, r, d, ema, sig, gate = (m[k] for k in ("x", "ok", "err", "d2", "r", "d", "ema", "sig", "gate"))
         alive = state.alive & ok
-        err_b = None if att.band is None else jnp.sqrt((att.band * jnp.where(ok, d2, 0.0)).sum(-1) / d2.shape[0])
+        err_b = None if att.band is None else A.root((att.band * jnp.where(ok, d2, 0.0)).sum(-1) / d2.shape[0])
         w, r_track = self._follow(att, t, ok, err, err_b)
         r_time = gate * (w * r_track + (1.0 - w) * 0.5 * (r["wave"] + r["entropy"]))
         r_energy = jnp.stack([r[b] for b in ENERGY_PARTS if b in r]).mean()
@@ -169,19 +198,27 @@ class CorrectionEnv:
                     **({} if att.band is None else {"err_b": err_b / att.e_inf_b}))
         return new, self._obs(att, m["blocks"], t, state.i0 + t), reward, ~alive, info
 
+    def _apart(self, state, obs):
+        """The state and what the policy reads of it, without a derivative where a gradient is cut (``cut``)."""
+        if not self.cut:
+            return state, obs
+        stop = lambda v: jax.tree.map(lambda q: jnp.where(state.t % self.cut == 0, jax.lax.stop_gradient(q), q), v)  # noqa: E731
+        return state._replace(x=stop(state.x), ema=stop(state.ema), sig=stop(state.sig)), stop(obs)
+
     def rollout(self, policy, params, key, att: Attractor, start=None):
         """One episode with ``policy(params, obs) -> action in [-1, 1]``. Returns the transitions (obs, act, rew, next_obs,
         done, mask: the step happened while alive) ``[H, ..]``, the per-step info and the return."""
+        self = self._with(params)
         state, obs = self.reset(key, att, start)
 
         def f(carry, _):
-            state, obs = carry
+            state, obs = self._apart(*carry)
             act = policy(params, obs)
             was = state.alive
             state, nxt, rew, done, info = self.step(state, act, att)
             return (state, nxt), (dict(obs=obs, act=act, rew=rew, next_obs=nxt, done=done, mask=was), info)
 
-        _, (tr, info) = jax.lax.scan(f, (state, obs), None, length=self.cfg.horizon)
+        _, (tr, info) = jax.lax.scan(jax.checkpoint(f) if self.remat else f, (state, obs), None, length=self.cfg.horizon)
         return tr, info, tr["rew"].sum()
 
 
@@ -194,7 +231,7 @@ def energy_score(track, truth, band=None):
     members, each ``[B]`` (``[1]`` without ``band``)."""
     n, D = track.shape
     w = jnp.ones((1, D)) if band is None else band
-    dist = lambda d2: jnp.sqrt((w * d2[..., None, :]).sum(-1) / D)  # noqa: E731
+    dist = lambda d2: A.root((w * d2[..., None, :]).sum(-1) / D)  # noqa: E731
     err = dist((track - truth) ** 2).mean(0)
     between = dist((track[:, None] - track[None]) ** 2).sum((0, 1)) / max(n * (n - 1), 1)
     return err - 0.5 * between, err, between
@@ -211,10 +248,11 @@ class EnsState(NamedTuple):
 
 
 class EnsembleEnv(CorrectionEnv):
-    def __init__(self, model, p_model, cfg: EnvConfig = EnvConfig(), terms: tuple | None = None, members: int = 4):
+    def __init__(self, model, p_model, cfg: EnvConfig = EnvConfig(), terms: tuple | None = None, members: int = 4, base: dict | None = None):
         """``members`` runs side by side. The transitions of a rollout are ``[H, members, ..]``: every member's own
-        observation and action with the ensemble's reward."""
-        super().__init__(model, p_model, cfg, terms)
+        observation and action with the ensemble's reward. With ``noisy`` set to False the members differ by their
+        starts alone."""
+        super().__init__(model, p_model, cfg, terms, base)
         self.members, self.noisy = int(members), bool(getattr(model, "stochastic", False))
 
     def reset(self, key, att: Attractor, start=None):
@@ -231,6 +269,24 @@ class EnsembleEnv(CorrectionEnv):
         obs = jax.vmap(lambda u: self._obs(att, self._blocks(att, u, None, before, i0)[1], t, i0))(x)
         return EnsState(x, t, i0, ema, jnp.zeros((M, 2)), jnp.ones((), bool), keys[M]), obs
 
+    def _agree(self, att, t, ok, track, i0):
+        """The reward of the short-term attractor where it is a density (``att.density``: what a generative model says
+        can become of the start ``i0``), and its weight at the lead ``t``. The energy score against the members of the
+        density, averaged over them, is least for an ensemble drawn from the same density, and then it is half the mean
+        distance of two members (``half``). What a score has above that is the energy distance of the two densities. In
+        units of ``half`` it is a number that means the same at a lead of one day, when the region is narrow, and at one
+        of ten, when it has grown to the whole attractor: 1 for the same density, 0.59 for the right mean without a spread."""
+        d = att.density
+        j = d.row[i0]
+        score = jax.vmap(lambda y: energy_score(track, y, att.band)[0])(d.track[j, t]).mean(0)
+        r = A.kernel(jnp.where(ok, jax.nn.relu(score / d.half[j, t] - 1.0), 1e3) / self.cfg.agree)
+        if att.band is None:
+            return A.weight(att)[t], r[0]
+        w_b, share = A.weight_b(att)
+        follow = (jnp.full_like(share, 1.0 / share.shape[0]) if self.cfg.even else share) * w_b[:, t]
+        w = follow.sum()
+        return w, (follow * r).sum() / jnp.maximum(w, 1e-6)
+
     def step(self, state: EnsState, action, att: Attractor):
         """``action [members, act_dim]``: every member's own."""
         cfg, M, BLOCKS = self.cfg, self.members, blocks_of(att)
@@ -242,8 +298,11 @@ class EnsembleEnv(CorrectionEnv):
         alive = state.alive & ok
         truth = att.track[state.i0 + t]
         score, err_b, between = energy_score(m["track"], truth, att.band)
-        whole = energy_score(m["track"], truth)[0][0] if att.band is not None else score[0]
-        w, r_track = self._follow(att, t, ok, jax.nn.relu(whole), None if att.band is None else jax.nn.relu(score))
+        if att.density is None:
+            whole = energy_score(m["track"], truth)[0][0] if att.band is not None else score[0]
+            w, r_track = self._follow(att, t, ok, jax.nn.relu(whole), None if att.band is None else jax.nn.relu(score))
+        else:
+            w, r_track = self._agree(att, t, ok, m["track"], state.i0)
         r = {b: m["r"][b].mean() for b in BLOCKS}
         gate = m["gate"].mean()
         r_time = gate * (w * r_track + (1.0 - w) * 0.5 * (r["wave"] + r["entropy"]))
@@ -264,15 +323,16 @@ class EnsembleEnv(CorrectionEnv):
     def rollout(self, policy, params, key, att: Attractor, start=None):
         """One episode of the ensemble with ``policy(params, obs) -> action`` for every member. Returns the transitions
         ``[H, members, ..]``, the per-step info and the return."""
+        self = self._with(params)
         state, obs = self.reset(key, att, start)
         full = lambda v: jnp.full((self.members,), v)  # noqa: E731
 
         def f(carry, _):
-            state, obs = carry
+            state, obs = self._apart(*carry)
             act = jax.vmap(lambda o: policy(params, o))(obs)
             was = state.alive
             state, nxt, rew, done, info = self.step(state, act, att)
             return (state, nxt), (dict(obs=obs, act=act, rew=full(rew), next_obs=nxt, done=full(done), mask=full(was)), info)
 
-        _, (tr, info) = jax.lax.scan(f, (state, obs), None, length=self.cfg.horizon)
+        _, (tr, info) = jax.lax.scan(jax.checkpoint(f) if self.remat else f, (state, obs), None, length=self.cfg.horizon)
         return tr, info, tr["rew"][:, 0].sum()

@@ -15,8 +15,12 @@ mountains. The correction terms are the ones of ``models.sphere`` and two more,
 
 The model's state and the reanalysis are read in the same way (``read``, ``common``): on the model's rows, on its
 layers and from there on pressure levels over a surface at 1000 hPa, with the model's truncation, and with the same
-physics (``era5.Globe``). The one difference is the vertical velocity: the analysed omega for the data, the continuity
-equation for the model.
+physics (``era5.Globe``). That includes the vertical velocity: a day of the bank is read as the model's state of that
+day, omega from the continuity equation (``series`` with ``alike``, the default). The first runs took the analysed omega
+for the data. Then the same day of ERA5 read as a state of the model had an eddy conversion 1.8 and a
+production of entropy 2.8 spreads of the climate below the attractor's: a perfect forecast was outside the region of
+the reward. The numbers of the cycle are therefore those of the winds the model keeps; the analysed conversion of eddy
+available into eddy kinetic energy is larger by half (``common`` reads it).
 
 With ``by_scale`` (the default) the state is also read by total wavenumber: the reward has a part "scale" (the spectrum
 and the cascade of the vertical-mean flow, ``scales.Scales``), the waves' part has the form of the wave packets, and
@@ -35,6 +39,7 @@ model is the deterministic one.
 from __future__ import annotations
 
 import datetime as dt
+from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -42,10 +47,23 @@ import numpy as np
 from dinosaur import filtering, primitive_equations, scales, spherical_harmonic, vertical_interpolation
 
 from ncore.chaos import era5
+from ncore.chaos.attractor import root
 from ncore.chaos.era5 import GRAVITY, R_DRY, Globe
-from ncore.chaos.models.sphere import Sphere, SphereParams
+from ncore.chaos.models.sphere import Sphere
+from ncore.chaos.residual import LAW, Corrected, harmonics
 from ncore.chaos.scales import Scales
 from ncore.chaos.spectral import Grid
+
+
+class EarthParams(NamedTuple):
+    """Held & Suarez' parameters (``models.sphere.SphereParams``), and what the errors learnt from the reanalysis need."""
+    dTy: float = 60.0
+    kf: float = 1.0
+    ka: float = 1.0 / 40.0
+    ks: float = 1.0 / 4.0
+    context: Any = None  # the time of the year (sin, cos), which the environment tells at every step
+    actor: Any = None  # the weights of the column's mean net, if an agent has made them its own (``apg``)
+
 
 TRACK_BANDS = ((0, 4), (5, 10), (11, 10**6))  # total wavenumbers of the planetary, the cyclone and the smaller waves
 
@@ -53,14 +71,15 @@ TRACK_BANDS = ((0, 4), (5, 10), (11, 10**6))  # total wavenumbers of the planeta
 # of the thermal relaxation rate; and of the noise terms: share of a full renewal at the turnover rate
 NOISE = ("noise.cyclone", "noise.small")  # the scales of TRACK_BANDS after the first
 TERMS = (("heat", 10.0), ("season", 10.0), ("moist", 0.5), ("drag.m", 0.5), ("drag.e", 0.5), ("drag.oro", 1.0), ("therm.m", 0.5), ("therm.e", 0.5),
-         ("noise.cyclone", 0.5), ("noise.small", 0.5))
+         ("noise.cyclone", 0.5), ("noise.small", 0.5)) + LAW
 
 
-class Earth(Sphere):
+class Earth(Corrected, Sphere):
     TERMS = TERMS
     needs_prev = True
     stochastic = True  # ``step`` takes a key
-    noise_terms = NOISE
+    alike = True  # the bank's days are read as the model's states are; False: with the analysed omega (the first runs)
+    given = None  # a ``Residual`` whose season's part belongs to the given equations (``GlobeOps.finish``)
 
     def __init__(self, level, lat, zs, grid: str = "T21", layers: int = 8, dt_minutes: float = 30.0, step_hours: float = 24.0, by_scale: bool = True):
         """``level`` (Pa, top first), ``lat`` (radians, south first), ``zs`` ``[lon, lat]`` (the surface's geopotential,
@@ -97,12 +116,32 @@ class Earth(Sphere):
         self.eddies, self.eddies_n = eddies.astype(np.float32), np.maximum(eddies.sum(0), 1).astype(np.float32)
         self.noise_band = np.stack([(self.l_axis >= a) & (self.l_axis <= min(b, top)) for a, b in TRACK_BANDS[1:]]).astype(np.float32)  # [2, l]
         self.step_time = self.dt * self.substeps
+        self.kept = np.nonzero(((np.abs(m_mesh) <= l_mesh) & (l_mesh <= top)).reshape(-1))[0]
+        # of every number of ``flat``: its total wavenumber, its variable and layer, and its weight in the total energy
+        # (m^2/s^2: winds from vorticity and divergence, cp T^2 / T_ref and R T_ref (ln p_s)^2, all over 2)
+        self.wavenumber = np.tile(l_mesh.reshape(-1)[self.kept], 3 * layers + 1)
+        self.part = np.repeat(np.arange(3 * layers + 1), self.kept.size)
+        el, t_ref, R = np.maximum(l_mesh.reshape(-1)[self.kept], 1.0), float(np.mean(self.ref)), float(self.specs.R)
+        wind = np.sqrt(self.dsig)[:, None] / np.sqrt(el * (el + 1.0))[None]
+        heat = np.sqrt(self.dsig * R / self.specs.kappa / t_ref)[:, None] * np.ones_like(wind)
+        self.weight = np.concatenate([wind, wind, heat, np.sqrt(R * t_ref) * np.ones((1, el.size))]).reshape(-1) / np.sqrt(8.0 * np.pi) / self.ms
+        # and of every column: the energy of 1 m/s, 1 K and 1 of ln p_s, and the share of the globe it stands for
+        cp_t, r_t = R / self.specs.kappa / t_ref * (self.K / self.ms) ** 2, R * t_ref / self.ms**2
+        self.channel_weight = 0.5 * np.concatenate([self.dsig, self.dsig, self.dsig * cp_t, [r_t]])
+        nlon, w = hz.nodal_shape[0], np.asarray(self.globe.w_lat, np.float64)
+        self.area = np.tile(w / w.sum() / nlon, nlon)
+        self.side = np.where(np.asarray(self.lat) >= 0, 1.0, -1.0).astype(np.float32)  # ``column``: the south is read in the mirror
         self.w500 = np.array([np.interp(5.0e4, self.p_read, e) for e in np.eye(layers)], np.float32)
         self.w850 = np.array([np.interp(8.5e4, self.p_read, e) for e in np.eye(layers)], np.float32)
         self.track_sd = np.ones(2, np.float32)  # set by ``bank``: the spread of the anomalies of the two maps
 
+    @property
+    def noise_terms(self):
+        """The terms that need a ``key``: the renewal of the eddies, or in its place the learnt density of the errors."""
+        return NOISE if self.residual is None else tuple(n for n, _ in LAW if n.startswith("err.noise"))
+
     # ---- the forcing: Held & Suarez' with a season and a drag over the mountains
-    def forcing(self, state, p: SphereParams, a=None):
+    def forcing(self, state, p: EarthParams, a=None):
         hz, kappa = self.coords.horizontal, self.specs.kappa
         s = dict(zip(self.term_names, jnp.zeros(self.n_terms) if a is None else jnp.asarray(a) * self.term_scale))
         aux, u, v, T, ps = self._nodal(state)
@@ -144,6 +183,49 @@ class Earth(Sphere):
         return primitive_equations.State(vorticity=vor, divergence=div, temperature_variation=hz.to_modal(s["T"] * self.K - self.ref[:, None, None]),
                                          log_surface_pressure=hz.to_modal(jnp.log(s["ps"] * self.Pa))[None])
 
+    # ---- a state as a vector: the coefficients the truncation keeps (``ncore.chaos.residual``)
+    def flat(self, x):
+        """``[D]`` vorticity, divergence, temperature of every layer and ln p_s, the coefficients |m| <= l <= top."""
+        parts = (x.vorticity, x.divergence, x.temperature_variation, x.log_surface_pressure)
+        return jnp.concatenate([v.reshape(v.shape[0], -1)[:, self.kept].reshape(-1) for v in parts])
+
+    def unflat(self, v):
+        """The state with these coefficients and no others."""
+        K, k, shape = len(self.sigma), self.kept.size, self.coords.horizontal.modal_shape
+        full = jnp.zeros((3 * K + 1, shape[0] * shape[1])).at[:, self.kept].set(jnp.asarray(v).reshape(3 * K + 1, k)).reshape((3 * K + 1,) + shape)
+        return primitive_equations.State(vorticity=full[:K], divergence=full[K:2 * K], temperature_variation=full[2 * K:3 * K], log_surface_pressure=full[3 * K:])
+
+    # ---- the globe as columns of air (``ncore.chaos.local``)
+    def to_grid(self, v):
+        """``[C, P]`` a vector of ``flat`` (a state or a difference of two) as fields: u, v (m/s) and T (K) of every
+        layer and ln p_s. The southern hemisphere is given in the mirror (v changes its sign), as in ``column``."""
+        hz, x = self.coords.horizontal, self.unflat(v)
+        u, w = spherical_harmonic.vor_div_to_uv_nodal(hz, x.vorticity, x.divergence)
+        f = jnp.concatenate([u / self.ms, w / self.ms * self.side, hz.to_nodal(x.temperature_variation) / self.K, hz.to_nodal(x.log_surface_pressure)])
+        return f.reshape(f.shape[0], -1)
+
+    def from_grid(self, f):
+        """The vector of ``flat`` of the fields of ``to_grid``."""
+        hz, K = self.coords.horizontal, len(self.sigma)
+        f = f.reshape((3 * K + 1,) + hz.nodal_shape)
+        vor, div = spherical_harmonic.uv_nodal_to_vor_div_modal(hz, f[:K] * self.ms, f[K:2 * K] * self.side * self.ms)
+        return self.flat(primitive_equations.State(vorticity=vor, divergence=div, temperature_variation=hz.to_modal(f[2 * K:3 * K] * self.K),
+                                                   log_surface_pressure=hz.to_modal(f[3 * K:])))
+
+    def column(self, x, context=None):
+        """``[P, F]`` what tells the weather of every column: u, v, T, its horizontal gradient, vorticity and divergence
+        of every layer, ln p_s, the mountains, the latitude and the season. The equations are the same in the mirror
+        of the equator, so a southern column is read as a northern one half a year later: two hemispheres of examples."""
+        hz, m, sec = self.coords.horizontal, self.side, self.day / 86400.0
+        aux, u, v, T, ps = self._nodal(x)
+        gx, gy = hz.cos_lat_grad(x.temperature_variation)
+        flat2 = lambda y: jnp.broadcast_to(y, hz.nodal_shape)[None]  # noqa: E731
+        ctx = jnp.zeros(2) if context is None else jnp.asarray(context)
+        f = [u / self.ms / 10.0, v / self.ms / 10.0 * m, T / self.K / 30.0, hz.to_nodal(gx) / self.cos_lat / self.K / 30.0, hz.to_nodal(gy) / self.cos_lat / self.K / 30.0 * m,
+             aux.vorticity * sec * 1.0e5 * m / 3.0, aux.divergence * sec * 1.0e5, jnp.log(ps / self.Pa / 1.0e5) * 10.0, flat2(self.rough[0]),
+             flat2(jnp.abs(self.sin_lat)), flat2(self.cos_lat), flat2(ctx[0] * m), flat2(ctx[1] * m)]
+        return jnp.concatenate([jnp.asarray(y).reshape((-1, self.area.size)) for y in f]).T
+
     def _levels(self, s: dict) -> dict:
         f = vertical_interpolation.interp_sigma_to_pressure({k: s[k] for k in ("u", "v", "T", "w")}, self.pc_read, self.coords.vertical, s["ps"][None], self._flat)
         return {**f, "ps": s["ps"]}
@@ -152,11 +234,22 @@ class Earth(Sphere):
         """A day of the reanalysis as ``read`` gives a state of the model: on the reading levels."""
         return self._levels(self.on_layers(f))
 
+    def rising(self, aux):
+        """omega / p_s on the layers as ``_omega``, with the convergence of the whole column taken out of every layer. In
+        the atmosphere the winds of a column bring as much air as they take away but for a hundredth; those of an
+        analysis on 13 levels do not, and the error grows in omega from the top to the ground. Without the column's part
+        omega of an analysed state goes with the analysed omega at 0.81-0.87 between 300 and 800 hPa, with it
+        at 0.37-0.73. The omega of a state that the model has made is changed by its surface pressure's tendency only."""
+        ds = self.dsig[:, None, None]
+        conv = aux.divergence + aux.u_dot_grad_log_sp
+        down = -jnp.cumsum((conv - (conv * ds).sum(0)) * ds, 0)  # d(sigma)/dt at the lower boundary of every layer
+        return self.sigma[:, None, None] * aux.u_dot_grad_log_sp + 0.5 * (down + jnp.concatenate([jnp.zeros_like(down[:1]), down[:-1]]))
+
     def read(self, x) -> dict:
         """The state as the reanalysis is read: u, v (m/s), T (K), w = omega (Pa/s) ``[level, lon, lat]``, ps (Pa)."""
         aux, u, v, T, ps = self._nodal(x)
-        sp = ps[0] / self.Pa
-        return self._levels(dict(u=u / self.ms, v=v / self.ms, T=T / self.K, w=self._omega(aux) * (self.day / 86400.0) * sp, ps=sp))
+        sp, w = ps[0] / self.Pa, self.rising(aux) if self.alike else self._omega(aux)
+        return self._levels(dict(u=u / self.ms, v=v / self.ms, T=T / self.K, w=w * (self.day / 86400.0) * sp, ps=sp))
 
     def features(self, f: dict, prev: dict | None = None) -> dict:
         """The parts of the reward from fields on the reading levels (a state of the model or a day of the data)."""
@@ -205,15 +298,21 @@ class Earth(Sphere):
         s = jnp.asarray(a) * self.term_scale
         strength = jax.nn.relu(jnp.stack([s[self.term_names.index(n)] for n in NOISE]))
         vor = x.vorticity
-        size = jnp.sqrt((vor**2 * self.eddies).sum(-2) / self.eddies_n)  # [layer, l]
+        size = root((vor**2 * self.eddies).sum(-2) / self.eddies_n)  # [layer, l]; 0 where a wavenumber has no eddies
         keep = jnp.exp(-((strength @ self.noise_band) ** 2) * self.turnover(vor) * self.step_time)  # [l]
-        new = jnp.sqrt(jnp.maximum(1.0 - keep**2, 0.0))
+        new = root(1.0 - keep**2)
         xi = jax.random.normal(key, vor.shape[-2:])
         return self._with(x, vor + self.eddies * ((keep - 1.0) * vor + (new * size)[:, None, :] * xi))
 
+    def turns(self, x):
+        """``[l]`` how often the eddies of every total wavenumber that ``flat`` keeps turn over in a step."""
+        return self.turnover(x.vorticity)[: self.wavenumber.max() + 1] * self.step_time
+
     def step(self, x, p, a=None, key=None):
-        """One step of the model; with a ``key`` the noise terms act first (``kick``)."""
-        return super().step(x if key is None or a is None else self.kick(key, x, a), p, a)
+        """One step of the model; with a ``key`` the noise terms act first (``kick``). With a ``residual`` the errors
+        learnt from the data are made good at its end (``residual.Corrected``)."""
+        y = super().step(x if key is None or a is None else self.kick(key, x, a), p, a)
+        return y if self.residual is None else self.make_good(y, p.context, a, None if key is None else jax.random.fold_in(key, 1), p.actor)
 
     def perturb(self, key, x, size):
         """Add a random large-scale rotational wind (total wavenumbers 1-6, the same in every layer) that moves the
@@ -224,15 +323,106 @@ class Earth(Sphere):
         return self._with(x, x.vorticity + dvor * size / moved)
 
 
+class GlobeOps:
+    """What the terms of ``ncore.chaos.equation`` are made of, for a state of ``Earth``: the equations of the vorticity ("z") and of
+    the temperature ("T") on every layer, with the same terms as in the box of stage 1. Lengths are in radii of the earth; the
+    smallest scale the grid resolves is pi / l_max. The rates are read layer by layer."""
+
+    def __init__(self, model: Earth, every: int):
+        self.m, self.hz, self.every = model, model.coords.horizontal, int(every)
+        self.k_c = float(model.wavenumber.max())
+        self.delta = np.pi / self.k_c
+        self.mode = np.abs(np.asarray(self.hz.modal_mesh[0]))
+        self.w = np.asarray(model.w_lat, np.float32)
+        n = self.hz.nodal_shape[0]
+        self.im = 1j * np.arange(n // 2 + 1, dtype=np.float32)[:, None]
+        self.n, self.tan, self.sec = n, (model.sin_lat / model.cos_lat).astype(np.float32), (1.0 / model.cos_lat).astype(np.float32)
+        self.f = None  # set by ``finish``
+
+    def _dx(self, f):
+        """The zonal derivative of a grid field."""
+        return jnp.fft.irfft(self.im * jnp.fft.rfft(f, axis=-2), n=self.n, axis=-2) * self.sec
+
+    def look(self, x):
+        hz, m = self.hz, self.m
+        u, v = spherical_harmonic.vor_div_to_uv_nodal(hz, x.vorticity, x.divergence)
+        z, d = hz.to_nodal(x.vorticity), hz.to_nodal(x.divergence)
+        ux, vx = self._dx(u) - v * self.tan, self._dx(v) + u * self.tan  # the covariant derivatives; the others from the
+        zero = jnp.zeros_like(u)  # vorticity vx - uy and the divergence ux + vy
+        out = dict(u=u, v=v, ux=ux, uy=vx - z, vx=vx, vy=d - ux, uxx=zero, uxy=zero, uyy=zero, vxx=zero, vxy=zero, vyy=zero)
+        for q, f in (("z", x.vorticity), ("T", x.temperature_variation)):
+            gx, gy = hz.cos_lat_grad(f)
+            out[q] = jnp.stack([hz.to_nodal(gx) * self.sec, hz.to_nodal(gy) * self.sec, hz.to_nodal(hz.laplacian(f)), zero, zero])
+        return {**out, "zx": out["z"][0], "zy": out["z"][1]}
+
+    def rms(self, f):
+        return root((f**2 * self.w).sum(-1, keepdims=True).mean(-2, keepdims=True))
+
+    def _state(self, z=None, T=None):
+        shape = (len(self.m.sigma),) + self.hz.modal_shape
+        zero = jnp.zeros(shape)
+        return primitive_equations.State(vorticity=zero if z is None else z, divergence=zero, temperature_variation=zero if T is None else T,
+                                         log_surface_pressure=jnp.zeros((1,) + self.hz.modal_shape))
+
+    def push(self, F, H, G):
+        hz, out = self.hz, {}
+        for q in set(F) | set(H) | set(G):
+            d = 0.0
+            if q in F:
+                f = hz.to_modal(F[q] * self.sec)
+                d = d - hz.div_cos_lat((f[0], f[1]))
+            if q in H:
+                d = d - hz.laplacian(hz.to_modal(H[q]))
+            if q in G:
+                d = d + hz.to_modal(G[q])
+            out[q] = hz.clip_wavenumbers(d) * (1.0 if q == "T" else (np.asarray(hz.modal_mesh[1]) > 0))
+        return self._state(**out)
+
+    def friction(self, x, slow, fric):
+        d = {}
+        for (q, p), c in fric.items():
+            a, s = ((v.vorticity if q == "z" else v.temperature_variation) for v in (x, slow))
+            part = {"a": lambda: a, "s": lambda: s, "f": lambda: a - s, "m": lambda: a * (self.mode == 0), "e": lambda: a * (self.mode != 0)}[p]()
+            d[q] = d.get(q, 0.0) - c * part
+        return self._state(**d)
+
+    def renew(self, key, x, ren, h, quiet=False):
+        """Every eddy forgets a share of itself and a random one of the same size takes its place (``Earth.kick``); the
+        random eddy is one column of air: the same in all layers."""
+        m, out = self.m, {}
+        turn, l = m.turnover(x.vorticity), m.l_axis / self.k_c
+        for j, (q, terms) in enumerate(ren.items()):
+            f = x.vorticity if q == "z" else x.temperature_variation
+            keep = jnp.exp(-sum(jax.nn.relu(c) ** 2 * l**p for c, p in terms) * turn * h)
+            size = root((f**2 * m.eddies).sum(-2) / m.eddies_n)
+            xi = 0.0 if quiet else jax.random.normal(jax.random.fold_in(key, j), f.shape[-2:])
+            out[q] = m.eddies * ((keep - 1.0) * f + (root(1.0 - keep**2) * size)[:, None, :] * xi)
+        return self._state(**out)
+
+    def advance(self, x, p):
+        from dinosaur import time_integration
+        m = self.m
+        f = time_integration.step_with_filters(time_integration.imex_rk_sil3(m._equation(p, None), m.dt), m.filters)
+        return jax.lax.scan(lambda u, _: (f(u), None), x, None, length=self.every)[0]
+
+    def finish(self, x, p):
+        """What the given equations miss in the same way every year (heating, water, the mountains the grid does not have): the
+        season's part of the learnt errors (``residual``). It is no effect of chaos, so it is given and not looked for."""
+        r = self.m.given
+        return x if r is None else jax.tree.map(jnp.add, x, self.m.unflat(harmonics(p.context) @ r.season))
+
+
 def series(model: Earth, data: dict, batch: int = 32):
     """Every state of the data (after the first) read as the model is read: the reward's features (from the state and
     the one before), the track's two maps, the model's state, and with ``by_scale`` the spectrum by total wavenumber
-    (all of it and its zonal part). ``data`` = {u, v, T, w: [N, level, lon, lat], ps: [N, lon, lat]}."""
+    (all of it and its zonal part). ``data`` = {u, v, T, w: [N, level, lon, lat], ps: [N, lon, lat]}. With the model's
+    ``alike`` a day is read from the model's state of it, so that a forecast without an error is on the attractor."""
     dev = {k: jnp.asarray(data[k]) for k in ("u", "v", "T", "w", "ps")}
     pick = lambda i: {k: dev[k][i] for k in dev}  # noqa: E731
+    look = (lambda day: model.read(model.from_data(day))) if model.alike else model.common
 
     def one(i):
-        f, prev = model.common(pick(i)), model.common(pick(i - 1))
+        f, prev = look(pick(i)), look(pick(i - 1))
         spectrum = None if model.scales is None else model.scales.spectrum(model.scales.barotropic(f))
         return model.features(f, prev), model.tracked(f), model.from_data(pick(i)), spectrum
 
@@ -269,15 +459,25 @@ def load(data: str):
     return {k: np.load(os.path.join(data, k + ".npy"), mmap_mode="r") for k in ("u", "v", "T", "w", "ps", "zs")}, meta
 
 
-def make_task(data: str, grid: str = "T21", layers: int = 8, horizon: int = 16, days: int = 0, by_scale: bool = True, **kw):
+def make_task(data: str, grid: str = "T21", layers: int = 8, horizon: int = 16, days: int = 0, by_scale: bool = True, residual: str | None = None,
+              alike: bool = True, **kw):
     """Stage 2 against the reanalysis in the directory ``data``: the dry core with Held & Suarez' forcing is corrected,
     ERA5 is the bank, the trajectory and the attractor. ``days``: use only the first so many days. ``by_scale``: read
-    the state by total wavenumber as well (see the top of this file)."""
+    the state by total wavenumber as well (see the top of this file). ``residual``: the file of the model's errors
+    learnt from the data (``scripts/chaos/learn_errors.py``), which are then made good under the agent's terms.
+    ``alike``: read the data's vertical velocity as the model's (see the top of this file)."""
     from ncore.chaos.tasks import Task
     fields, meta = load(data)
     if days:
         fields = {k: (v if k == "zs" else v[:days]) for k, v in fields.items()}
     m = Earth(np.asarray(meta["level"]), np.asarray(meta["lat"]), fields["zs"], grid, layers, by_scale=by_scale)
+    m.alike = alike
     att, report = bank(m, fields, dt.date.fromisoformat(meta["start"]), horizon, **kw)
-    # the agent's terms are the deterministic ones; the noise terms are for an ensemble (``env.EnsembleEnv``)
-    return Task(m, None, SphereParams(), tuple(t for t in m.term_names if t not in NOISE), {}, horizon, {}, att, report, dict(clip=5.0))
+    if residual:
+        from ncore.chaos.residual import Residual
+        m.residual = Residual.load(residual)
+    # the agent's terms are the deterministic ones; the noise terms are for an ensemble (``env.EnsembleEnv``), and the
+    # strengths of the learnt errors for a model that has them
+    learnt = () if m.residual is None else tuple(n for n, _ in LAW if n not in m.noise_terms)
+    terms = tuple(t for t in m.term_names if t in learnt or not t.startswith(("err.", "noise.")))
+    return Task(m, None, EarthParams(), terms, {}, horizon, {}, att, report, dict(clip=5.0))

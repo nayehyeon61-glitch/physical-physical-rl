@@ -6,13 +6,19 @@ wrong stirring strength, a wrong viscosity or a friction that is not there (``Ko
 HydroGym's four actuators a_i sin(k_i y) (its action space), and a viscosity and a friction on top; they enter through
 the equation's ``control_term``, the place where HydroGym applies its control.
 
+A second kind of imperfection is the one every model of the atmosphere has: the grid is too coarse (``local``). The
+truth is HydroGym's flow on a fine grid; the model is the same equation on a coarse one, started from the truth's large
+scales, and what it misses in a step (the stresses of the scales it does not have) is learnt from pairs of the truth's
+states as in stage 2 (``ncore.chaos.residual``). There the strengths of the learnt parts follow a law of the scale that
+is written in numbers without units, so what is found here can be carried to the globe.
+
 x is the direction of the stirred jets, so the zonal mean of the reward's physics is the mean over x: the stirring makes
 zonal kinetic energy, the jets' instability hands it to the eddies (here the eddies take from the mean flow, the other
 way round than in the atmosphere, where they are fed by heat and give to the jet), viscosity dissipates both.
 """
 from __future__ import annotations
 
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -20,7 +26,9 @@ import numpy as np
 from hydrogym.jax.envs.kolmogorov import FlowConfig, PseudoSpectralNavierStokes2D
 from hydrogym.jax.solvers.base import RungeKuttaCrankNicolson
 
+from ncore.chaos import attractor as A
 from ncore.chaos import plane
+from ncore.chaos.residual import LAW, Corrected
 from ncore.chaos.spectral import Grid
 
 
@@ -28,10 +36,11 @@ class KolmoParams(NamedTuple):
     dforce: float = 0.0  # error of the stirring's strength, as a share of HydroGym's sin(k y)
     dnu: float = 0.0  # error of the viscosity
     drag: float = 0.0  # a linear friction that HydroGym's flow does not have
+    actor: Any = None  # the weights of the column's mean net, if an agent has made them its own (``apg``)
 
 
 # name, scale of a unit action
-TERMS = (("force1", 0.2), ("force2", 0.2), ("force3", 0.2), ("force4", 0.2), ("visc", 0.01), ("drag", 0.05))
+TERMS = (("force1", 0.2), ("force2", 0.2), ("force3", 0.2), ("force4", 0.2), ("visc", 0.01), ("drag", 0.05)) + LAW
 
 
 class _Equation(PseudoSpectralNavierStokes2D):
@@ -41,20 +50,67 @@ class _Equation(PseudoSpectralNavierStokes2D):
         return jnp.zeros_like(omega_hat) if control_field is None else control_field(omega_hat)
 
 
-class Kolmogorov:
+class Kolmogorov(Corrected):
     layers = 1
+    stochastic = True  # ``step`` takes a key (which only a model with a ``residual`` uses)
 
     def __init__(self, n: int = 64, Re: float = 40.0, k: int = 4, dt: float = 5e-3, substeps: int = 100, modes: tuple = (4, 5, 6, 7)):
         self.flow = FlowConfig(Re=Re, k=k, grid_size=(n, n))
         self.eq = _Equation(self.flow)
         self.solver = RungeKuttaCrankNicolson(self.flow, dt, 1, self.eq)
         self.grid, self.dt, self.substeps = Grid(n, n), float(dt), int(substeps)
+        self.band, self.by_scale = None, True  # ``[B, D]`` the scales the track is sorted in (``local``); then the features have a part "scale"
         y, zero = self.eq.y, jnp.zeros((n, n // 2 + 1), jnp.complex64)
         native = PseudoSpectralNavierStokes2D.control_term  # a force (a sin(k y), 0) as HydroGym turns it into a source
         self.actuators = jnp.stack([native(self.eq, zero, (jnp.sin(kk * y), jnp.zeros_like(y))) for kk in modes])
         self.stir = self.eq.forcing_term()
         self.term_names, self.n_terms = tuple(t[0] for t in TERMS), len(TERMS)
         self.term_scale = np.array([t[1] for t in TERMS], np.float32)
+        # a state as a vector: real and imaginary part of the modes the grid resolves, one of every pair k, -k
+        g = self.grid
+        half = (g.mask > 0) & (g.K2 > 0) & ((g.KY > 0) | (g.KX > 0))
+        self.kept = np.nonzero(half.reshape(-1))[0]
+        K = np.sqrt(g.K2.reshape(-1)[self.kept])
+        self.shell, self.step_time = np.round(K).astype(int), self.dt * self.substeps
+        self.in_band = np.stack([(np.arange(self.shell.max() + 1) >= max(a, 1)) & (np.arange(self.shell.max() + 1) <= b) for a, b in LOCAL_BANDS]).astype(np.float32)
+        self.wavenumber, self.part = np.tile(self.shell, 2), np.zeros(2 * K.size, int)
+        self.weight = np.tile(1.0 / K, 2) / n**2  # the sum of (weight x number)^2 is the kinetic energy, the mean of |u|^2 / 2
+        self.channel_weight, self.area = np.full(2, 0.5), np.full(n * n, 1.0 / (n * n))
+        self.mirror = np.array([((-i) % n) * (n // 2 + 1) for i in range(1, n // 2)]), np.array([i * (n // 2 + 1) for i in range(1, n // 2)])
+
+    # ---- the interface of ``residual.Corrected``
+    def flat(self, w_hat):
+        c = w_hat.reshape(-1)[self.kept]
+        return jnp.concatenate([c.real, c.imag])
+
+    def unflat(self, v):
+        c, n = v[: self.kept.size] + 1j * v[self.kept.size:], self.grid.nx
+        full = jnp.zeros(n * (n // 2 + 1), jnp.complex64).at[self.kept].set(c)
+        return full.at[self.mirror[0]].set(jnp.conj(full[self.mirror[1]])).reshape(n, n // 2 + 1)  # ky = 0 holds both k and -k
+
+    # ---- the box as points with the flow around them (``ncore.chaos.local``)
+    def to_grid(self, v):
+        """``[2, P]`` a vector of ``flat`` as the wind u, v."""
+        g, psi = self.grid, self.grid.inv_lap(self.unflat(v))
+        return jnp.stack([g.ifft(-g.dy(psi)), g.ifft(g.dx(psi))]).reshape(2, -1)
+
+    def from_grid(self, f):
+        g, (u, v) = self.grid, f.reshape(2, self.grid.nx, self.grid.ny)
+        return self.flat(g.dx(g.fft(v)) - g.dy(g.fft(u)))
+
+    def column(self, w_hat, context=None):
+        """``[P, F]`` the wind, its shear and strain, the vorticity and its gradient at every point, and the stirring."""
+        g, psi = self.grid, self.grid.inv_lap(w_hat)
+        u, v = -g.dy(psi), g.dx(psi)
+        y = g.ifft(jnp.stack([u, v, g.dx(u), g.dy(u), g.dx(v), w_hat, g.dx(w_hat), g.dy(w_hat), self.stir]))
+        return y.reshape(y.shape[0], -1).T
+
+    def turns(self, w_hat):
+        """``[k]`` how often the eddies of every wavenumber turn over in a step: sqrt(k^3 E(k)) x step, with E(k) the
+        kinetic energy in the shell k."""
+        e = (self.flat(w_hat) * self.weight) ** 2
+        E = jnp.zeros(int(self.shell.max()) + 1).at[self.wavenumber].add(e)
+        return jnp.sqrt(jnp.arange(E.shape[0]) ** 3 * E + 1e-20) * self.step_time
 
     def _sources(self, w_hat, p: KolmoParams, a):
         """(exchange with the outside: stirring, irreversible: viscosity and friction) that the model has on top of HydroGym's."""
@@ -62,9 +118,10 @@ class Kolmogorov:
         force = p.dforce * self.stir + (s[:4, None, None] * self.actuators).sum(0)
         return force, (p.dnu + s[4]) * self.grid.lap(w_hat) - (p.drag + s[5]) * w_hat
 
-    def step(self, w_hat, p: KolmoParams, a=None):
+    def step(self, w_hat, p: KolmoParams, a=None, key=None):
         f = self.solver.RK4_CN(control_field=lambda w: sum(self._sources(w, p, a)))
-        return jax.lax.scan(lambda u, _: (f(u), None), w_hat, None, length=self.substeps)[0]
+        y = jax.lax.scan(lambda u, _: (f(u), None), w_hat, None, length=self.substeps)[0]
+        return y if self.residual is None else self.make_good(y, None, a, key, p.actor)
 
     def tendency(self, w_hat, p: KolmoParams, a=None):
         return self.eq.nonlinear_terms(w_hat, lambda w: sum(self._sources(w, p, a))) + self.eq.linear_terms(w_hat)
@@ -80,17 +137,163 @@ class Kolmogorov:
                     mech=one(mech), force=one(self.stir + force), irr_pv=one(mech), beta=0.0)
 
     def blocks(self, w_hat, p, a=None):
-        return plane.feature_blocks(self.grid, self.fields(w_hat, p, a))
+        b = plane.feature_blocks(self.grid, self.fields(w_hat, p, a))
+        return b if self.band is None or not self.by_scale else {**b, "scale": self.scale_block(w_hat)}
+
+    def scale_block(self, w_hat):
+        """The turbulence by wavenumber, as ``scales.Scales.block`` on the globe: the logarithm of the kinetic energy in the
+        three scales of the track, the slope of the spectrum of the smaller half, and the fluxes of energy (to the large
+        scales: < 0) and of enstrophy (to the small ones: > 0) through the two borders between the scales, by the flow
+        that the grid resolves."""
+        g, top = self.grid, int(self.shell.max()) + 1
+        E = jnp.zeros(top).at[self.wavenumber].add((self.flat(w_hat) * self.weight) ** 2)
+        psi = g.inv_lap(w_hat)
+        gain = self.flat(-g.jacobian(psi, w_hat)) * self.flat(w_hat) * self.weight**2  # dE/dt of every number / 2
+        T = 2.0 * jnp.zeros(top).at[self.wavenumber].add(gain)
+        k = np.arange(top, dtype=np.float32)
+        fit = (k >= 5) & (k <= 10)
+        x = np.where(fit, np.log(np.maximum(k, 1.0)), 0.0)
+        x = np.where(fit, x - x[fit].mean(), 0.0)
+        slope = (x * jnp.log(E + 1e-12)).sum() / (x**2).sum()
+        flux = lambda t: jnp.stack([-(t * (k <= b)).sum() for _, b in LOCAL_BANDS[:-1]])  # noqa: E731
+        return jnp.concatenate([jnp.log(jnp.asarray(self.in_band) @ E + 1e-8), slope[None], flux(T), flux(T * k**2)])
 
     def track(self, w_hat, p):
+        if self.band is not None:  # the wind of every resolved mode: the distance of two states is an energy
+            return self.flat(w_hat) * self.weight * np.sqrt(2.0 * self.weight.size)
         return self.grid.ifft(self.grid.inv_lap(w_hat))
 
     def perturb(self, key, w_hat, size):
-        """Add a random large-scale stream function of rms ``size``."""
+        """Add a random large-scale flow: a stream function of rms ``size``, or (``local``) a wind of rms ``size``."""
         g = self.grid
         k = np.sqrt(np.asarray(g.K2))
         r = g.ifft(((k >= 1) & (k <= 6)) * g.fft(jax.random.normal(key, (g.nx, g.ny))))
-        return w_hat + g.lap(g.fft(size * r / jnp.sqrt((r**2).mean()))).astype(w_hat.dtype)
+        dw = g.lap(g.fft(r)).astype(w_hat.dtype)
+        unit = jnp.sqrt((r**2).mean()) if self.band is None else jnp.sqrt(2.0 * ((self.flat(dw) * self.weight) ** 2).sum())
+        return w_hat + (size / unit) * dw
 
     def rest(self, key, p):
         return self.perturb(key, self.flow.initialize_state().astype(jnp.complex64), 0.1)
+
+
+class BoxOps:
+    """What the terms of ``ncore.chaos.equation`` are made of, for a state of ``Kolmogorov`` (the vorticity's ``rfft2``)."""
+
+    def __init__(self, model: Kolmogorov, every: int):
+        self.m, self.g, self.every = model, model.grid, int(every)
+        g = self.g
+        self.k_c = float(np.abs(g.KX[g.mask > 0]).max())
+        self.delta = np.pi / self.k_c
+        self.eddies = (np.abs(g.KX) > 0) & (g.mask > 0)
+        shell = np.round(np.sqrt(g.K2)).astype(int)
+        self.shell = np.minimum(shell, model.shell.max())
+        self.count = np.maximum(np.bincount(self.shell.reshape(-1), self.eddies.reshape(-1), minlength=model.shell.max() + 1), 1.0)
+
+    def look(self, w_hat):
+        g, psi = self.g, self.g.inv_lap(w_hat)
+        X, Y = 1j * g.KX, 1j * g.KY
+        u, v = -Y * psi, X * psi
+        f = g.ifft(jnp.stack([u, v, X * u, Y * u, X * v, X * X * u, X * Y * u, Y * Y * u, X * X * v, Y * Y * v,
+                              X * w_hat, Y * w_hat, X * X * w_hat, X * Y * w_hat, Y * Y * w_hat]))
+        q = f[10:15]
+        return dict(u=f[0], v=f[1], ux=f[2], uy=f[3], vx=f[4], vy=-f[2], uxx=f[5], uxy=f[6], uyy=f[7], vxx=f[8], vxy=-f[5], vyy=f[9], zx=q[0], zy=q[1], z=q)
+
+    @staticmethod
+    def rms(f):
+        return A.root((f**2).mean((-2, -1), keepdims=True))
+
+    def push(self, F, H, G):
+        g, d = self.g, jnp.zeros((self.g.nx, self.g.ny // 2 + 1), jnp.complex64)
+        if "z" in F:
+            f = g.fft(F["z"])
+            d = d - g.dx(f[0]) - g.dy(f[1])
+        if "z" in H:
+            d = d - g.lap(g.fft(H["z"]))
+        if "z" in G:
+            d = d + g.fft(G["z"])
+        return (d * g.mask * (g.K2 > 0)).astype(jnp.complex64)
+
+    def friction(self, x, slow, fric):
+        part = {"a": lambda: x, "s": lambda: slow, "f": lambda: x - slow, "m": lambda: x * (self.g.KX == 0), "e": lambda: x * (self.g.KX != 0)}
+        d = jnp.zeros_like(x)
+        for (_, p), c in fric.items():
+            d = d - jnp.squeeze(c) * part[p]()
+        return d
+
+    def renew(self, key, x, ren, h, quiet=False):
+        """Every eddy forgets a share of itself and a random one of the same size takes its place (``Earth.kick``)."""
+        m, top = self.m, self.m.shell.max() + 1
+        turn = m.turns(x) / m.step_time  # [k] per unit of time
+        k = np.arange(top, dtype=np.float32) / self.k_c
+        rate = sum(jax.nn.relu(c) ** 2 * k**p for c, p in ren["z"]) * turn
+        size = A.root(jnp.zeros(top).at[self.shell].add(jnp.abs(x) ** 2 * self.eddies) / self.count)  # rms coefficient in the shell
+        keep = jnp.exp(-rate * h)
+        xi = self.g.fft(jax.random.normal(key, (self.g.nx, self.g.ny))) / self.g.nx
+        new = 0.0 if quiet else (A.root(1.0 - keep**2) * size)[self.shell]
+        return (self.eddies * ((keep[self.shell] - 1.0) * x + new * xi)).astype(x.dtype)
+
+    def advance(self, x, p):
+        f = self.m.solver.RK4_CN(control_field=lambda w: sum(self.m._sources(w, p, None)))
+        for _ in range(self.every):
+            x = f(x)
+        return x
+
+
+# ---- the model with too coarse a grid, and the bank of a truth on a fine one
+LOCAL_BANDS = ((0, 2), (3, 6), (7, 10**6))  # wavenumbers of the largest scales, those around the stirring, and the smaller
+
+
+def filtered(fine: Kolmogorov, coarse: Kolmogorov, w_hat):
+    """The modes of a fine state that the coarse grid resolves, as a state of the coarse model."""
+    n, N = coarse.grid.nx, fine.grid.nx
+    rows = np.r_[0:n // 2, N - n // 2:N]
+    return (w_hat[..., rows, :][..., : n // 2 + 1] * (n / N) ** 2 * coarse.grid.mask).astype(jnp.complex64)
+
+
+def truth_run(fine: Kolmogorov, coarse: Kolmogorov, key, n: int = 4000, spinup: int = 200, twins: int = 48, leads: int = 48, eps: float = 0.02):
+    """A long run of the fine flow, one state per step of ``fine``, as the coarse grid sees it: ``states [n, ..]``; and
+    pairs of runs that start ``eps`` apart (a share of the size of the attractor, in the largest scales), as the energy
+    of their difference in every wavenumber: ``apart [leads + 1, k]``."""
+    p = KolmoParams()
+    k0, k1 = jax.random.split(key)
+    step = jax.jit(lambda u, length: jax.lax.scan(lambda x, _: (lambda y: (y, y))(fine.step(x, p)), u, None, length=length), static_argnums=1)
+    x = step(fine.rest(k0, p), spinup)[0]
+    states, starts, every = [], [], n // twins
+    for _ in range(twins):
+        starts.append(x)
+        x, xs = step(x, every)
+        states.append(np.asarray(filtered(fine, coarse, xs)))
+    states, x = np.concatenate(states), jnp.stack(starts)
+    wind = lambda u: coarse.flat(filtered(fine, coarse, u)) * coarse.weight  # noqa: E731
+    size = np.sqrt(2.0 * np.mean([np.sum(np.asarray(wind(s) - wind(t)) ** 2) for s, t in zip(starts, starts[len(starts) // 2:] + starts[: len(starts) // 2])]))
+    near = jax.vmap(lambda k, u: fine.perturb(k, u, 1.0))(jax.random.split(k1, twins), x)
+    psi = jax.vmap(lambda u, v: jnp.sqrt(2.0 * ((wind(u) - wind(v)) ** 2).sum()))(near, x)  # the wind of a stream function of size one
+    y = x + (near - x) * (eps * size / psi)[:, None, None]
+    both = jax.jit(jax.vmap(lambda u: fine.step(u, p)))
+    shell = lambda d: np.bincount(coarse.wavenumber, (np.asarray(d) ** 2).mean(0), minlength=int(coarse.shell.max()) + 1)  # noqa: E731
+    apart = [shell(jax.vmap(wind)(y) - jax.vmap(wind)(x))]
+    for _ in range(leads):
+        x, y = both(x), both(y)
+        apart.append(shell(jax.vmap(wind)(y) - jax.vmap(wind)(x)))
+    return states, np.stack(apart)
+
+
+def local_bank(coarse: Kolmogorov, states, apart, stride: int, horizon: int, ema_steps: int = 8, k: int = 5) -> A.Attractor:
+    """The bank of the environment for the coarse model with steps ``stride`` times those of ``truth_run``: every
+    ``stride``-th state, its features read as the model is read, and the short-term attractor of every scale from the
+    truth's own pairs of runs. Sets the scales the model's track is sorted in."""
+    coarse.band = np.stack([(coarse.wavenumber >= a) & (coarse.wavenumber <= b) for a, b in LOCAL_BANDS]).astype(np.float32)
+    s, p = jnp.asarray(states[::stride]), KolmoParams()
+    feats = jax.jit(lambda u: jax.lax.map(lambda x: coarse.blocks(x, p), u, batch_size=64))(s)
+    track = jax.jit(jax.vmap(lambda x: coarse.track(x, p)))(s)
+    n, D = track.shape
+    far = np.asarray((track[: n // 2] - track[n - n // 2:]) ** 2)
+    e_b = np.sqrt((far.mean(0) @ coarse.band.T) / D)
+    of = np.stack([(np.arange(apart.shape[1]) >= a) & (np.arange(apart.shape[1]) <= b) for a, b in LOCAL_BANDS])
+    grow = np.sqrt(2.0 * apart[:: stride][: horizon + 1] @ of.T).T  # the mean square difference of the winds in every scale
+    ema = A.running_mean(feats, ema_steps)
+    mu, white, ref, d0 = A.cloud(ema, k)
+    f32 = lambda x: jnp.asarray(x, jnp.float32)  # noqa: E731
+    return A.Attractor(s, track, ema, {b: v.mean(0) for b, v in feats.items()}, {b: jnp.maximum(v.std(0), 0.05 * jnp.abs(v.mean(0)) + 1e-6) for b, v in feats.items()},
+                       mu, white, ref, d0, f32(np.sqrt((grow**2).sum(0))), f32(np.sqrt((e_b**2).sum())), f32(np.sqrt((grow[:, 0] ** 2).sum())),
+                       jnp.maximum(jnp.abs(feats["entropy"][:, :2]).mean(0), 1e-6), band=f32(coarse.band), growth_b=f32(grow), e_inf_b=f32(e_b))

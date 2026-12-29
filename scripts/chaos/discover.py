@@ -27,8 +27,8 @@ def main():
     a = ap.parse_args()
     task = tasks.make(a.task)
     att = A.build(task.model, task.p_true, jax.random.key(a.seed), horizon=task.horizon, **task.bank)
-    env = CorrectionEnv(task.model, task.p_model, EnvConfig(horizon=task.horizon))  # all of the model's terms
-    names = task.model.term_names
+    names = tuple(t for t in task.model.term_names if not t.startswith("err."))  # the strengths of learnt errors do nothing here
+    env = CorrectionEnv(task.model, task.p_model, EnvConfig(horizon=task.horizon), names)
     score = structure.constant_scorer(env, att, penalty=a.penalty)
     archive, flow, history = structure.search(score, len(names), jax.random.key(a.seed + 1), rounds=a.rounds, children=a.children, names=names)
     top = sorted(archive, key=lambda s: -archive[s].score)[:8]

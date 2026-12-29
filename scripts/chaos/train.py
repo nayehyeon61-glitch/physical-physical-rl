@@ -27,6 +27,23 @@ is then also made with the same policy and its noise switched off. The result ha
 their mean and the score for every scale and lead. ``--horizon`` shortens the episodes.
 
     python scripts/chaos/train.py --task earth --data DIR --ensemble 3 --noise --horizon 10 --generations 14 --out runs/chaos/earth_ensemble_rl
+
+``--errors FILE`` puts what the reanalysis says about the core's errors of a day under the agent (``ncore.chaos.residual``,
+``scripts/chaos/learn_errors.py``): the learning starts from a model that is already corrected as well as one step can
+tell, and is about what only many steps show. The agent's terms then are the physical ones and the strengths of the
+learnt parts as a law of the scale (with ``--noise`` that of the drawn part too). ``--law FILE`` starts from the law that
+stage 1 has learnt in a box of turbulence (``scripts/chaos/law.py``): an agent that does nothing is then stage 1's law
+unchanged ("no_correction" in the result), and what it learns is added to it.
+
+    python scripts/chaos/train.py --task earth --data DIR --ensemble 3 --noise --horizon 10 --errors runs/chaos/earth_errors/errors.npz \\
+                                  --law runs/chaos/law/law.json --generations 14 --out runs/chaos/earth_two_stages
+
+``--apg`` learns with the gradient of the return taken through the model (``ncore.chaos.apg``) and not with CEM-RL;
+``--generations`` are then its steps, ``--window`` the days after which the gradient is cut. ``--checks N`` reads the
+policy N times while it learns on the days of ``--validate`` and keeps the best one, the first included.
+
+``--old-reward`` measures the way back to the reward's region in the region's own inside-distance and not in the size of
+the attractor (``attractor.sized``); the runs recorded before the learnt errors were made with it.
 """
 import argparse
 import json
@@ -41,8 +58,9 @@ import numpy as np
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
 from ncore.chaos import attractor as A  # noqa: E402
 from ncore.chaos import tasks  # noqa: E402
+from ncore.chaos.apg import APG, APGConfig  # noqa: E402
 from ncore.chaos.cemrl import CEMRL, CEMRLConfig  # noqa: E402
-from ncore.chaos.env import CorrectionEnv, EnsembleEnv, EnvConfig  # noqa: E402
+from ncore.chaos.env import DENSITY, CorrectionEnv, EnsembleEnv, EnvConfig  # noqa: E402
 
 from ncore.chaos import roadmap  # noqa: E402
 
@@ -105,13 +123,27 @@ def main():
     ap.add_argument("--eval-members", type=int, default=0, help="the members of the test's ensembles (those of --ensemble by default)")
     ap.add_argument("--noise", action="store_true", help="with --ensemble: the agent also sets the model's noise terms")
     ap.add_argument("--horizon", type=int, default=0, help="the length of an episode, if shorter than the task's")
+    ap.add_argument("--errors", default="", help="task earth: the model's errors learnt from the reanalysis, made good under the agent")
+    ap.add_argument("--law", default="", help="with --errors: the strengths by scale learnt in stage 1, to start from")
+    ap.add_argument("--old-reward", action="store_true", help="the reward of the runs before the learnt errors (see above)")
+    ap.add_argument("--apg", action="store_true", help="learn with the return's gradient through the model in place of CEM-RL")
+    ap.add_argument("--window", type=int, default=5, help="with --apg: the steps after which the gradient is cut")
+    ap.add_argument("--lr", type=float, default=3e-3, help="with --apg")
+    ap.add_argument("--columns", type=float, default=0.0, help="with --apg and --errors: > 0: the net that corrects every column is the agent's too, with this learning rate")
+    ap.add_argument("--checks", type=int, default=0, help="> 0: read the policy this many times on the days of --validate and keep the best")
+    ap.add_argument("--learn-members", type=int, default=0, help="the members of the ensembles that are learnt from (those of --ensemble by default)")
+    ap.add_argument("--zero", nargs=2, metavar=("FILE", "NAME"), help="the test without the agent, if scripts/chaos/base.py has made it on the same days")
+    ap.add_argument("--no-quiet", action="store_true", help="leave out the test of the policy with the model's noise switched off")
     a = ap.parse_args()
     out = pathlib.Path(a.out or f"runs/chaos/{a.task}")
     out.mkdir(parents=True, exist_ok=True)
-    task = tasks.make(a.task, **({"n": a.grid} if a.grid else {}), **({"data": a.data} if a.data else {}), **({"by_scale": False} if a.plain else {}))
+    task = tasks.make(a.task, **({"n": a.grid} if a.grid else {}), **({"data": a.data} if a.data else {}), **({"by_scale": False} if a.plain else {}),
+                      **({"residual": a.errors} if a.errors else {}), **({"alike": False} if a.old_reward and a.task == "earth" else {}))
     t0 = time.time()
     att = task.attractor if task.attractor is not None else A.build(task.model, task.p_true, jax.random.key(a.seed), horizon=task.horizon, **task.bank)
     print(f"attractor of the truth: {att.track.shape[0]} states in {time.time() - t0:.0f}s; predictable share at the last lead {float(A.weight(att)[-1]):.2f}", flush=True)
+    if not a.old_reward:
+        att = A.sized(att)
     truth = att
     if a.generated:
         from ncore.chaos import flow
@@ -122,23 +154,31 @@ def main():
     data = task.attractor is not None
     test_from = (1.0 - a.holdout) if data else 0.0
     learn_to = test_from - ((0.1 if a.roadmap else 0.0) if a.validate is None else a.validate) if data else 1.0
-    cfg = EnvConfig(horizon=task.horizon, **(task.env or {}))
+    cfg = EnvConfig(horizon=task.horizon, **(task.env or {}), **(DENSITY if a.ensemble and not a.old_reward else {}))
     horizon = min(a.horizon, task.horizon) if a.horizon else task.horizon
     noise = tuple(getattr(task.model, "noise_terms", ())) if a.noise else ()
     if a.noise and not (a.ensemble and noise):
         raise SystemExit("--noise needs --ensemble and a model with noise terms")
     task = task._replace(terms=tuple(task.terms) + noise)
+    base = dict(zip(*(json.load(open(a.law))[k] for k in ("names", "law")))) if a.law else {}
+    if base and not (a.errors and set(base) <= set(task.model.term_names)):
+        raise SystemExit("--law needs --errors and a model with the law's terms")
+
+    own = {}  # what an agent adds to the environments it is tested in: the part of its parameters that is the model's
 
     def make_env(h, first, last, members=a.ensemble):
         c = cfg._replace(horizon=h, first=first, last=last)
-        return EnsembleEnv(task.model, task.p_model, c, task.terms, members) if members else CorrectionEnv(task.model, task.p_model, c, task.terms)
+        env = (EnsembleEnv(task.model, task.p_model, c, task.terms, members, base) if members else
+               CorrectionEnv(task.model, task.p_model, c, task.terms, base))
+        env.of_model = own.get("of_model")
+        return env
 
-    test = make_env(horizon, test_from, 1.0, a.eval_members or a.ensemble)
     keys = jax.random.split(jax.random.key(10_000 + a.seed), a.eval_episodes)
     const = lambda p, o: p  # noqa: E731
     exact = jnp.asarray([task.exact.get(t, 0.0) for t in task.terms], jnp.float32)
     result = {"task": a.task, "terms": list(task.terms), "exact_action": np.asarray(exact).tolist() if task.exact else None, "horizon": horizon,
-              "learnt_on": [0.0, learn_to], "tested_on": [test_from, 1.0], **({"members": a.ensemble} if a.ensemble else {})}
+              "learnt_on": [0.0, learn_to], "tested_on": [test_from, 1.0], **({"members": a.ensemble} if a.ensemble else {}),
+              "old_reward": a.old_reward, **({"law": base} if base else {})}
     stages = [h for h in roadmap.stages(att) if h < horizon] + [horizon] if a.roadmap else [horizon]
     if att.band is not None:
         result["conditions"] = roadmap.conditions(att, task.report)
@@ -150,21 +190,45 @@ def main():
     for s, h in enumerate(stages):
         gens = per if s < len(stages) - 1 else a.generations - per * (len(stages) - 1)
         episodes = max(a.episodes, int(round(a.episodes * horizon / h)))  # the same model days in every generation
-        new = CEMRL(make_env(h, 0.0, learn_to), att, CEMRLConfig(episodes=episodes, actor_steps=a.actor_steps, use_grad=not a.cem_only), jax.random.key(a.seed + s))
-        if agent is not None:  # the next stage starts from the policies of the last one; its critic learns the longer horizon anew
-            new.state = new.state._replace(mu=agent.state.mu, var=agent.state.var, eps=agent.state.eps)
-        agent = new
-        zero = jnp.zeros_like(agent.state.mu)  # an actor with no weights is the model without a correction
+        env = make_env(h, 0.0, learn_to, a.learn_members or a.ensemble)
+        if a.apg:
+            cfg_apg = APGConfig(window=a.window, episodes=episodes, lr=a.lr, steps=gens, columns=a.columns)
+            agent = APG(env, att, cfg_apg, jax.random.key(a.seed + s), None if agent is None else agent.state.mu)
+            own["of_model"] = agent.env.of_model
+        else:
+            new = CEMRL(env, att, CEMRLConfig(episodes=episodes, actor_steps=a.actor_steps, use_grad=not a.cem_only), jax.random.key(a.seed + s))
+            if agent is not None:  # the next stage starts from the policies of the last one; its critic learns the longer horizon anew
+                new.state = new.state._replace(mu=agent.state.mu, var=agent.state.var, eps=agent.state.eps)
+            agent = new
         if s == 0:
+            zero = agent.state.mu if a.apg else jnp.zeros_like(agent.state.mu)  # an actor that does nothing
+            test = make_env(horizon, test_from, 1.0, a.eval_members or a.ensemble)
             run_test = runner(test, att, agent.policy)
-            result["no_correction"] = evaluate(test, att, agent.policy, zero, keys, run_test)
+            if not a.zero:
+                result["no_correction"] = evaluate(test, att, agent.policy, zero, keys, run_test)
             if task.exact:
                 result["exact_repair"] = evaluate(test, att, const, exact, keys)
-            print("no correction", result["no_correction"]["return"], " exact repair", result.get("exact_repair", {}).get("return"), flush=True)
+            print("no correction", result.get("no_correction", {}).get("return"), " exact repair", result.get("exact_repair", {}).get("return"), flush=True)
+        check, best = None, None
+        if a.checks and learn_to < test_from:
+            run_check, check_keys = runner(make_env(horizon, learn_to, test_from), att, agent.policy), jax.random.split(jax.random.key(30_000 + a.seed), max(8, a.eval_episodes // 3))
+            check = lambda mu: np.asarray(run_check(mu, check_keys)[2])  # noqa: E731
+            best = (check(agent.state.mu), agent.state.mu, 0)
+            checks = [dict(generation=0, ret=float(best[0].mean()))]
+            print("check", checks[-1], flush=True)
         for g in range(gens):
             row = agent.run(1, every=max(1, a.generations // 20), tolerance=tol)[-1]
+            if check is not None and (g + 1) % max(1, gens // a.checks) == 0:
+                ret = check(agent.state.mu)
+                checks.append(dict(generation=g + 1, ret=float(ret.mean()), over_best=float((ret - best[0]).mean()), stderr=float((ret - best[0]).std() / np.sqrt(len(ret)))))
+                print("check", checks[-1], flush=True)
+                if ret.mean() > best[0].mean():
+                    best = (ret, agent.state.mu, g + 1)
             log.write(json.dumps({"stage": s, "horizon": h, **{k: (v.tolist() if isinstance(v, np.ndarray) else v) for k, v in row.items()}}) + "\n")
             log.flush()
+        if best is not None:
+            agent.state = agent.state._replace(mu=best[1])
+            result["checks"], result["kept_generation"] = checks, best[2]
         steps += agent.steps_per_gen * gens
         if a.roadmap and data and learn_to < test_from:  # the gate of this stage, on days between the learning and the test
             gate_env = make_env(h, learn_to, test_from)
@@ -174,9 +238,15 @@ def main():
                           **roadmap.gate(ret[0], ret[1])})
             print("gate", gates[-1], flush=True)
     result["policy"] = evaluate(test, att, agent.policy, agent.state.mu, keys, run_test)
-    if noise:  # the same policy with its noise switched off: what the noise itself is worth
-        quiet = jnp.asarray([0.0 if t in noise else 1.0 for t in task.terms])
-        result["policy_without_noise"] = evaluate(test, att, lambda p, o: agent.policy(p, o) * quiet, agent.state.mu, keys)
+    if a.zero:
+        made = json.load(open(a.zero[0]))
+        if (made["starts"], made["members"], made["days"], made["old_reward"]) != (a.eval_episodes, a.eval_members or a.ensemble, horizon, a.old_reward):
+            raise SystemExit("--zero: another test")
+        result["no_correction"] = made[a.zero[1]]
+    if noise and not a.no_quiet:  # the same policy with the model's noise switched off: what the noise itself is worth
+        quiet = make_env(horizon, test_from, 1.0, a.eval_members or a.ensemble)
+        quiet.noisy = False
+        result["policy_without_noise"] = evaluate(quiet, att, agent.policy, agent.state.mu, keys)
     if gates:
         result["gates"] = gates
     if a.generated:  # the same episodes judged with the truth's own cloud
@@ -189,7 +259,7 @@ def main():
     result["seconds"] = time.time() - t0
     result["env_steps"] = steps
     agent.save(out / "policy.npz")
-    if data:  # the experience of the last stage, for a world model
+    if data and not a.apg:  # the experience of the last stage, for a world model
         np.savez_compressed(out / "transitions.npz", **agent.transitions())
     (out / "result.json").write_text(json.dumps(result, indent=1))
     print(json.dumps({k: (v["return"], v["stderr"], v["action"]) for k, v in result.items() if isinstance(v, dict) and "return" in v}, indent=1))
