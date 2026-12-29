@@ -348,6 +348,7 @@ def main():
     ap.add_argument("--march", type=int, default=4, help="generations for epsilon(t), the factor of the chaos terms in every interval")
     ap.add_argument("--structure", nargs="*", help="no search: these equations are the finalists (terms joined by +)")
     ap.add_argument("--begin", nargs="*", default=[], help="equations that are scored before the search, beside the known ones")
+    ap.add_argument("--tries", nargs="*", default=["1:1"], help="the strengths at which every structure is judged, as factors on those of the fit: deterministic:random. The best counts")
     ap.add_argument("--path", action="store_true", help="begin the search also at the equations that the errors of one step ask for, term by term")
     ap.add_argument("--compare", action="store_true", help="learn epsilon(t) also by the return of the whole episode, to see what the intervals are worth")
     ap.add_argument("--test-starts", type=int, default=48)
@@ -391,13 +392,21 @@ def main():
     look = np.sort(rng.choice(pb.learn, a.episodes, replace=False))
     keys = jax.random.split(jax.random.key(a.seed + 5), a.episodes)
 
+    fitted = lambda s: pb.fit.strengths(s) if s else np.zeros(eq.n_terms)  # noqa: E731
+    tries = np.array([[float(v) for v in q.split(":")] for q in a.tries])
+    tries = np.where(eq.random[None], tries[:, 1:], tries[:, :1])  # [F, K] the factors on the strengths of the fit
+
     def score(masks, key):
+        """A structure is worth what it is worth at the best of a few strengths. The strengths of the fit are right for one
+        step; a noise that grows with the gradients it makes is then too strong for many, and a structure judged by them
+        alone is thrown away for its strength and not for its terms."""
         structs = [tuple(np.nonzero(m)[0]) for m in np.asarray(masks)]
-        c = np.stack([pb.fit.strengths(s) if s else np.zeros(eq.n_terms) for s in structs])
-        ret, info = run(c, keys, look)
-        parts = 1.0 - np.stack([info[k].mean((1, 2)) for k in PARTS], 1)
-        ret = np.where(np.isfinite(ret), ret, 0.0).mean(1)
-        return ret - a.penalty * np.array([len(s) for s in structs]), ret, parts, c
+        c = (tries[:, None] * np.stack([fitted(s) for s in structs])[None]).astype(np.float32)  # [F, B, K]
+        ret, info = run(c.reshape(-1, eq.n_terms), keys, look)
+        ret = np.where(np.isfinite(ret), ret, 0.0).mean(1).reshape(c.shape[:2])
+        best, row = ret.argmax(0), np.arange(len(structs))
+        parts = 1.0 - np.stack([np.nan_to_num(info[k]).mean((1, 2)).reshape(c.shape[:2])[best, row] for k in PARTS], 1)
+        return ret[best, row] - a.penalty * np.array([len(s) for s in structs]), ret[best, row], parts, c[best, row]
 
     begin = [tuple(sorted(index[x] for x in v)) for v in list(known.values()) + [q.split("+") for q in a.begin] if v]
     if a.path:
@@ -430,9 +439,9 @@ def main():
             in_time[split], paths[split] = march(run, coeff, chaos, pb.learn, np.random.default_rng(a.seed + 1), a, 77, split, say)
     # ---- the test: starts that nothing was learnt from, against the truth itself
     laws = {k: (pb.fit.strengths([index[x] for x in v]) if v else np.zeros(eq.n_terms)) for k, v in known.items()}
-    offline = max(archive, key=lambda s: pb.fit.score(archive[s].strengths) if s else -1e9)
-    laws["best fit of one step"] = archive[offline].strengths
-    laws["found, strengths of the fit"] = archive[best].strengths
+    offline = max(archive, key=lambda s: pb.fit.score(fitted(s)) if s else -1e9)
+    laws["best fit of one step"] = fitted(offline)
+    laws["found, strengths of the fit"] = fitted(best)
     laws["found"] = coeff
     quiet = coeff.copy()
     quiet[eq.random] = 0.0
@@ -447,7 +456,7 @@ def main():
                    epsilon={("by interval" if k else "by the return"): dict(marks=[m for m in a.marks if m < a.horizon], factor={short[i]: (v[:, i] / coeff[i]).tolist() for i in np.nonzero(chaos)[0]},
                                                                             path=np.exp(paths[k]).tolist()) for k, v in in_time.items()},
                    one_step=dict(found=pb.fit.taken(coeff, pb.bands), score=pb.fit.score(coeff)), history=history,
-                   archive=[dict(structure=[short[i] for i in s], score=v.score, ret=v.ret, strengths={short[i]: float(v.strengths[i]) for i in s}, one_step=pb.fit.score(v.strengths) if s else None)
+                   archive=[dict(structure=[short[i] for i in s], score=v.score, ret=v.ret, strengths={short[i]: float(v.strengths[i]) for i in s}, one_step=pb.fit.score(fitted(s)) if s else None)
                             for s, v in archive.items()]), open(out / "equation.json", "w"), indent=1)
 
 
