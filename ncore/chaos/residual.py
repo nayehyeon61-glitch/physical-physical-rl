@@ -106,6 +106,8 @@ class Residual:
         self.flow = self.local = None
         self.trust = self.level = None  # [l] of the columns' nets: how far the mean is believed, the size of the draws
 
+    keep = less = None  # [D] the share of the forecast's eddies that does not die, and the size of the draws beside it (``let_die``)
+
     # ---- learning
     def fit(self, x, r, context, key, model=None, patterns: int = 512, state_patterns: int = 256, lam: float = 0.3, hold: float = 0.15, folds: int = 5,
             flow_patterns: int = 48, flow_state: int = 4, steps: int = 3000, check: int = 250, hidden: tuple = (128, 128), weight_decay: float = 1e-2,
@@ -220,6 +222,29 @@ class Residual:
         self.flow.params = best[1]
         return dict(kept_step=best[2], loss_looked_at_gaussian=start, loss_looked_at=best[0])
 
+    def let_die(self, x, r, context, model, eddies, kind) -> dict:
+        """The deaths. What the three parts foretell together, F = M(x) + s + m, can still hold eddies that the truth turns out not to
+        have: m reads the largest patterns and the columns, and neither sees that the small eddies of a forecast are less to be believed.
+        Then r is not independent of F, a draw of it comes on top of eddies that should have gone, and in free runs the small scales
+        gain energy without end in sight. With the departures from the season's mean state, wavenumber by wavenumber,
+
+            Y = keep F + e,    keep = <Y F> / <F F> (at most 1),
+
+        and the draws get the energy of e. ``x, r``: pairs that the nets have not learnt; ``eddies [D]``: which numbers can die (the zonal
+        mean does not), ``kind [D]``: those that share a rate (the variable). Returns what it finds."""
+        season, mean, _, _ = self.parts(x, r, context, model)
+        F = np.asarray(x) - np.asarray(harmonics(context)) @ np.asarray(self.clim) + mean
+        left = np.asarray(r) - season - mean
+        size = int(self.wavenumber.max()) + 1
+        g, w2 = np.asarray(kind) * size + self.wavenumber, self.weight**2 * np.asarray(eddies)
+        by = lambda a, b: np.bincount(g, (np.asarray(a, np.float64) * b).mean(0) * w2, minlength=(int(np.max(kind)) + 1) * size)  # noqa: E731
+        FF, LL = np.maximum(by(F, F), 1e-30), np.maximum(by(left, left), 1e-30)
+        keep = np.clip(1.0 + by(left, F) / FF, 0.0, 1.0)
+        e = left + (1.0 - keep[g]) * F
+        less = np.sqrt(by(e, e) / LL)
+        self.keep, self.less = (jnp.asarray(np.where(eddies, v[g], 1.0), jnp.float32) for v in (keep, less))
+        return dict(dies=(1.0 - keep).reshape(-1, size).round(3).tolist(), draws=less.reshape(-1, size).round(3).tolist())
+
     def _relative(self, anom, left):
         """``[l]`` the size of what is left of the error beside the size of the truth's eddies, wavenumber by wavenumber."""
         tot = lambda v: np.bincount(self.wavenumber, (v**2).mean(0))  # noqa: E731
@@ -253,11 +278,11 @@ class Residual:
         a = jax.random.normal(k1, (self.draws.shape[0],))
         return (a if y is None else a.at[: y.shape[0]].set(y)) @ self.draws + self.rough * jax.random.normal(k2, self.rough.shape)
 
-    def increment(self, x, context=None, season=1.0, learnt=1.0, noise=None, key=None, model=None, flow_steps: int = 8, actor=None):
+    def increment(self, x, context=None, season=1.0, learnt=1.0, noise=None, key=None, model=None, flow_steps: int = 8, actor=None, dies: bool = True):
         """The change of the state ``[D]`` at the end of a step, from the forecast's vector ``x``: ``season`` times the
         season's part, ``learnt`` times the part that the forecast foretells and, with a ``key``, a draw of what is left
         with the strength ``noise``. The strengths are numbers or one for every wavenumber ``[l]``. ``actor``: other
-        weights for the column's mean net."""
+        weights for the column's mean net; ``dies``: False leaves out the deaths (``let_die``)."""
         by = lambda v: jnp.asarray(v)[self.wavenumber] if jnp.ndim(v) else v  # noqa: E731
         h = harmonics(context)
         z = (x - h @ self.clim) @ self.to_z
@@ -266,6 +291,9 @@ class Residual:
             column = model.column(model.unflat(x), context)
             mean = mean + model.from_grid(self.local.mean(column, actor)) * self.trust[self.wavenumber]
         dx = season * (h @ self.season) + by(learnt) * mean
+        dies = dies and self.keep is not None
+        if dies:
+            dx = dx - (1.0 - self.keep) * (x - h @ self.clim + by(learnt) * mean)
         if key is None or noise is None:
             return dx
         k0, k1 = jax.random.split(key)
@@ -276,7 +304,7 @@ class Residual:
             draw = self._gauss(k1, self.flow._sample(self.flow.params, k0, cond[None], flow_steps)[0])
         else:
             draw = self._gauss(k1)
-        return dx + by(noise) * draw
+        return dx + by(noise) * (draw * self.less if dies else draw)
 
     # ---- keeping
     ARRAYS = ("season", "clim", "to_z", "mean", "draws", "read", "rough", "relative")
@@ -284,6 +312,8 @@ class Residual:
     def save(self, path):
         d = dict(wavenumber=self.wavenumber, part=self.part, weight=self.weight, scale=self.scale, **{k: np.asarray(getattr(self, k), np.float32) for k in self.ARRAYS})
         nets = {}
+        if self.keep is not None:
+            d.update(keep=np.asarray(self.keep), less=np.asarray(self.less))
         if self.flow is not None:
             d.update(k_flow=self.k_flow, k_state=self.k_state)
             nets["flow"] = self.flow.params
@@ -297,7 +327,7 @@ class Residual:
         f, new = np.load(path), cls.__new__(cls)
         new.wavenumber, new.part, new.weight, new.scale = f["wavenumber"], f["part"], f["weight"], f["scale"]
         new.n_scales, new.flow, new.local = int(new.scale.max()) + 1, None, None
-        for k in cls.ARRAYS:
+        for k in cls.ARRAYS + tuple(k for k in ("keep", "less") if k in f.files):
             setattr(new, k, jnp.asarray(f[k]))
 
         def net(name):

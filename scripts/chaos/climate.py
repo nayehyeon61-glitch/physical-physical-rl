@@ -132,6 +132,8 @@ def main():
         F = np.stack(F, 1)  # [S, T, N]
         size = np.sqrt(((np.where(np.isfinite(F), F, 1e9) * gen.weight) ** 2).sum(-1))
         ok = (size < limit).all(1)
+        slug = "".join(q if q.isalnum() else "_" for q in name)
+        np.savez_compressed(out / f"states_{slug}.npz", starts=starts, flat=F.astype(np.float32))  # to be read again if the reading changes
         res[name] = {**(read(gen, F[ok, a.skip:].reshape(-1, F.shape[-1])) if ok.any() else {}), "alive": float(ok.mean()),
                      "region": dict(zip(blocks_of(att), np.array(reg)[a.skip:, :, ok].mean((0, 2)).round(3).tolist())) if ok.any() else {}}
         json.dump(res, open(kept, "w"), indent=1)

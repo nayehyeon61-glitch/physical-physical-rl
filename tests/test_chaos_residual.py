@@ -76,6 +76,27 @@ def test_strengths_by_wavenumber_and_the_file(learnt, tmp_path):
     assert np.allclose(res.increment(x0, ctx, noise=1.0, key=key), again.increment(x0, ctx, noise=1.0, key=key), atol=1e-5)
 
 
+def test_eddies_that_the_truth_does_not_have_die(tmp_path):
+    """Of the eddies of the forecast's last scale the truth has a share of 0.6. A mean that reads one large pattern does not see that, and
+    a draw of what is left comes on top of all of them: the next state has almost twice the truth's energy there. With the deaths it is the truth's."""
+    rng, n, m = np.random.default_rng(1), 4000, 3000
+    phase = 2 * np.pi * rng.random(n)
+    c = np.stack([np.sin(phase), np.cos(phase)], -1)
+    x = rng.normal(size=(n, 12)) * np.r_[3.0, np.ones(11)] / Toy.weight
+    keep = np.r_[np.ones(8), np.full(4, 0.6)]
+    r = (keep - 1.0) * x + rng.normal(size=(n, 12)) * np.where(keep < 1.0, 0.8, 0.2) / Toy.weight
+    res = Residual(Toy, ((1, 1), (2, 2), (3, 3)))
+    res.fit(x[:m], r[:m], c[:m], jax.random.key(0), patterns=10, state_patterns=1, flow_patterns=2, flow_state=1, steps=250, hidden=(16,))
+    energy = lambda y: ((np.asarray(y) * Toy.weight)[:, 8:] ** 2).mean()  # noqa: E731
+    keys, truth = jax.random.split(jax.random.key(2), n - m), energy((x + r)[m:])
+    step = lambda q: x[m:] + jax.vmap(lambda a, b, k: q.increment(a, b, noise=1.0, key=k))(jnp.asarray(x[m:], jnp.float32), jnp.asarray(c[m:], jnp.float32), keys)  # noqa: E731
+    assert energy(step(res)) > 1.6 * truth
+    dies = res.let_die(x[m:], r[m:], c[m:], None, np.ones(12, bool), np.zeros(12, int))["dies"][0]
+    assert dies[3] == pytest.approx(0.4, abs=0.04) and max(dies[1:3]) < 0.02
+    res.save(tmp_path / "e.npz")
+    assert energy(step(Residual.load(tmp_path / "e.npz"))) == pytest.approx(truth, rel=0.06)
+
+
 def test_the_law_is_one_at_rest_and_sees_scales_only_by_numbers_without_units():
     turn, size = jnp.asarray([0.1, 0.7, 0.7]), jnp.asarray([0.3, 0.3, 0.6])
     season, noise, mean = law(jnp.zeros(len(LAW)), turn, size)

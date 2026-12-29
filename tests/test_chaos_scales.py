@@ -77,6 +77,21 @@ def test_the_block_and_the_turning_of_a_moved_pattern(sc):
     assert float(sc.rhines(100.0)) < float(sc.rhines(25.0)) and float(sc.rhines(100.0)) == pytest.approx(4.82, rel=0.01)
 
 
+def test_what_the_cores_filter_clears_is_not_asked_about(sc):
+    """The reward's part must not hang on wavenumbers that the core empties in every step: with ``held`` a field reads alike before and
+    after the filter; without, the filter alone makes the spectrum steeper by more than the reanalysis' own spread."""
+    from ncore.chaos.scales import KEYS
+    m, l = sc.hz.modal_mesh
+    amp = np.where((l >= 1) & (l <= sc.top) & (np.abs(m) <= l), 30.0 / (1.0 + l) ** 1.5, 0.0)
+    vor = jnp.asarray(amp * np.asarray(jax.random.normal(jax.random.key(3), sc.hz.modal_shape)), jnp.float32)
+    f = lambda z: dict(zip("uv", (q[None] for q in spherical_harmonic.vor_div_to_uv_nodal(sc.hz, z, jnp.zeros_like(z)))))  # noqa: E731
+    whole, cleared = f(vor), f(vor * (sc.l <= 18))
+    held = Scales(sc.hz, np.ones(1), held=17)
+    assert np.allclose(held.block(whole), held.block(cleared), rtol=1e-3, atol=0.05)  # the winds on the grid mix neighbours by a few hundredths of a slope
+    i = KEYS.index("SLOPE")
+    assert float(sc.block(cleared)[i]) < float(sc.block(whole)[i]) - 1.0 and abs(float(held.block(whole)[i] - sc.block(whole)[i])) < 0.8
+
+
 def test_a_wave_packet_moves_with_its_group_speed():
     """A train of zonal wavenumber 7 inside an envelope: the envelope's speed is found whatever the troughs do, an even
     train is not gathered, and the envelope's height is the wave's amplitude."""

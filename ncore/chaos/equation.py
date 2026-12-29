@@ -20,7 +20,8 @@ and times with the rate S at which the flow strains itself. So an equation found
                  fluctuation-dissipation relation), which leaves the attractor's energy as it is
     die.p        the renewal's two halves as terms of their own, for what dies and what is born need not be as much: the travelling
     birth.p      eddies forget a share of themselves at the rate c R_k (k / k_c)^p and nothing comes in its place (``GlobeOps.fade``);
-                 whole waves are born and none dies for it, and how much is born hardly grows with what is alive (``GlobeOps.bear``)
+                 whole waves are born and none dies for it, and how much is born hardly grows with what is alive (``GlobeOps.bear``);
+                 birth.all: the same share at every wavenumber, at the rate of the fastest eddies
     kick.R        div( Delta^2 / 12 R |grad q| xi ) sqrt(dt / S)   a random stress, strong where the flow strains itself
 
 Parts of the flow: a all of it, s slow, f fast, m the zonal mean, e the eddies. Rates R: ``one`` the domain's rms strain S,
@@ -74,7 +75,7 @@ class Term(NamedTuple):
                 "visc": f"+ {{c}} ∇·(Δ² {R} ∇{sub(q, b)})", "hyper": f"− {{c}} ∇²(Δ⁴/π² {R} ∇²{q})", "adv": f"− {{c}} {sub('u', a)}·∇{sub(q, b)}",
                 "fric": f"− {{c}} S {sub(q, a)}", "renew": f"− r {q}* + √(2r) |{q}ₖ| ξ,  r = {{c}}² Rₖ (k/k_c)^{self.rate}",
                 "die": f"− {{c}} Rₖ (k/k_c)^{self.rate} {q}*",
-                "birth": f"+ {{c}} √(2R̄ₖ (k/k_c)^{self.rate}) (Eₖ/Ēₖ)^((β−1)/2) {q}̃*",
+                "birth": f"+ {{c}} √(2R̄{' max' if self.rate == 'all' else f'ₖ (k/k_c)^{self.rate}'}) (Eₖ/Ēₖ)^((β−1)/2) {q}̃*",
                 "kick": f"+ {{c}} ∇·(Δ²/12 {R} |∇{q}| ξ)/√S"}[self.kind]
 
 
@@ -90,7 +91,7 @@ def vocabulary(of=("z",), second: bool = True, births: bool = False) -> tuple:
         out += [t("adv", "", p) for p in ("ff", "fs", "sf")]
         out += [t("fric", "", p) for p in ("m", "e", "s", "f")]
         out += [t("renew", p, "e") for p in ("0", "2", "4", "8")] + [t("kick", "one", "a"), t("kick", "strain", "a")]
-    return tuple(out) + (tuple(Term(kind, p, "e") for kind in ("birth", "die") for p in ("0", "2", "4", "8")) if births else ())
+    return tuple(out) + ((Term("birth", "all", "e"),) + tuple(Term(kind, p, "e") for kind in ("birth", "die") for p in ("0", "2", "4", "8")) if births else ())
 
 
 class Pair(NamedTuple):
@@ -236,7 +237,7 @@ class WithEquation:
             elif t.kind == "renew":
                 ren.setdefault(q, []).append((ci, float(t.rate)))
             elif t.kind in ("birth", "die"):
-                (new if t.kind == "birth" else old).append((ci, float(t.rate)))
+                (new if t.kind == "birth" else old).append((ci, None if t.rate == "all" else float(t.rate)))
         dx = ops.push(F, H, G)
         dx = jax.tree.map(jnp.add, dx, ops.friction(x, slow, fric))
         if key is not None and ren:
@@ -378,11 +379,12 @@ class Fit:
         new._reach()
         return new
 
-    def with_power(self, eq, wave, k_c: float, floor: float = 1e-2):
+    def with_power(self, eq, wave, k_c: float, turn=None):
         """The same readings for a runner ``eq`` whose vocabulary has renewals with powers p that this one lacks, or births and deaths. A renewal's
         rate is R_k (k / k_c)^p, so to first order what it does and the noise it makes are, wavenumber by wavenumber, those of
         the renewal with the next lower power q that was read, times (k / k_c)^(p - q). A birth makes the noise of the renewal and lets
-        nothing die, a death does what the renewal's forgetting does and makes no noise. ``wave [G]``: the wavenumber of every group."""
+        nothing die, a death does what the renewal's forgetting does and makes no noise. ``wave [G]``: the wavenumber of every group;
+        ``turn [G]``: the usual turnover rate there, which the births at the rate of the fastest eddies (``birth.all``) need."""
         old, new = {n: i for i, n in enumerate(self.eq.term_names)}, copy.copy(self)
         rows = {int(k): i for i, k in enumerate(self.order)}
         x, nd = np.clip(np.asarray(wave, float) / k_c, 0.0, 1.0), len(self.det)
@@ -392,6 +394,10 @@ class Fit:
             n = eq.term_names[k]
             if n not in old:
                 head, p = n.replace("birth", "renew").replace("die", "renew").rsplit(".", 1)
+                if p == "all":  # renew.0 has the rate R_k
+                    take.append(rows[old[f"{head}.0"]])
+                    times.append(np.max(turn) / np.maximum(turn, 0.05 * np.max(turn)))
+                    continue
                 q = max(int(o.rsplit(".", 1)[1]) for o in old if o.startswith(head + ".") and int(o.rsplit(".", 1)[1]) <= int(p))
                 take.append(rows[old[f"{head}.{q}"]])
                 times.append(x ** (int(p) - q))

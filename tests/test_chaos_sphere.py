@@ -216,6 +216,9 @@ def test_what_stands_still_is_neither_born_nor_dies(earth):
     for q in WAVE:
         np.testing.assert_allclose(getattr(dies, q), getattr(forgets, q), rtol=0, atol=2e-3 * float(jnp.abs(getattr(forgets, q)).max()))  # exp(-r) - 1 in single precision
         assert float(jnp.abs(getattr(today.fade(away(0.0), [(0.64, 2.0)], 0.1), q)).max()) == 0.0
+    # births of all scales alike have the rate of the fastest eddies where the others have that of their own wavenumber
+    alike, own, R = today.bear(k, away(1.0), [(0.3, None)], 0.1), today.bear(k, away(1.0), [(0.3, 0.0)], 0.1), ops.usual[1]
+    np.testing.assert_allclose(alike.vorticity * jnp.sqrt(R / R.max()), own.vorticity, rtol=0, atol=1e-4 * float(jnp.abs(own.vorticity).max()))
 
 
 def test_an_eddy_takes_its_temperature_and_pressure_along(earth):

@@ -69,8 +69,9 @@ class Sphere:
         self._init, self.ref = init, aux[xarray_utils.REF_TEMP_KEY]
         self.primitive = primitive_equations.PrimitiveEquations(self.ref, primitive_equations.truncated_modal_orography(aux[xarray_utils.OROGRAPHY], c), c, ps)
         self.dt, self.substeps = nd(dt_minutes * units.minute), int(round(step_hours * 60.0 / dt_minutes))
-        self.filters = [time_integration.exponential_step_filter(c.horizontal, self.dt, tau=0.0087504, order=1.5, cutoff=0.8)]
-        hz = c.horizontal
+        cutoff, hz = 0.8, c.horizontal
+        self.filters = [time_integration.exponential_step_filter(hz, self.dt, tau=0.0087504, order=1.5, cutoff=cutoff)]
+        self.held = int(cutoff * (hz.total_wavenumbers - 1))  # the last total wavenumber that the filter leaves alone; it clears those after the next in a step
         self.sigma, self.dsig = np.asarray(c.vertical.centers), np.asarray(c.vertical.layer_thickness)
         self.sin_lat = np.asarray(hz.nodal_axes[1])
         self.lat, self.cos_lat = np.arcsin(self.sin_lat), np.asarray(hz.cos_lat)

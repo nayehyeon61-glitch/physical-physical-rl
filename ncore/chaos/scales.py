@@ -23,7 +23,9 @@ waves themselves: the eastward angular phase speed of every total wavenumber, ag
 ``haurwitz``,  c(l) = w_s - 2 (Omega + w_s) / (l (l + 1)),  for waves on a flow that turns as a solid body at w_s.
 
 Everything is computed from fields ``[level, lon, lat]`` on Dinosaur's grid, so a model's state and the reanalysis
-read by ``models.earth`` are read alike.
+read by ``models.earth`` are read alike. That holds for the wavenumbers that the model can carry. A core clears the last ones of its grid with
+a filter in every step, and whatever is asked of them (the slope above all, a fit on logarithms that hangs on its ends) is
+answered by the filter: ``held`` is the last wavenumber that ``block`` looks at.
 """
 from __future__ import annotations
 
@@ -37,18 +39,20 @@ KEYS = ("K_ZONAL", "K_PLANET", "K_CYCLONE", "K_SMALL", "SLOPE", "PI_E_1", "PI_E_
 
 
 class Scales:
-    def __init__(self, hz, dm, bands=BANDS):
-        """``hz``: Dinosaur's horizontal grid (of radius 1); ``dm`` ``[level]``: the layers' share of the mass."""
+    def __init__(self, hz, dm, bands=BANDS, held: int | None = None):
+        """``hz``: Dinosaur's horizontal grid (of radius 1); ``dm`` ``[level]``: the layers' share of the mass; ``held``: the last
+        total wavenumber that the reward's part looks at (all of the grid's if not given)."""
         self.hz, self.dm, self.bands = hz, np.asarray(dm, np.float32) / float(np.sum(dm)), bands
         m, l = hz.modal_axes
         self.m, self.l = np.asarray(m), np.asarray(l, np.float32)
         self.top = int(l[-1]) - 1  # the last total wavenumber is cut by the grid's own operators
+        self.held = self.top if held is None else min(int(held), self.top)
         keep = (self.l >= 1) & (self.l <= self.top)
         self.inv = np.where(keep, 1.0 / np.maximum(self.l * (self.l + 1.0), 1.0), 0.0).astype(np.float32)  # 1 / (l (l + 1))
         self.zonal = (self.m == 0).astype(np.float32)[:, None]
         self.band = np.stack([(self.l >= a) & (self.l <= b) & keep for a, b in bands]).astype(np.float32)  # [B, L]
         self.edge = [b for _, b in bands[:-1]]  # the fluxes are read between a band and the next
-        fit = (self.l >= 8) & (self.l <= self.top)
+        fit = (self.l >= 8) & (self.l <= self.held)
         x = np.log(np.maximum(self.l, 1.0))
         self.fit_w = np.where(fit, x - x[fit].mean(), 0.0).astype(np.float32)
         self.fit_w /= float((self.fit_w**2).sum())  # slope = sum fit_w * log K(l)
@@ -123,7 +127,7 @@ class Scales:
 
     # ---- the reward's part
     def block(self, f: dict):
-        vor = self.barotropic(f)
+        vor = self.barotropic(f) * (self.l <= self.held)
         k, kz = self.spectrum(vor)
         ke = k - kz
         t_e, t_z = self.transfer(vor)

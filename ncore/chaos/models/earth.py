@@ -104,7 +104,7 @@ class Earth(Corrected, Sphere):
         self._down = vertical_interpolation.vectorize_vertical_interpolation(vertical_interpolation.linear_interp_with_linear_extrap)
         self._flat = vertical_interpolation.vectorize_vertical_interpolation(vertical_interpolation.vertical_interpolation)
         self.globe = Globe(self.p_read, self.lat, hz.nodal_shape[0], orography=self.h, packets=by_scale)
-        self.scales, self.band = (Scales(hz, self.globe.dm) if by_scale else None), None
+        self.scales, self.band = (Scales(hz, self.globe.dm, held=self.held) if by_scale else None), None
         if by_scale:  # the track as the coefficients that the truncation keeps, and the scale of each
             m_mesh, l_mesh = (np.asarray(x).reshape(-1) for x in hz.modal_mesh)
             self.keep = np.nonzero((np.abs(m_mesh) <= l_mesh) & (l_mesh <= self.scales.top))[0]
@@ -522,12 +522,14 @@ class GlobeOps:
         total wavenumber l is  2 h R (l / l_c)^p E (E(t) / E)^hold  for the term of power p, with E and R the usual energy and the
         usual turnover rate on the attractor. That the living energy enters with a power below 1 is what ERA5 says: from day to day
         the energy of a day's errors grows as the power 0.3 to 0.4 of the energy of the small eddies, and hardly at all with that of
-        the large ones. With the power 1 or more every storm would breed the next, and a run can leave the attractor for good."""
+        the large ones. With the power 1 or more every storm would breed the next, and a run can leave the attractor for good.
+        The power ``None`` is the same share at all wavenumbers, with the rate of the fastest eddies in the place of R (l / l_c)^p: the
+        largest waves turn over in weeks, and yet a twentieth of their energy is new every day."""
         m, l = self.m, self.m.l_axis / self.k_c
         x = primitive_equations.State(**{k: getattr(x, k) - (0.0 if self.now is None else getattr(self.now, k)) for k in WAVE})
         E, R = self.usual
         share = (self.alive(x.vorticity) / jnp.maximum(E, 1e-30) + 1e-3) ** (self.hold - 1.0)
-        size = root(2.0 * h * R * sum(jax.nn.relu(c) ** 2 * l**p for c, p in terms) * share)
+        size = root(2.0 * h * sum(jax.nn.relu(c) ** 2 * (R.max() if p is None else R * l**p) for c, p in terms) * share)
         return jax.tree.map(lambda v: size * v, self.rephased(key, x))
 
     def fade(self, x, terms, h):
@@ -564,12 +566,13 @@ class GlobeOps:
         """What the given equations miss in the same way every year (heating, water, the mountains the grid does not have): the
         season's part of the learnt errors (``residual``). It is no effect of chaos, so it is given and not looked for. With
         ``Earth.physics`` also what the state of the air foretells of the errors, column by column: a small learnt physics N(x)
-        beside the primitive equations, so that what is left to the equation of the chaos is nearer to chaos."""
+        beside the primitive equations, so that what is left to the equation of the chaos is nearer to chaos. The deaths that the
+        generating model has (``Residual.let_die``) are not given: they are for the equation to find."""
         m, r = self.m, self.m.given
         if r is None:
             return x
         if m.physics:
-            return jax.tree.map(jnp.add, x, m.unflat(r.increment(m.flat(x), p.context, model=m)))
+            return jax.tree.map(jnp.add, x, m.unflat(r.increment(m.flat(x), p.context, model=m, dies=False)))
         return jax.tree.map(jnp.add, x, m.unflat(harmonics(p.context) @ r.season))
 
 
