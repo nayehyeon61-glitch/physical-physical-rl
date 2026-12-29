@@ -18,8 +18,9 @@ and times with the rate S at which the flow strains itself. So an equation found
     renew.p      each wavenumber k forgets a share of itself, at the rate R_k (k / k_c)^p with R_k the turnover rate of its eddies,
                  and a random eddy of the same energy comes in its place: damping and noise as a pair (the
                  fluctuation-dissipation relation), which leaves the attractor's energy as it is
-    birth.p      the renewal's other half for given equations that damp the eddies already (a learnt physics does): whole waves are
-                 born and none dies for it, and how much is born hardly grows with what is alive (``GlobeOps.bear``)
+    die.p        the renewal's two halves as terms of their own, for what dies and what is born need not be as much: the travelling
+    birth.p      eddies forget a share of themselves at the rate c R_k (k / k_c)^p and nothing comes in its place (``GlobeOps.fade``);
+                 whole waves are born and none dies for it, and how much is born hardly grows with what is alive (``GlobeOps.bear``)
     kick.R        div( Delta^2 / 12 R |grad q| xi ) sqrt(dt / S)   a random stress, strong where the flow strains itself
 
 Parts of the flow: a all of it, s slow, f fast, m the zonal mean, e the eddies. Rates R: ``one`` the domain's rms strain S,
@@ -49,14 +50,14 @@ from ncore.chaos.attractor import root
 
 
 class Term(NamedTuple):
-    kind: str  # grad2, grad4, visc, hyper, adv, fric | renew, kick, birth
-    rate: str = ""  # one, strain, leith, fast, or the power of ``renew`` and ``birth``
+    kind: str  # grad2, grad4, visc, hyper, adv, fric, die | renew, kick, birth
+    rate: str = ""  # one, strain, leith, fast, or the power of ``renew``, ``birth`` and ``die``
     part: str = "a"  # of the flow; two letters where a wind meets a gradient
     of: str = "z"  # the field whose equation it stands in: z vorticity, T temperature
 
     @property
     def name(self):
-        return f"{self.of}:{self.kind}" + (f".{self.rate}" if self.rate else "") + ("" if self.part in ("a", "aa") or self.kind in ("renew", "birth") else f"[{self.part}]")
+        return f"{self.of}:{self.kind}" + (f".{self.rate}" if self.rate else "") + ("" if self.part in ("a", "aa") or self.kind in ("renew", "birth", "die") else f"[{self.part}]")
 
     @property
     def random(self):
@@ -72,13 +73,14 @@ class Term(NamedTuple):
         return {"grad2": f"− {{c}} ∇·(Δ²/12 ∂ₖ{sub('u', a)} ∂ₖ{sub(q, b)})", "grad4": f"− {{c}} ∇·(Δ⁴/288 ∂ₖₗu ∂ₖₗ{q})",
                 "visc": f"+ {{c}} ∇·(Δ² {R} ∇{sub(q, b)})", "hyper": f"− {{c}} ∇²(Δ⁴/π² {R} ∇²{q})", "adv": f"− {{c}} {sub('u', a)}·∇{sub(q, b)}",
                 "fric": f"− {{c}} S {sub(q, a)}", "renew": f"− r {q}* + √(2r) |{q}ₖ| ξ,  r = {{c}}² Rₖ (k/k_c)^{self.rate}",
+                "die": f"− {{c}} Rₖ (k/k_c)^{self.rate} {q}*",
                 "birth": f"+ {{c}} √(2R̄ₖ (k/k_c)^{self.rate}) (Eₖ/Ēₖ)^((β−1)/2) {q}̃*",
                 "kick": f"+ {{c}} ∇·(Δ²/12 {R} |∇{q}| ξ)/√S"}[self.kind]
 
 
 def vocabulary(of=("z",), second: bool = True, births: bool = False) -> tuple:
     """All the terms for the equations of the fields ``of``. ``second``: also the one with second derivatives of the wind.
-    ``births``: also the births of whole waves without a death (they stand in the equation of the vorticity)."""
+    ``births``: also the deaths and the births of whole waves, each without the other (they stand in the equation of the vorticity)."""
     out = []
     for q in of:
         t = lambda *a: Term(*a, of=q)  # noqa: E731
@@ -88,7 +90,7 @@ def vocabulary(of=("z",), second: bool = True, births: bool = False) -> tuple:
         out += [t("adv", "", p) for p in ("ff", "fs", "sf")]
         out += [t("fric", "", p) for p in ("m", "e", "s", "f")]
         out += [t("renew", p, "e") for p in ("0", "2", "4", "8")] + [t("kick", "one", "a"), t("kick", "strain", "a")]
-    return tuple(out) + (tuple(Term("birth", p, "e") for p in ("0", "2", "4")) if births else ())
+    return tuple(out) + (tuple(Term(kind, p, "e") for kind in ("birth", "die") for p in ("0", "2", "4", "8")) if births else ())
 
 
 class Pair(NamedTuple):
@@ -108,7 +110,8 @@ class WithEquation:
         push(F, H, G)  the change of the state with these for every field: -div F - lap H + G (F, H, G on the grid)
         friction(x, {(field, part): coefficient})  the state's tendency -c q_part, in the state's own space
         renew(key, x, rates {field: (coefficients of the powers, powers)}, h)    the renewal of the eddies over the time h
-        bear(key, x, [(coefficient, power)], h)    births without a death, if the vocabulary has them
+        bear(key, x, [(coefficient, power)], h), fade(x, [(coefficient, power)], h)    births without a death and deaths
+                       without a birth, if the vocabulary has them
         advance(x, p)  the given equations over the time ``h``
         at(p)          (if it is there) the same operators for the time of the year of ``p``
         finish(x, p)   (if it is there) what the given equations add at the end of a step
@@ -201,7 +204,7 @@ class WithEquation:
         s = ops.look(slow)
         part = {"a": a, "s": s, "f": jax.tree.map(jnp.subtract, a, s)}
         S = ops.rms(root((a["ux"] - a["vy"]) ** 2 + (a["uy"] + a["vx"]) ** 2))
-        F, H, G, fric, ren, new = {}, {}, {}, {}, {}, []
+        F, H, G, fric, ren, new, old = {}, {}, {}, {}, {}, [], []
         add = lambda d, q, v: d.__setitem__(q, d[q] + v if q in d else v)  # noqa: E731
         rates = {}
         for i, t in enumerate(self.terms):
@@ -232,14 +235,16 @@ class WithEquation:
                 add(F, q, jax.nn.relu(ci) * D**2 / 12.0 * size * xi * root(h / S))
             elif t.kind == "renew":
                 ren.setdefault(q, []).append((ci, float(t.rate)))
-            elif t.kind == "birth":
-                new.append((ci, float(t.rate)))
+            elif t.kind in ("birth", "die"):
+                (new if t.kind == "birth" else old).append((ci, float(t.rate)))
         dx = ops.push(F, H, G)
         dx = jax.tree.map(jnp.add, dx, ops.friction(x, slow, fric))
         if key is not None and ren:
             dx = jax.tree.map(jnp.add, dx, ops.renew(jax.random.fold_in(key, 10**6), x, ren, h, self.quiet))
         if key is not None and new:
             dx = jax.tree.map(jnp.add, dx, ops.bear(jax.random.fold_in(key, 10**6 + 1), x, new, h))
+        if old:
+            dx = jax.tree.map(jnp.add, dx, ops.fade(x, old, h))
         return ops.carry(dx) if getattr(ops, "balanced", False) else dx
 
     def step(self, s, p, a=None, key=None):
@@ -374,10 +379,10 @@ class Fit:
         return new
 
     def with_power(self, eq, wave, k_c: float, floor: float = 1e-2):
-        """The same readings for a runner ``eq`` whose vocabulary has renewals with powers p that this one lacks, or births. A renewal's
+        """The same readings for a runner ``eq`` whose vocabulary has renewals with powers p that this one lacks, or births and deaths. A renewal's
         rate is R_k (k / k_c)^p, so to first order what it does and the noise it makes are, wavenumber by wavenumber, those of
         the renewal with the next lower power q that was read, times (k / k_c)^(p - q). A birth makes the noise of the renewal and lets
-        nothing die. ``wave [G]``: the wavenumber of every group."""
+        nothing die, a death does what the renewal's forgetting does and makes no noise. ``wave [G]``: the wavenumber of every group."""
         old, new = {n: i for i, n in enumerate(self.eq.term_names)}, copy.copy(self)
         rows = {int(k): i for i, k in enumerate(self.order)}
         x, nd = np.clip(np.asarray(wave, float) / k_c, 0.0, 1.0), len(self.det)
@@ -386,7 +391,7 @@ class Fit:
         for k in np.concatenate([det, ran]):
             n = eq.term_names[k]
             if n not in old:
-                head, p = n.replace("birth", "renew").rsplit(".", 1)
+                head, p = n.replace("birth", "renew").replace("die", "renew").rsplit(".", 1)
                 q = max(int(o.rsplit(".", 1)[1]) for o in old if o.startswith(head + ".") and int(o.rsplit(".", 1)[1]) <= int(p))
                 take.append(rows[old[f"{head}.{q}"]])
                 times.append(x ** (int(p) - q))

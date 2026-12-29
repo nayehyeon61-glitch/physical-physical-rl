@@ -10,7 +10,9 @@ globe (stage 2: the primitive equations against ERA5):
                 and in the long run the region of the energy cycle, the waves' geometry, the scales and the entropy
     state       the equation as it stands (a set of terms, ``equation.vocabulary``) and which part of the reward it misses
     action      an edit: put a term in, take one out, change one for another. The policy is an Edit Flow (``editflow``)
-    reward      ensembles run with the equation are judged by the attractor (``env.EnsembleEnv``), less a price per term
+    reward      ensembles run with the equation are judged by the attractor (``env.EnsembleEnv``), less a price per term. With
+                ``--long`` the structures that seem to be the best also run free for weeks, and what they get there on the
+                attractor counts as much as the forecast: a few days do not show that an equation leaves it later
     test        starts that nothing was learnt from, against the truth itself
 
 The strengths of a structure's terms come from its fit to the errors of one step (``equation.Fit``) and are then tuned by the
@@ -31,7 +33,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
 from ncore.chaos import attractor as A  # noqa: E402
 from ncore.chaos import equation as Q  # noqa: E402
 from ncore.chaos import generate  # noqa: E402
-from ncore.chaos.env import DENSITY, EnsembleEnv, EnvConfig  # noqa: E402
+from ncore.chaos.env import DENSITY, EnsembleEnv, EnvConfig, on_attractor  # noqa: E402
 from ncore.chaos.structure import Scored, search  # noqa: E402
 
 PARTS = ("r_given", "r_inside", "r_change")  # the balances of the given equations, inside the attractor, structures that die and are born
@@ -95,6 +97,27 @@ def path(fit, n_terms, max_len, least=1e-3):
         s, best = new[k], like[k]
         out.append((s, best))
     return out
+
+
+def lasting(pb, a):
+    """``f(coeffs [B, K])``: the reward per step ``[B]`` that free runs of ``a.long`` steps get from the attractor's regions after the
+    first ``a.long_skip``, and the share ``[B]`` of the runs that have not been lost at the end. ``a.long_top`` equations at a time."""
+    go = generate.wanderer(pb.eq, pb.p, pb.att)
+    far = np.linspace(int(pb.learn.min()), int(a.share * pb.att.track.shape[0]) - a.long - 2, a.long_starts).astype(int)
+    size = 5.0 * np.sqrt((np.asarray(pb.att.track) ** 2).mean())
+
+    def f(coeffs, seed=0):
+        out = []
+        for b in range(0, len(coeffs), a.long_top):
+            c = np.zeros((a.long_top, pb.eq.n_terms), np.float32)  # always the same shape, so that it is compiled once
+            c[: len(coeffs[b:b + a.long_top])] = coeffs[b:b + a.long_top]
+            i = np.tile(far, a.long_top)
+            feats, track = go(i, a.long, jax.random.key(100 + seed + b), np.repeat(c, len(far), 0))
+            left = np.sqrt((np.where(np.isfinite(track[:, -1]), track[:, -1], 1e9) ** 2).mean(-1)) < size
+            out.append(np.stack([on_attractor(generate.stays(pb.att, feats, i, a.long_skip)), left]).reshape(2, a.long_top, -1).mean(-1))
+        return np.concatenate(out, 1)[:, : len(coeffs)]
+
+    return f
 
 
 def tune(run, fit_c, learn, rng, a, seed, say=None):
@@ -251,7 +274,7 @@ def box(a, say):
 
 # the globe's vocabulary: what a run of a day per term and pair can pay for
 GLOBE = ("grad2", "visc.strain", "visc.fast[s]", "hyper.one", "adv[ff]", "adv[fs]", "adv[sf]", "fric[m]", "fric[e]", "fric[f]", "renew.0", "renew.2", "renew.4", "kick.strain")
-FOLLOW = ("renew.8", "birth.0", "birth.2", "birth.4")  # read from the renewal with the same or the next lower power (``Fit.with_power``)
+FOLLOW = ("renew.8", "birth.0", "birth.2", "birth.4", "birth.8", "die.2", "die.4", "die.8")  # read from the renewal with the same or the next lower power (``Fit.with_power``)
 
 
 def globe(a, say):
@@ -355,6 +378,10 @@ def main():
     ap.add_argument("--tune", type=int, default=6)
     ap.add_argument("--sigma", type=float, default=0.4)
     ap.add_argument("--finalists", type=int, default=3)
+    ap.add_argument("--long", type=int, default=0, help="the best structures of every round also run free for so many steps, and their reward on the attractor counts as much as the forecast's")
+    ap.add_argument("--long-skip", type=int, default=20, help="the first steps of the free runs, which do not count")
+    ap.add_argument("--long-starts", type=int, default=4)
+    ap.add_argument("--long-top", type=int, default=4, help="how many of the best structures must have run free before the search goes on")
     ap.add_argument("--marks", type=int, nargs="*", default=None, help="the steps at which the intervals of time begin (box: 0 3 6 9, globe: 0 1 2 4 7)")
     ap.add_argument("--march", type=int, default=4, help="generations for epsilon(t), the factor of the chaos terms in every interval")
     ap.add_argument("--structure", nargs="*", help="no search: these equations are the finalists (terms joined by +)")
@@ -413,7 +440,7 @@ def main():
     look = np.sort(rng.choice(pb.learn, a.episodes, replace=False))
     keys = jax.random.split(jax.random.key(a.seed + 5), a.episodes)
 
-    smooth = np.array([v.kind == "hyper" for v in eq.terms])
+    smooth = np.array([v.kind in ("hyper", "die") for v in eq.terms])
 
     def fitted(s):  # a negative strength for the smallest scales' damping, which the regression may ask for, has no solution
         c = pb.fit.strengths(s) if s else np.zeros(eq.n_terms)
@@ -434,6 +461,23 @@ def main():
         parts = 1.0 - np.stack([np.nan_to_num(info[k]).mean((1, 2)).reshape(c.shape[:2])[best, row] for k in PARTS], 1)
         return ret[best, row] - a.penalty * np.array([len(s) for s in structs]), ret[best, row], parts, c[best, row]
 
+    free, stay = lasting(pb, a) if a.long else None, {}
+
+    def again(archive):
+        """The structures that seem to be the best run free, until all of the best have done it. What such a run is worth beside that of the
+        given equations alone is added to the score, at the weight of a whole forecast."""
+        out = {}
+        while True:
+            now = {**archive, **out}
+            new = [s for s in [()] + sorted(now, key=lambda s: -now[s].score)[: a.long_top] if s not in stay]
+            if not new:
+                return out
+            new = list(dict.fromkeys(new))
+            for s, v, e in zip(new, *free(np.stack([archive[s].strengths for s in new]))):
+                stay[s] = (float(v), float(e))
+                out[s] = archive[s]._replace(score=archive[s].score + a.horizon * (stay[s][0] - stay[()][0]))
+                say(f"  free runs: on the attractor {v:.3f}, not lost {e:.2f}; score {archive[s].score:.3f} -> {out[s].score:.3f}  {[short[i] for i in s]}")
+
     begin = [tuple(sorted(index[x] for x in v)) for v in list(known.values()) + [q.split("+") for q in a.begin] if v]
     if a.path:
         steps = path(pb.fit, eq.n_terms, a.max_terms)
@@ -443,7 +487,7 @@ def main():
         asked = [tuple(sorted(index[x] for x in q.split("+"))) for q in a.structure]
         begin = sorted(set(begin + asked))
     archive, flow, history = search(score, eq.n_terms, jax.random.key(a.seed), rounds=0 if a.structure else a.rounds, children=a.children, max_len=a.max_terms, names=short, log=say,
-                                    begin=begin)
+                                    begin=begin, again=again if a.long else None)
     top = asked if a.structure else sorted(archive, key=lambda s: -archive[s].score)[: a.finalists]
     say("best structures:", *[f"\n        {archive[s].score:.3f} (return {archive[s].ret:.3f})  {[short[i] for i in s]}" for s in sorted(archive, key=lambda s: -archive[s].score)[:8]])
     found = {}
@@ -453,6 +497,11 @@ def main():
     judge = np.sort(rng.choice(pb.learn, min(24, len(pb.learn)), replace=False))
     both = np.stack([v for s in top for v in (archive[s].strengths, found[s])])
     ret = run(both, jax.random.split(jax.random.key(99), len(judge)), judge)[0].mean(1) - a.penalty * np.repeat([len(s) for s in top], 2)
+    if a.long:
+        r, end = free(both, 1000)
+        for i in range(len(both)):
+            say(f"  {'tuned' if i % 2 else 'as fitted'} {[short[j] for j in top[i // 2]]}: forecast {ret[i]:.3f}, free runs {r[i]:.3f}, not lost {end[i]:.2f}")
+        ret = ret + a.horizon * r
     b = int(np.argmax(ret))
     best, coeff = top[b // 2], both[b]
     say("the equation:", {short[i]: round(float(coeff[i]), 4) for i in best})
@@ -482,6 +531,7 @@ def main():
                    epsilon={("by interval" if k else "by the return"): dict(marks=[m for m in a.marks if m < a.horizon], factor={short[i]: (v[:, i] / coeff[i]).tolist() for i in np.nonzero(chaos)[0]},
                                                                             path=np.exp(paths[k]).tolist()) for k, v in in_time.items()},
                    one_step=dict(found=pb.fit.taken(coeff, pb.bands), score=pb.fit.score(coeff)), history=history,
+                   free=[dict(structure=[short[i] for i in s], on_attractor=v, not_lost=e) for s, (v, e) in stay.items()],
                    archive=[dict(structure=[short[i] for i in s], score=v.score, ret=v.ret, strengths={short[i]: float(v.strengths[i]) for i in s}, one_step=pb.fit.score(fitted(s)) if s else None)
                             for s, v in archive.items()]), open(out / "equation.json", "w"), indent=1)
 

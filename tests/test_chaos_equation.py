@@ -7,8 +7,9 @@ import pytest
 from ncore.chaos import attractor as A
 from ncore.chaos import equation as Q
 from ncore.chaos import generate
-from ncore.chaos.env import DENSITY, EnsembleEnv, EnvConfig
+from ncore.chaos.env import DENSITY, EnsembleEnv, EnvConfig, on_attractor
 from ncore.chaos.models.kolmogorov import BoxOps, KolmoParams, Kolmogorov, local_bank
+from ncore.chaos.structure import search
 
 P = KolmoParams()
 
@@ -143,3 +144,33 @@ def test_the_strength_of_the_chaos_term_sways_about_its_constant(box):
     off, same = (((v - v.mean(0)) ** 2).sum(1) for v in (y, const))
     assert abs(off.mean() / same.mean() - 1.0) < 0.15  # as much energy as before in the mean
     assert off.std() > 2.0 * same.std()  # and now more, now less
+
+
+def test_free_runs_tell_who_stays_on_the_attractor(box):
+    m, eq, states = box
+    apart = np.tile(np.exp(0.2 * np.arange(41))[:, None] * 1e-3, (1, m.shell.max() + 1))
+    att = A.sized(local_bank(m, np.asarray(states), apart, 1, 6))
+    att = att._replace(states=eq.pairs(states, m.step_time))
+    go, starts = generate.wanderer(eq, P, att), np.array([20, 90, 20, 90, 20, 90])
+    none, dull, wild = law(eq), law(eq, visc_one=0.3), law(eq, grad2=-40.0)  # the box's own equation, a thick fluid, one that breaks
+    feats, track = go(starts, 40, jax.random.key(3), np.repeat(np.stack([none, dull, wild]), 2, 0))
+    r = np.asarray(on_attractor(generate.stays(att, feats, starts, skip=10))).reshape(3, 2).mean(1)
+    assert track.shape[:2] == (6, 40) and r[0] > 0.8
+    assert r[1] < r[0] - 0.1 and r[2] < 0.05
+
+
+def test_a_second_look_changes_what_the_search_finds():
+    """The first score likes term 0 best; the second look takes it away again from every structure that has it."""
+    first = lambda masks, key: (np.asarray(masks) @ np.array([3.0, 1.0, 0.0]), np.asarray(masks).sum(1), np.zeros((len(masks), 3)), np.asarray(masks))  # noqa: E731
+    seen = {}
+
+    def again(archive):
+        new = [s for s in sorted(archive, key=lambda s: -archive[s].score)[:3] if s not in seen]
+        seen.update({s: archive[s].score for s in new})
+        return {s: archive[s]._replace(score=archive[s].score - 5.0 * (0 in s)) for s in new}
+
+    look = dict(rounds=2, children=4, train_steps=2, max_len=2, log=None, begin=[(0,), (1,)])
+    best = lambda archive: max(archive, key=lambda s: archive[s].score)  # noqa: E731
+    assert 0 in best(search(first, 3, jax.random.key(0), **look)[0])
+    archive = search(first, 3, jax.random.key(0), **look, again=again)[0]
+    assert best(archive) in seen and 1 in best(archive) and 0 not in best(archive)

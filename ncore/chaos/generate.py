@@ -7,6 +7,7 @@ own. Two things of it are the region of the reward:
     ``density``   the short-term attractor: from a start, many runs side by side. At every lead their states are a sample of
                   p(x_t | x_0), narrow at first and as wide as the whole attractor when the start is forgotten;
     ``wander``    the attractor itself: long runs, read as the features of the reward (energy, geometry, waves, entropy, scales).
+    ``stays``     the other way round: whether the long runs of an equation stay in the region of such an attractor.
 
 ``generated`` puts both in the place of the truth's own in an ``Attractor``. The truth then judges twice, once as what the
 model was learnt from and once at the end, on the part of its record that nothing was learnt from; between the two an
@@ -66,26 +67,46 @@ def density(model, p, att: Attractor, starts, members: int, horizon: int, key, a
     return Density(track, jnp.maximum(half, 1e-6), jnp.full(n, -1, jnp.int32).at[starts].set(jnp.arange(starts.shape[0])), starts)
 
 
-def wander(model, p, att: Attractor, starts, steps: int, key, a=None):
-    """Long runs from the starts, as the features of the reward ``{block: [S, steps, d]}`` (without the bank's offset), and
-    the tracks ``[S, steps, D]``."""
+def wanderer(model, p, att: Attractor):
+    """``go(starts, steps, key, a)``: long runs from the starts, as the features of the reward ``{block: [S, steps, d]}`` (without the
+    bank's offset), and the tracks ``[S, steps, D]``. ``a``: the action of all the runs, or ``[S, K]`` one for every run."""
     env_like = getattr(model, "needs_prev", False)
-    starts = jnp.asarray(starts, jnp.int32)
 
     @jax.jit
-    def step(x, i, k):
-        def one(x, i, k):
+    def step(x, i, k, a):
+        def one(x, i, k, a):
             y = model.step(x, _params(p, att, i), a, k)
             raw = model.blocks(y, p, None, x) if env_like else model.blocks(y, p, None)
             return y, {b: raw[b] - (0.0 if att.offset is None else att.offset[b][i + 1]) for b in blocks_of(att)}, model.track(y, p).reshape(-1)
-        return jax.vmap(one)(x, i, jax.random.split(k, starts.shape[0]))
+        return jax.vmap(one, (0, 0, 0, 0 if a is not None and a.ndim == 2 else None))(x, i, jax.random.split(k, i.shape[0]), a)
 
-    x, out = jax.tree.map(lambda s: s[starts], att.states), []
-    for t in range(steps):
-        key, k = jax.random.split(key)
-        x, f, tr = step(x, starts + t, k)
-        out.append(({b: np.asarray(v) for b, v in f.items()}, np.asarray(tr)))
-    return {b: np.stack([o[0][b] for o in out], 1) for b in out[0][0]}, np.stack([o[1] for o in out], 1)
+    def go(starts, steps: int, key, a=None):
+        starts, a = jnp.asarray(starts, jnp.int32), None if a is None else jnp.asarray(a, jnp.float32)
+        x, out = jax.tree.map(lambda s: s[starts], att.states), []
+        for t in range(steps):
+            key, k = jax.random.split(key)
+            x, f, tr = step(x, starts + t, k, a)
+            out.append(({b: np.asarray(v) for b, v in f.items()}, np.asarray(tr)))
+        return {b: np.stack([o[0][b] for o in out], 1) for b in out[0][0]}, np.stack([o[1] for o in out], 1)
+
+    return go
+
+
+def wander(model, p, att: Attractor, starts, steps: int, key, a=None):
+    """``wanderer`` for a single call."""
+    return wanderer(model, p, att)(starts, steps, key, a)
+
+
+def stays(att: Attractor, feats: dict, starts, skip: int = 0, ema_steps: int = 8) -> dict:
+    """Do free runs stay on the attractor? For the features of ``wander`` the reward of every region ``{block: [S]}`` in the mean
+    over the steps after the first ``skip``; a run that breaks gets nothing from then on. A few days of forecast do not tell: an
+    equation may win them and leave the attractor in the second week."""
+    run, out = running(feats, {b: np.asarray(att.ema[b])[np.asarray(starts)] for b in feats}, ema_steps), {}
+    for b, v in run.items():
+        x = jnp.asarray(np.clip(v[:, skip:].reshape(-1, v.shape[-1]), -1e30, 1e30), jnp.float32)
+        r = jax.lax.map(lambda q: A.region(att, b, q)[0], x, batch_size=512)  # noqa: B023
+        out[b] = np.nan_to_num(np.asarray(r)).reshape(v.shape[0], -1).mean(1)
+    return out
 
 
 def running(feats: dict, start: dict, ema_steps: int) -> dict:

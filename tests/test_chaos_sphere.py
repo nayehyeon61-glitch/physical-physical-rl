@@ -211,6 +211,11 @@ def test_what_stands_still_is_neither_born_nor_dies(earth):
     for q in WAVE:
         assert float(jnp.abs(getattr(today.renew(k, away(0.0), {"z": terms}, 0.1), q)).max()) < 1e-3 * float(jnp.abs(getattr(one, q)).max())
         np.testing.assert_allclose(float((getattr(eight, q) ** 2).sum() / (getattr(one, q) ** 2).sum()), 64.0**ops.hold, rtol=0.03)
+    # a death of its own is the forgetting of a renewal, whose strength is told by its root
+    dies, forgets = today.fade(away(1.0), [(0.64, 2.0)], 0.1), today.renew(k, away(1.0), {"z": terms}, 0.1, quiet=True)
+    for q in WAVE:
+        np.testing.assert_allclose(getattr(dies, q), getattr(forgets, q), rtol=0, atol=2e-3 * float(jnp.abs(getattr(forgets, q)).max()))  # exp(-r) - 1 in single precision
+        assert float(jnp.abs(getattr(today.fade(away(0.0), [(0.64, 2.0)], 0.1), q)).max()) == 0.0
 
 
 def test_an_eddy_takes_its_temperature_and_pressure_along(earth):

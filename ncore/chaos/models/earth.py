@@ -530,6 +530,14 @@ class GlobeOps:
         size = root(2.0 * h * R * sum(jax.nn.relu(c) ** 2 * l**p for c, p in terms) * share)
         return jax.tree.map(lambda v: size * v, self.rephased(key, x))
 
+    def fade(self, x, terms, h):
+        """Deaths without a birth: in the time ``h`` the travelling waves lose the share 1 - exp(-c R(t) (l / l_c)^p h) of their amplitude at
+        the total wavenumber l, in all layers and variables alike, with R(t) the turnover rate of the day. What stands still stays.
+        This is the part of a forecast's eddies that the air turns out not to have. For P + N(x) it is nothing up to l = 12 and grows
+        steeply above it, so it cannot be the half of a renewal whose births are needed at the larger scales too."""
+        rate = self.turn(x) * sum(jax.nn.relu(c) * (self.m.l_axis / self.k_c) ** p for c, p in terms)
+        return primitive_equations.State(**{k: self.m.eddies * jnp.expm1(-rate * h) * (getattr(x, k) - (0.0 if self.now is None else getattr(self.now, k))) for k in WAVE})
+
     def renew(self, key, x, ren, h, quiet=False):
         """Every eddy forgets a share of itself and a random one of the same size takes its place (``Earth.kick``)."""
         m, out = self.m, {}

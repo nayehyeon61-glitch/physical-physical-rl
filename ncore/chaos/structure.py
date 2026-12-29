@@ -64,9 +64,11 @@ def _random_edit(rng, s, n_terms, max_len):
 
 
 def search(score_fn, n_terms: int, key, rounds: int = 8, children: int = 32, parents: int = 6, explore: float = 0.3, train_steps: int = 150,
-           max_len: int = 6, names=None, log=print, begin=()):
+           max_len: int = 6, names=None, log=print, begin=(), again=None):
     """Returns the archive {structure (sorted tuple of term indices): Scored}, the flow and one line of numbers per round.
-    ``begin``: structures that are scored first (the closures that are already known, or what an earlier stage has found)."""
+    ``begin``: structures that are scored first (the closures that are already known, or what an earlier stage has found).
+    ``again(archive)``: new scores for some of the structures, asked for whenever the archive has grown and before the policy learns
+    from it: a second look, too dear for every structure, at those that seem to be the best."""
     flow = EditFlow(n_terms, max_len, key=key)
     rng = np.random.default_rng(int(jax.random.randint(key, (), 0, 2**31 - 1)))
     name = lambda s: "{" + ", ".join(names[i] if names else str(i) for i in s) + "}"  # noqa: E731
@@ -84,6 +86,8 @@ def search(score_fn, n_terms: int, key, rounds: int = 8, children: int = 32, par
     for i in range(0, len(first), children):
         some = first[i:i + children]
         archive.update({s: v for s, v in evaluate(some + [()] * (children - len(some)), k).items() if s in first})
+    if again is not None:
+        archive.update(again(archive))
     history = []
     for r in range(rounds):
         key, k0, k1, k2 = jax.random.split(key, 4)
@@ -102,6 +106,8 @@ def search(score_fn, n_terms: int, key, rounds: int = 8, children: int = 32, par
         if new:
             pad = new + [()] * (children - len(new))  # a fixed batch, so that the scorer is compiled once
             archive.update({s: v for s, v in evaluate(pad, k1).items() if s in new})
+            if again is not None:
+                archive.update(again(archive))
         better = [archive[c].score > archive[p].score for p, c in zip(ps, kids)]
         for p, c, b in zip(ps, kids, better):
             if b:

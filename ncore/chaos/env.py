@@ -89,6 +89,12 @@ class EnvConfig(NamedTuple):
 DENSITY = dict(tube=1.0)
 
 
+def on_attractor(r: dict, cfg: EnvConfig = EnvConfig()):
+    """The reward of a step from which nothing of the start can be followed any more: that of the attractor's regions ``r`` alone."""
+    energy = [r[b] for b in ENERGY_PARTS if b in r]
+    return cfg.w_energy * sum(energy) / len(energy) + cfg.w_geometry * r["geometry"] + cfg.w_time * 0.5 * (r["wave"] + r["entropy"])
+
+
 class EnvState(NamedTuple):
     x: Any
     t: jnp.ndarray
