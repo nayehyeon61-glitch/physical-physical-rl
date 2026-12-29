@@ -1,0 +1,31 @@
+    20s errors of one step read by every term
+    32s the density of 48 starts, 12 members, 12 steps
+   260s 16 free runs of 150 steps
+   262s the generated attractor beside the truth's: offset of the means in spreads {'energy': [0.05999999865889549, 0.009999999776482582, 0.07000000029802322, -0.0, 0.07999999821186066, 0.10000000149011612], 'entropy': [0.2800000011920929, 0.12999999523162842, 0.019999999552965164], 'geometry': [0.0, 0.12999999523162842, 0.03999999910593033, 0.07000000029802322], 'scale': [0.09000000357627869, -0.05000000074505806, 0.3100000023841858, 0.5899999737739563, 0.009999999776482582, 0.029999999329447746, 0.009999999776482582, -0.019999999552965164], 'wave': [0.05000000074505806, 0.019999999552965164, 0.019999999552965164, 0.05000000074505806, 0.05000000074505806, 0.029999999329447746]}
+   486s round 1: best {hyper.one} score 10.29 (return 10.32); 21 structures scored; children better than their parent: flow nan, random edits 0.25
+   579s round 2: best {hyper.one, fric[e], kick.strain} score 10.66 (return 10.75); 37 structures scored; children better than their parent: flow 0.64, random edits 0.20
+   662s round 3: best {hyper.one, fric[e], kick.strain} score 10.66 (return 10.75); 53 structures scored; children better than their parent: flow 0.50, random edits 0.25
+   735s round 4: best {hyper.one, kick.strain} score 10.68 (return 10.74); 69 structures scored; children better than their parent: flow 0.50, random edits 0.00
+   822s round 5: best {hyper.one, kick.strain} score 10.68 (return 10.74); 85 structures scored; children better than their parent: flow 0.50, random edits 0.00
+   903s round 6: best {hyper.one, kick.one, kick.strain} score 10.68 (return 10.77); 101 structures scored; children better than their parent: flow 0.75, random edits 0.25
+   903s best structures: 
+        10.681 (return 10.771)  ['hyper.one', 'kick.one', 'kick.strain'] 
+        10.680 (return 10.740)  ['hyper.one', 'kick.strain'] 
+        10.660 (return 10.750)  ['hyper.one', 'fric[e]', 'kick.strain'] 
+        10.652 (return 10.742)  ['hyper.one', 'fric[s]', 'kick.strain'] 
+        10.652 (return 10.742)  ['hyper.one', 'adv[sf]', 'kick.strain'] 
+        10.651 (return 10.771)  ['hyper.one', 'renew.4', 'kick.one', 'kick.strain'] 
+        10.650 (return 10.740)  ['hyper.one', 'renew.4', 'kick.strain'] 
+        10.650 (return 10.740)  ['visc.one', 'hyper.one', 'kick.strain']
+   953s   tune 0: at the mean 10.725 best 10.761 factors [0.95 1.24 1.19]
+   982s   tune 1: at the mean 10.673 best 10.696 factors [0.8  1.29 1.32]
+  1042s   tune 2: at the mean 10.587 best 10.602 factors [0.87 1.24 1.34]
+  1079s   tune 0: at the mean 10.590 best 10.607 factors [0.9 1. ]
+  1121s   tune 1: at the mean 10.440 best 10.498 factors [0.82 1.1 ]
+  1177s   tune 2: at the mean 10.510 best 10.544 factors [0.81 1.02]
+  1234s the equation: {'hyper.one': 0.0188, 'kick.one': 0.5498, 'kick.strain': 0.0025}
+  1234s dx/dt = P(x) − 0.0188 ∇²(Δ⁴/π² S ∇²ζ) + 0.55 ∇·(Δ²/12 S |∇ζ| ξ)/√S + 0.00251 ∇·(Δ²/12 |S| |∇ζ| ξ)/√S
+  1290s   epsilon(t) by interval 0: return 10.693 best 10.699 factors [1.08 1.04 0.98 1.03]
+  1349s   epsilon(t) by interval 1: return 10.571 best 10.579 factors [1.   1.09 0.97 0.98]
+  1412s   epsilon(t) by interval 2: return 10.764 best 10.780 factors [1.   1.03 0.93 0.98]
+  1473s   epsilon(t) by interval 3: return 10.456 best 10.456 factors [1.   1.03 0.93 0.94]

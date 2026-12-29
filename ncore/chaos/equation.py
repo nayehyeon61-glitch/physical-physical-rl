@@ -25,6 +25,12 @@ Parts of the flow: a all of it, s slow, f fast, m the zonal mean, e the eddies. 
 fast eddies (mixing length). The deterministic terms are linear in their coefficients, so a structure's first strengths
 come from a regression on one-step errors (``Fit``); which structure is right is for the reward of many steps to say.
 
+The strength of the random terms need not be a constant. Read along the truth's own path (scripts/chaos/epsilon.py) it sways about
+its mean as a random process with a short memory. That is what the dissipation of a turbulent flow does, and the standard
+model of it is a log-normal one: its logarithm is an Ornstein-Uhlenbeck process (Pope & Chen 1990). So the terms C have
+
+    epsilon(t) = epsilon exp(sigma eta - sigma^2),   d eta = -eta dt / T + sqrt(2 / T) dW          (``sway`` = (sigma, T))
+
 ``WithEquation`` puts the terms under a model. Its state is the pair (x, s); to the environment (``ncore.chaos.env``) it is a model
 whose correction terms are the vocabulary and whose action is the vector of coefficients.
 """
@@ -84,6 +90,7 @@ def vocabulary(of=("z",), second: bool = True) -> tuple:
 class Pair(NamedTuple):
     x: Any
     slow: Any
+    sway: Any = None  # [fields] where the strength of the chaos terms stands in its own random walk (``WithEquation.sway``)
 
 
 class WithEquation:
@@ -103,15 +110,18 @@ class WithEquation:
     stochastic = True
     quiet = False  # True: the renewal forgets but puts nothing in the place (``Fit`` asks what the forgetting alone does)
 
-    def __init__(self, model, ops, terms, tau: float, every: int):
+    def __init__(self, model, ops, terms, tau: float, every: int, sway=None):
         """``tau``: the memory of the slow flow, in the model's time; ``every``: how many of the model's own time steps the
-        terms are held for."""
+        terms are held for. ``sway`` = (sigma, T): the strength of the random terms sways, sigma the spread of its logarithm
+        (one number, or one for every field) and T its memory in the model's time. Its mean square stays what it was."""
         self.model, self.ops, self.terms, self.tau, self.every = model, ops, tuple(terms), float(tau), int(every)
         self.term_names, self.n_terms = tuple(t.name for t in self.terms), len(self.terms)
         self.term_scale = np.ones(self.n_terms, np.float32)
         self.random = np.array([t.random for t in self.terms])
         self.needs_prev = getattr(model, "needs_prev", False)
         self.fields = tuple(dict.fromkeys(t.of for t in self.terms))
+        self.sway = None if sway is None else (jnp.broadcast_to(jnp.asarray(sway[0], jnp.float32), (len(self.fields),)), float(sway[1]))
+        self.field_of = np.array([self.fields.index(t.of) for t in self.terms])
         self.h, self.n_eq = model.dt * self.every, model.substeps // self.every
         assert self.n_eq * self.every == model.substeps, "``every`` must divide the model's time steps"
 
@@ -126,7 +136,8 @@ class WithEquation:
         return self.model.flat(s.x)
 
     def perturb(self, key, s, size):
-        return s._replace(x=self.model.perturb(key, s.x, size))
+        s = s._replace(x=self.model.perturb(key, s.x, size))
+        return s if self.sway is None else s._replace(sway=jax.random.normal(jax.random.fold_in(key, 10**7), (len(self.fields),)))
 
     def pairs(self, states, step_time: float, past: int = 0):
         """The states of a bank (consecutive, ``step_time`` apart) with their slow parts."""
@@ -195,10 +206,15 @@ class WithEquation:
         keys = jax.random.split(jax.random.key(0) if key is None else key, self.n_eq)
 
         def one(s, k):
-            x, slow = s
-            dx = self.change(x, slow, c, None if key is None else k)
+            x, slow, eta = s
+            ck = c
+            if self.sway is not None and eta is not None and key is not None:
+                (sigma, T), keep = self.sway, float(np.exp(-self.h / self.sway[1]))
+                eta = keep * eta + np.sqrt(1.0 - keep**2) * jax.random.normal(jax.random.fold_in(k, 10**7), eta.shape)
+                ck = jnp.where(jnp.asarray(self.random), c * jnp.exp(sigma * eta - sigma**2)[self.field_of], c)
+            dx = self.change(x, slow, ck, None if key is None else k)
             x = self.ops.advance(jax.tree.map(jnp.add, x, dx), p)
-            return Pair(x, jax.tree.map(lambda u, v: forget * u + (1.0 - forget) * v, slow, x)), None
+            return Pair(x, jax.tree.map(lambda u, v: forget * u + (1.0 - forget) * v, slow, x), eta), None
 
         s = jax.lax.scan(one, Pair(*s), keys)[0]
         return s._replace(x=self.ops.finish(s.x, p)) if hasattr(self.ops, "finish") else s

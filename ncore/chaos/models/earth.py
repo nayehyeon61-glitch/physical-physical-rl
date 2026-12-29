@@ -80,6 +80,7 @@ class Earth(Corrected, Sphere):
     stochastic = True  # ``step`` takes a key
     alike = True  # the bank's days are read as the model's states are; False: with the analysed omega (the first runs)
     given = None  # a ``Residual`` whose season's part belongs to the given equations (``GlobeOps.finish``)
+    physics = False  # and with it the part that the state foretells: the given equations are then P(x) + N(x), as NeuralGCM's are
 
     def __init__(self, level, lat, zs, grid: str = "T21", layers: int = 8, dt_minutes: float = 30.0, step_hours: float = 24.0, by_scale: bool = True):
         """``level`` (Pa, top first), ``lat`` (radians, south first), ``zs`` ``[lon, lat]`` (the surface's geopotential,
@@ -407,9 +408,15 @@ class GlobeOps:
 
     def finish(self, x, p):
         """What the given equations miss in the same way every year (heating, water, the mountains the grid does not have): the
-        season's part of the learnt errors (``residual``). It is no effect of chaos, so it is given and not looked for."""
-        r = self.m.given
-        return x if r is None else jax.tree.map(jnp.add, x, self.m.unflat(harmonics(p.context) @ r.season))
+        season's part of the learnt errors (``residual``). It is no effect of chaos, so it is given and not looked for. With
+        ``Earth.physics`` also what the state of the air foretells of the errors, column by column: a small learnt physics N(x)
+        beside the primitive equations, so that what is left to the equation of the chaos is nearer to chaos."""
+        m, r = self.m, self.m.given
+        if r is None:
+            return x
+        if m.physics:
+            return jax.tree.map(jnp.add, x, m.unflat(r.increment(m.flat(x), p.context, model=m)))
+        return jax.tree.map(jnp.add, x, m.unflat(harmonics(p.context) @ r.season))
 
 
 def series(model: Earth, data: dict, batch: int = 32):

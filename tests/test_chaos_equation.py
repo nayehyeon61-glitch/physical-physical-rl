@@ -129,3 +129,17 @@ def test_the_reward_of_an_interval_asks_for_the_rate_of_dying_and_being_born(box
     assert change(own)[:3].mean() > change(none)[:3].mean() + 0.1
     # what changes in the second interval alone is seen in the second interval alone
     assert np.allclose(change(late)[:3], change(none)[:3], atol=1e-5) and not np.allclose(change(late)[3:], change(none)[3:], atol=1e-3)
+
+
+def test_the_strength_of_the_chaos_term_sways_about_its_constant(box):
+    m, eq, states = box
+    sway, n = Q.WithEquation(m, BoxOps(m, 3), eq.terms, tau=2.0, every=3, sway=(0.4, 1.0)), 512
+    s0, c, k0, k1 = Q.Pair(states[7], states[7]), law(eq, kick_one=0.5), *(jax.random.split(jax.random.key(i), n) for i in (3, 4))
+    first = jax.vmap(lambda k: sway.perturb(k, s0, 0.0))(k0)
+    after = jax.vmap(lambda s, k: sway.step(s, P, c, k))(first, k1)
+    a, b = np.asarray(first.sway)[:, 0], np.asarray(after.sway)[:, 0]
+    assert abs(b.std() - 1.0) < 0.1 and abs(np.corrcoef(a, b)[0, 1] - np.exp(-0.25)) < 0.06  # its spread and its memory
+    y, const = (np.asarray(jax.vmap(m.flat)(v)) * m.weight for v in (after.x, jax.vmap(lambda k: eq.step(s0, P, c, k).x)(k1)))
+    off, same = (((v - v.mean(0)) ** 2).sum(1) for v in (y, const))
+    assert abs(off.mean() / same.mean() - 1.0) < 0.15  # as much energy as before in the mean
+    assert off.std() > 2.0 * same.std()  # and now more, now less

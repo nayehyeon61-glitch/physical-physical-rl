@@ -78,6 +78,23 @@ class Problem:
         return run
 
 
+def path(fit, n_terms, max_len, least=1e-3):
+    """The equations that the errors of one step ask for, term by term: always the term that makes the next steps of the truth
+    most likely (``Fit.score``). It costs no run of the model, so the search begins at these and not from chance: what a
+    policy with a few dozen trials among 2^26 structures does not happen to try, it cannot find."""
+    out, s, best = [], (), -np.inf
+    while len(s) < max_len:
+        new = {k: tuple(sorted(s + (k,))) for k in range(n_terms) if k not in s}
+        like = {k: fit.score(fit.strengths(v)) for k, v in new.items()}
+        like = {k: v for k, v in like.items() if np.isfinite(v)}
+        k = max(like, key=like.get)
+        if s and like[k] < best + least:
+            break
+        s, best = new[k], like[k]
+        out.append((s, best))
+    return out
+
+
 def tune(run, fit_c, learn, rng, a, seed, say=None):
     """The cross-entropy method over the strengths of one structure, begun at its fit: every strength times exp(x)."""
     on = np.nonzero(fit_c)[0]
@@ -207,11 +224,17 @@ def box(a, say):
         fit.save(kept)
     say("errors of one step read by every term")
     starts = np.unique(np.linspace(2, cut - a.horizon - 2, a.starts).astype(int))
-    dens = generate.density(gen, p, truth, starts, a.draws, a.horizon, jax.random.key(2))
-    say(f"the density of {len(starts)} starts, {a.draws} members, {a.horizon} steps")
     far = np.linspace(2, cut - a.wander - 2, a.wanderers).astype(int)
-    feats, tracks = generate.wander(gen, p, truth, far, a.wander, jax.random.key(3))
-    say(f"{a.wanderers} free runs of {a.wander} steps")
+    made = pathlib.Path(a.out) / f"attractor_{a.starts}x{a.draws}x{a.horizon}_{a.wanderers}x{a.wander}.npz"
+    if made.exists():  # generated once, read afterwards
+        d = np.load(made)
+        dens = generate.Density(*(jnp.asarray(d[k]) for k in generate.Density._fields))
+        feats = {k[2:]: d[k] for k in d.files if k.startswith("f_")}
+    else:
+        dens = generate.density(gen, p, truth, starts, a.draws, a.horizon, jax.random.key(2))
+        feats, _ = generate.wander(gen, p, truth, far, a.wander, jax.random.key(3))
+        np.savez(made, **{k: np.asarray(v) for k, v in dens._asdict().items()}, **{"f_" + k: np.asarray(v) for k, v in feats.items()})
+    say(f"the density of {len(starts)} starts, {a.draws} members, {a.horizon} steps; {a.wanderers} free runs of {a.wander} steps")
     states = jax.tree.map(lambda v: v[::a.stride], pairs)
     truth = truth._replace(states=states)
     att = generate.generated(truth, dens, feats, far, skip=20)
@@ -238,7 +261,7 @@ def globe(a, say):
     gen, p, truth = t.model, t.p_model, A.sized(t.attractor)
     import copy
     core = copy.copy(gen)
-    core.residual, core.given = None, gen.residual
+    core.residual, core.given, core.physics = None, gen.residual, a.given == "physics"
     n = len(truth.track)
     cut = int(a.share * n)
     say(f"ERA5: {n} days, {cut} of them to learn from")
@@ -325,6 +348,7 @@ def main():
     ap.add_argument("--march", type=int, default=4, help="generations for epsilon(t), the factor of the chaos terms in every interval")
     ap.add_argument("--structure", nargs="*", help="no search: these equations are the finalists (terms joined by +)")
     ap.add_argument("--begin", nargs="*", default=[], help="equations that are scored before the search, beside the known ones")
+    ap.add_argument("--path", action="store_true", help="begin the search also at the equations that the errors of one step ask for, term by term")
     ap.add_argument("--compare", action="store_true", help="learn epsilon(t) also by the return of the whole episode, to see what the intervals are worth")
     ap.add_argument("--test-starts", type=int, default=48)
     ap.add_argument("--batch", type=int, default=32)
@@ -332,6 +356,8 @@ def main():
     ap.add_argument("--data", help="globe: ERA5 (scripts/chaos/era5_fetch.py)")
     ap.add_argument("--wandered", help="globe: the free runs of the flow matching model")
     ap.add_argument("--stage1", help="globe: equation.json of the box, where the search begins")
+    ap.add_argument("--given", choices=("season", "physics"), default="season", help="globe: what stands beside the primitive equations: the errors that come back every year, or also "
+                    "the part of the errors that the state of the air foretells (P + N, as in NeuralGCM)")
     ap.add_argument("--pairs", type=int, default=112, help="globe: days whose error is read by every term")
     ap.add_argument("--stop-after-fit", action="store_true")
     ap.add_argument("--only-test", nargs="*", help="no search: test the known equations and these (terms joined by +)")
@@ -374,6 +400,10 @@ def main():
         return ret - a.penalty * np.array([len(s) for s in structs]), ret, parts, c
 
     begin = [tuple(sorted(index[x] for x in v)) for v in list(known.values()) + [q.split("+") for q in a.begin] if v]
+    if a.path:
+        steps = path(pb.fit, eq.n_terms, a.max_terms)
+        say("asked for by the errors of one step:", *[f"\n        {[short[i] for i in s]} likelihood {v:.3f}" for s, v in steps])
+        begin += [s for s, _ in steps if s not in begin]
     if a.structure:
         asked = [tuple(sorted(index[x] for x in q.split("+"))) for q in a.structure]
         begin = sorted(set(begin + asked))
