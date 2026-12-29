@@ -10,7 +10,8 @@ Writes ``log.jsonl`` (one line per generation), ``policy.npz`` and ``result.json
 episodes of the model without a correction, with the exact repair (known in a twin experiment) and with the policy.
 Where the truth is the reanalysis there is no exact repair; the policy is trained on episodes that start in the first
 part of the years and tested on the last part (``--holdout``), and its mean action is given for the two halves of the
-year.
+year. ``--generated 2048`` trains with a generated attractor as the reward's region and also reports the result
+judged with the truth's own cloud.
 """
 import argparse
 import json
@@ -59,6 +60,8 @@ def main():
     ap.add_argument("--tolerance-gens", type=int, default=0, help="generations over which the tolerance falls to 1")
     ap.add_argument("--data", default="", help="the directory of the reanalysis (task earth)")
     ap.add_argument("--holdout", type=float, default=0.2, help="with a reanalysis: the last share of the days, kept for the test")
+    ap.add_argument("--generated", type=int, default=0, help="> 0: the reward's region is this many samples of a generative model "
+                    "(flow matching) of the attractor in place of the truth's own cloud")
     a = ap.parse_args()
     out = pathlib.Path(a.out or f"runs/chaos/{a.task}")
     out.mkdir(parents=True, exist_ok=True)
@@ -66,6 +69,11 @@ def main():
     t0 = time.time()
     att = task.attractor if task.attractor is not None else A.build(task.model, task.p_true, jax.random.key(a.seed), horizon=task.horizon, **task.bank)
     print(f"attractor of the truth: {att.track.shape[0]} states in {time.time() - t0:.0f}s; predictable share at the last lead {float(A.weight(att)[-1]):.2f}", flush=True)
+    truth = att
+    if a.generated:
+        from ncore.chaos import flow
+        att, _, report = flow.generated_attractor(att, jax.random.key(a.seed + 1), n=a.generated)
+        print("generated attractor:", {k: round(float(v), 4) for k, v in report.items() if np.ndim(v) == 0}, flush=True)
     split = (1.0 - a.holdout) if task.attractor is not None else None  # data: learn on the first years, test on the last
     cfg = EnvConfig(horizon=task.horizon, **(task.env or {}))
     env = CorrectionEnv(task.model, task.p_model, cfg if split is None else cfg._replace(last=split), task.terms)
@@ -87,6 +95,9 @@ def main():
         log.write(json.dumps({k: (v.tolist() if isinstance(v, np.ndarray) else v) for k, v in h.items()}) + "\n")
         log.flush()
     result["policy"] = evaluate(test, att, agent.policy, agent.state.mu, keys)
+    if a.generated:  # the same episodes judged with the truth's own cloud
+        result["no_correction_truth_cloud"] = evaluate(test, truth, const, 0.0 * exact, keys)
+        result["policy_truth_cloud"] = evaluate(test, truth, agent.policy, agent.state.mu, keys)
     result["seconds"] = time.time() - t0
     result["env_steps"] = agent.steps_per_gen * a.generations
     agent.save(out / "policy.npz")
