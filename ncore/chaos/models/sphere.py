@@ -55,6 +55,8 @@ class _Forcing(time_integration.ExplicitODE):
 
 
 class Sphere:
+    TERMS = TERMS
+
     def __init__(self, grid: str = "T21", layers: int = 8, dt_minutes: float = 30.0, step_hours: float = 24.0, sigma_b: float = 0.7):
         units = scales.units
         self.coords = c = coordinate_systems.CoordinateSystem(getattr(spherical_harmonic.Grid, grid)(), sigma_coordinates.SigmaCoordinates.equidistant(layers))
@@ -80,8 +82,8 @@ class Sphere:
         self.fgrid = Grid(*hz.nodal_shape)  # only for the zonal Fourier helpers of ``plane`` (longitude is the next-to-last axis)
         m_mesh, l_mesh = hz.modal_mesh
         self.large = ((np.asarray(l_mesh) >= 1) & (np.asarray(l_mesh) <= 6)).astype(np.float32)
-        self.term_names, self.n_terms = tuple(t[0] for t in TERMS), len(TERMS)
-        self.term_scale = np.array([t[1] for t in TERMS], np.float32)
+        self.term_names, self.n_terms = tuple(t[0] for t in self.TERMS), len(self.TERMS)
+        self.term_scale = np.array([t[1] for t in self.TERMS], np.float32)
 
     # ---- the forcing: Held & Suarez' with the parameters ``p`` and the correction ``a``
     def _nodal(self, state):
@@ -139,15 +141,19 @@ class Sphere:
             log_surface_pressure=x.log_surface_pressure)
 
     # ---- the reward's physics
+    def _omega(self, aux):
+        """omega / p_s on the layers (per unit of the model's time), from the continuity equation."""
+        sdot = jnp.pad(aux.sigma_dot_full, ((1, 1), (0, 0), (0, 0)))  # d(sigma)/dt at all layer boundaries, 0 at top and ground
+        conv = aux.divergence + aux.u_dot_grad_log_sp
+        dlnps = -(conv * self.dsig[:, None, None]).sum(0)
+        return self.sigma[:, None, None] * (dlnps + aux.u_dot_grad_log_sp) + 0.5 * (sdot[1:] + sdot[:-1])
+
     def fields(self, x, p: SphereParams, a=None):
         """Nodal fields in SI units ``[layer, lon, lat]``: u, v (m/s), T (K), w = omega / p_s (1/s), Q (K/s), Fu, Fv
         (m/s^2), psi and its tendency dpsi (m/s and m/s^2, times the radius)."""
         aux, u, v, T, ps = self._nodal(x)
         _, (Fu, Fv, Q) = self.forcing(x, p, a)
-        sdot = jnp.pad(aux.sigma_dot_full, ((1, 1), (0, 0), (0, 0)))  # d(sigma)/dt at all layer boundaries, 0 at top and ground
-        conv = aux.divergence + aux.u_dot_grad_log_sp
-        dlnps = -(conv * self.dsig[:, None, None]).sum(0)
-        w = self.sigma[:, None, None] * (dlnps + aux.u_dot_grad_log_sp) + 0.5 * (sdot[1:] + sdot[:-1])
+        w = self._omega(aux)
         eq = self._equation(p, a)
         dvor = eq.explicit_terms(x).vorticity + eq.implicit_terms(x).vorticity
         sec = self.day / 86400.0  # nondimensional time units per second

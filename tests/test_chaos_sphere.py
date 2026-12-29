@@ -1,0 +1,110 @@
+"""Stage 2: Dinosaur's core as a model with a correction, with Held & Suarez' truth and started from a reanalysis (a
+synthetic one here: no network). A few model days at T21, about two minutes on a CPU."""
+import datetime as dt
+
+import numpy as np
+import pytest
+
+jax = pytest.importorskip("jax")
+pytest.importorskip("dinosaur")
+import jax.numpy as jnp  # noqa: E402
+
+from ncore.chaos.env import CorrectionEnv, EnvConfig  # noqa: E402
+from ncore.chaos.models import sphere as S  # noqa: E402
+from ncore.chaos.models.earth import Earth, bank  # noqa: E402
+
+LEVEL = np.array([50, 100, 150, 200, 250, 300, 400, 500, 600, 700, 850, 925, 1000.0]) * 100.0
+LAT = np.radians(-90.0 + 180.0 / 32 * (np.arange(32) + 0.5))
+LON = 2.0 * np.pi * np.arange(64) / 64
+ZS = 9.80665 * 2500.0 * np.exp(-((LON[:, None] - 1.6) ** 2 + (LAT[None, :] - 0.7) ** 2) / 0.08)  # one mountain
+
+
+def day(d: float, m: int = 4, c: float = 0.15) -> dict:
+    """A day of a made-up reanalysis: jets, a temperature that falls to the poles and with height, and a wave of zonal
+    wavenumber ``m`` in middle latitudes that moves east by ``c`` radians a day."""
+    lam = LON[:, None] - c * d
+    env = np.exp(-(((np.abs(LAT) - np.radians(45.0)) / np.radians(15.0)) ** 2))
+    prof = np.sin(np.pi * np.clip((1.0e5 - LEVEL) / 9.5e4, 0.0, 1.0))[:, None, None]
+    T0 = np.maximum(288.0 * (LEVEL / 1.0e5) ** 0.19, 215.0)[:, None, None]
+    T = T0 - 25.0 * np.sin(LAT) ** 2 * (LEVEL[:, None, None] / 1.0e5) + 3.0 * np.cos(m * lam + 0.5) * env * prof
+    u = 25.0 * np.sin(2.0 * LAT) ** 2 * prof + 4.0 * np.cos(m * lam) * env * prof
+    v = 6.0 * np.cos(m * lam) * env * prof
+    w = -0.05 * np.cos(m * lam + 0.5) * env * prof
+    ps = 1.0e5 * np.exp(-ZS / (287.0 * 280.0))
+    return {k: x.astype(np.float32) for k, x in dict(u=u, v=v, T=T, w=w, ps=ps).items()}
+
+
+def test_a_correction_repairs_the_wrong_sphere():
+    """The twin experiment of stage 2: the correction terms act on the same processes as the wrong parameters, so the
+    repaired model makes the truth's step; and the model has the reward's four vectors."""
+    task = S.make_task(bank=8)
+    m = task.model
+    x = jax.jit(lambda x: jax.lax.scan(lambda u, _: (m.step(u, task.p_true, None), None), x, None, length=2)[0])(m.rest(jax.random.key(0), task.p_true))
+    exact = jnp.asarray([task.exact.get(t, 0.0) for t in task.terms], jnp.float32)
+    one = jax.jit(lambda x, p, a: m.step(x, p, a))
+    truth, wrong, repaired = one(x, task.p_true, 0.0 * exact), one(x, task.p_model, 0.0 * exact), one(x, task.p_model, exact)
+    err = lambda y: float(jnp.abs(m.track(y, None) - m.track(truth, None)).max())  # noqa: E731
+    assert err(repaired) < 1e-3 * err(wrong) + 1e-6 and err(wrong) > 0
+    b = jax.jit(lambda x: m.blocks(x, task.p_true, None))(truth)
+    assert [int(b[k].shape[0]) for k in ("energy", "geometry", "wave", "entropy")] == [10, 13, 6, 3]
+    assert all(bool(jnp.isfinite(v).all()) for v in b.values())
+    # friction on the zonal mean alone does not touch the eddies' force
+    _, (fu0, _, q0) = m.forcing(x, task.p_true, None)
+    _, (fu1, _, q1) = m.forcing(x, task.p_true, jnp.asarray([0.0, 1.0, 0.0, 0.0, 0.0]))
+    d = np.asarray(fu1 - fu0)
+    assert np.abs(d - d.mean(-2, keepdims=True)).max() < 1e-6 * max(np.abs(d).max(), 1e-12) + 1e-12 and np.allclose(q0, q1)
+
+
+@pytest.fixture(scope="module")
+def earth():
+    m = Earth(LEVEL, LAT, ZS)
+    n = 48
+    data = {k: np.stack([day(d)[k] for d in range(n)]) for k in ("u", "v", "T", "w", "ps")}
+    att, rep = bank(m, data, dt.date(2001, 1, 1), horizon=6, ema_steps=4, gap=10, season=400, pairs=20)
+    return m, att, rep
+
+
+def test_the_reanalysis_and_the_model_are_read_alike(earth):
+    """A day of the data made into the model's state and read back is the data on the reading grid (but for the
+    vertical velocity, which the model takes from its own continuity equation)."""
+    m, att, rep = earth
+    assert m.h.max() < ZS.max() / 9.80665 and m.h.max() > 300.0  # the mountain the truncation leaves
+    f = {k: jnp.asarray(v) for k, v in day(3.0).items()}
+    data, model = m.common(f), m.read(m.from_data(f))
+    inner = slice(3, -3)  # the two rows next to the poles carry the truncation of u / cos(lat)
+    assert float(jnp.abs(data["T"] - model["T"]).max()) < 0.05 and float(jnp.abs(data["ps"] - model["ps"]).max()) < 5.0
+    for k in ("u", "v"):
+        assert float(jnp.abs(data[k] - model[k])[..., inner].max()) < 0.5
+    assert data["w"].shape == model["w"].shape == (8, 64, 32)
+    # the bank: the model's states of the days, the data's features and maps
+    n = 47
+    assert att.track.shape == (n, 2 * 64 * 32) and att.context.shape == (n, 2) and att.states.vorticity.shape[0] == n
+    assert all(att.offset[b].shape == att.ema[b].shape for b in att.ema) and np.all(rep["track_sd"] > 0)
+    x = jax.tree.map(lambda s: s[5], att.states)
+    assert float(jnp.sqrt(((m.track(x) - att.track[5]) ** 2).mean())) < 0.05 * float(att.e_inf)  # a state of the bank is on its own track
+    # the wave moves east by 0.15 radians a day: the data's phase speed of wavenumber 4
+    assert float(np.median(rep["features"]["wave"][:, 3])) == pytest.approx(0.15, rel=0.1)
+    y = m.perturb(jax.random.key(0), x, 0.3)
+    assert float(jnp.sqrt(((m.track(y) - m.track(x)) ** 2).mean())) == pytest.approx(0.3, rel=1e-2)
+
+
+def test_condensation_heats_only_rising_air(earth):
+    m, att, _ = earth
+    x = jax.tree.map(lambda s: s[5], att.states)
+    p = S.SphereParams()
+    a = jnp.zeros(m.n_terms).at[m.term_names.index("moist")].set(1.0)
+    _, (_, _, q0) = m.forcing(x, p, None)
+    _, (_, _, q1) = m.forcing(x, p, a)
+    d = np.asarray(q1 - q0)
+    rising = np.asarray(m._omega(m._nodal(x)[0])) < 0
+    assert d.min() >= 0.0 and d.max() > 0 and np.all(d[~rising] == 0.0) and np.all(d[:2] == 0.0)  # and not above the troposphere
+
+
+def test_an_episode_against_the_data(earth):
+    m, att, _ = earth
+    env = CorrectionEnv(m, S.SphereParams(), EnvConfig(horizon=3, clip=5.0, ema_steps=4), m.term_names)
+    assert env.obs_dim(att) == 10 + 13 + 6 + 3 + 1 + 2
+    tr, info, ret = jax.jit(lambda k: env.rollout(lambda p, o: p, jnp.zeros(env.act_dim), k, att, 7))(jax.random.key(0))
+    assert tr["obs"].shape == (3, env.obs_dim(att)) and bool(jnp.isfinite(tr["obs"]).all()) and bool(jnp.isfinite(tr["rew"]).all())
+    assert 0.0 <= float(ret) <= 3.0 and bool(info["alive"].all())
+    assert np.allclose(np.asarray(tr["obs"][:, -2:]), np.asarray(att.context[7:10]), atol=1e-6)  # the policy is told the time of the year

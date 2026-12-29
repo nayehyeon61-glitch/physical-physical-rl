@@ -1,0 +1,186 @@
+"""Stage 2 with the reanalysis as the truth: Dinosaur's primitive equations (the dynamical core of NeuralGCM) over the
+real mountains, started from ERA5 and judged against ERA5 itself.
+
+Nothing of the truth is a model here. The bank of the environment is the reanalysis: an episode starts from an analysed
+state, the trajectory to follow for the predictable days is the analysed one, and the region of the reward is the
+attractor of the analysed states (``era5.attractor_from``). Only the thing that is corrected is a model: the dry core
+with Held & Suarez' forcing in the place of the real physics, which knows no seasons, no water and no unresolved
+mountains. The correction terms are the ones of ``models.sphere`` and two more,
+
+    season     the sun's place in the year: the radiative equilibrium is colder in one hemisphere (> 0: the north)
+    moist      the heat of condensation: rising air in the troposphere is heated by a share of its adiabatic cooling
+               (a smaller effective static stability where the air rises), the source of eddy available potential
+               energy that a dry core does not have
+    drag.oro   the drag of the mountains the grid does not resolve: friction in the lower layers, with their height
+
+The model's state and the reanalysis are read in the same way (``read``, ``common``): on the model's rows, on its
+layers and from there on pressure levels over a surface at 1000 hPa, with the model's truncation, and with the same
+physics (``era5.Globe``). The one difference is the vertical velocity: the analysed omega for the data, the continuity
+equation for the model.
+"""
+from __future__ import annotations
+
+import datetime as dt
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+from dinosaur import filtering, primitive_equations, scales, spherical_harmonic, vertical_interpolation
+
+from ncore.chaos import era5
+from ncore.chaos.era5 import GRAVITY, R_DRY, Globe
+from ncore.chaos.models.sphere import Sphere, SphereParams
+from ncore.chaos.spectral import Grid
+
+# name, scale of a unit action: K, K, share of the cooling of rising air, 1/day, 1/day, 1/day per km of mountain, share
+# of the thermal relaxation rate
+TERMS = (("heat", 10.0), ("season", 10.0), ("moist", 0.5), ("drag.m", 0.5), ("drag.e", 0.5), ("drag.oro", 1.0), ("therm.m", 0.5), ("therm.e", 0.5))
+
+
+class Earth(Sphere):
+    TERMS = TERMS
+    needs_prev = True
+
+    def __init__(self, level, lat, zs, grid: str = "T21", layers: int = 8, dt_minutes: float = 30.0, step_hours: float = 24.0):
+        """``level`` (Pa, top first), ``lat`` (radians, south first), ``zs`` ``[lon, lat]`` (the surface's geopotential,
+        m^2/s^2): the levels, rows and orography of the reanalysis. Its longitudes must be the model's."""
+        super().__init__(grid, layers, dt_minutes, step_hours)
+        hz = self.coords.horizontal
+        metre = float(self.specs.nondimensionalize(1.0 * scales.units.meter))
+        self.Pa, self.step_days = self.p0 / 1.0e5, step_hours / 24.0
+        self.level = np.asarray(level, np.float64)
+        self.L = np.stack([np.interp(self.lat, np.asarray(lat), row) for row in np.eye(len(lat))]).astype(np.float32)  # x @ L: the data's rows -> the model's
+        raw = (np.asarray(zs, np.float64) / GRAVITY) @ self.L
+        self.oro = filtering.exponential_filter(hz, order=2)(hz.to_modal(jnp.asarray(raw * metre, jnp.float32)))
+        self.h = np.asarray(hz.to_nodal(self.oro)) / metre  # metres: the mountains the model has
+        self.dzs = (self.h - raw).astype(np.float32)  # how far its surface is above the analysed one
+        self.primitive = primitive_equations.PrimitiveEquations(self.ref, self.oro, self.coords, self.specs)
+        self.rough = (np.clip(self.h, 0.0, None) / 1000.0).astype(np.float32)[None]
+        self.trop = (self.sigma > 0.25).astype(np.float32)[:, None, None]  # where water condenses
+        self.p_read = self.sigma * 1.0e5  # the reading levels: the layers over a surface at 1000 hPa
+        self.pc, self.pc_read = vertical_interpolation.PressureCoordinates(self.level), vertical_interpolation.PressureCoordinates(self.p_read)
+        self._down = vertical_interpolation.vectorize_vertical_interpolation(vertical_interpolation.linear_interp_with_linear_extrap)
+        self._flat = vertical_interpolation.vectorize_vertical_interpolation(vertical_interpolation.vertical_interpolation)
+        self.globe = Globe(self.p_read, self.lat, hz.nodal_shape[0], orography=self.h)
+        self.w_sqrt = np.sqrt(self.globe.w_lat * len(self.lat)).astype(np.float32)
+        self.w500 = np.array([np.interp(5.0e4, self.p_read, e) for e in np.eye(layers)], np.float32)
+        self.w850 = np.array([np.interp(8.5e4, self.p_read, e) for e in np.eye(layers)], np.float32)
+        self.track_sd = np.ones(2, np.float32)  # set by ``bank``: the spread of the anomalies of the two maps
+
+    # ---- the forcing: Held & Suarez' with a season and a drag over the mountains
+    def forcing(self, state, p: SphereParams, a=None):
+        hz, kappa = self.coords.horizontal, self.specs.kappa
+        s = dict(zip(self.term_names, jnp.zeros(self.n_terms) if a is None else jnp.asarray(a) * self.term_scale))
+        aux, u, v, T, ps = self._nodal(state)
+        zm, ed = Grid.zonal, Grid.eddy
+        kv_m, kv_e = (p.kf + s["drag.m"]) * self.per_day * self.bl, (p.kf + s["drag.e"]) * self.per_day * self.bl
+        k_oro = s["drag.oro"] * self.per_day * self.bl * self.rough
+        Fu, Fv = -kv_m * zm(u) - kv_e * ed(u) - k_oro * u, -kv_m * zm(v) - kv_e * ed(v) - k_oro * v
+        pp = self.sigma[:, None, None] * ps / self.p0
+        Teq = jnp.maximum(200.0 * self.K, pp**kappa * (315.0 * self.K - (p.dTy + s["heat"]) * self.K * self.sin_lat**2 - s["season"] * self.K * self.sin_lat
+                                                       - 10.0 * self.K * jnp.log(pp) * self.cos_lat**2))
+        kt = (p.ka + (p.ks - p.ka) * self.bl * self.cos_lat**4) * self.per_day
+        Q = -kt * ((1.0 + s["therm.m"]) * zm(T - Teq) + (1.0 + s["therm.e"]) * ed(T - Teq))
+        # omega (kappa T / p - dT/dp) is the adiabatic cooling of rising air; with p = sigma p_s it is w times ``stable``
+        stable = jnp.maximum(kappa * T / self.sigma[:, None, None] - jnp.tensordot(self.ddsig, T, 1), 0.0)
+        Q = Q - s["moist"] * jnp.minimum(self._omega(aux), 0.0) * stable * self.trop
+        F = hz.to_modal(jnp.stack([Fu, Fv]) / self.cos_lat)
+        tend = primitive_equations.State(vorticity=hz.curl_cos_lat((F[0], F[1])), divergence=hz.div_cos_lat((F[0], F[1])),
+                                         temperature_variation=hz.to_modal(Q), log_surface_pressure=jnp.zeros_like(state.log_surface_pressure))
+        return tend, (Fu, Fv, Q)
+
+    # ---- the reanalysis and the model's state, read alike
+    def on_layers(self, f: dict) -> dict:
+        """A day of the reanalysis (u, v, T, optionally w = omega: ``[level, lon, lat]``, ps: ``[lon, lat]``, SI) on the
+        model's rows and layers, with its truncation and over its mountains (the surface pressure moved hydrostatically
+        to the model's smoothed orography)."""
+        hz = self.coords.horizontal
+        cut = lambda y: hz.to_nodal(hz.to_modal(y))  # noqa: E731
+        g = {k: jnp.asarray(f[k]) @ self.L for k in ("u", "v", "T", "w") if k in f}
+        ps = (jnp.asarray(f["ps"]) @ self.L) * jnp.exp(-GRAVITY * self.dzs / (R_DRY * g["T"][-1]))
+        ps = jnp.exp(cut(jnp.log(ps)))
+        s = vertical_interpolation.interp_pressure_to_sigma(g, self.pc, self.coords.vertical, ps[None], self._down)
+        u, v = spherical_harmonic.vor_div_to_uv_nodal(hz, *spherical_harmonic.uv_nodal_to_vor_div_modal(hz, s["u"], s["v"]))
+        return {"u": u, "v": v, "T": cut(s["T"]), "ps": ps, **({"w": cut(s["w"])} if "w" in s else {})}
+
+    def from_data(self, f: dict):
+        """The model's state of a day of the reanalysis."""
+        hz, s = self.coords.horizontal, self.on_layers(f)
+        vor, div = spherical_harmonic.uv_nodal_to_vor_div_modal(hz, s["u"] * self.ms, s["v"] * self.ms)
+        return primitive_equations.State(vorticity=vor, divergence=div, temperature_variation=hz.to_modal(s["T"] * self.K - self.ref[:, None, None]),
+                                         log_surface_pressure=hz.to_modal(jnp.log(s["ps"] * self.Pa))[None])
+
+    def _levels(self, s: dict) -> dict:
+        f = vertical_interpolation.interp_sigma_to_pressure({k: s[k] for k in ("u", "v", "T", "w")}, self.pc_read, self.coords.vertical, s["ps"][None], self._flat)
+        return {**f, "ps": s["ps"]}
+
+    def common(self, f: dict) -> dict:
+        """A day of the reanalysis as ``read`` gives a state of the model: on the reading levels."""
+        return self._levels(self.on_layers(f))
+
+    def read(self, x) -> dict:
+        """The state as the reanalysis is read: u, v (m/s), T (K), w = omega (Pa/s) ``[level, lon, lat]``, ps (Pa)."""
+        aux, u, v, T, ps = self._nodal(x)
+        sp = ps[0] / self.Pa
+        return self._levels(dict(u=u / self.ms, v=v / self.ms, T=T / self.K, w=self._omega(aux) * (self.day / 86400.0) * sp, ps=sp))
+
+    def blocks(self, x, p=None, a=None, prev=None):
+        return self.globe.blocks(self.read(x), None if prev is None else self.read(prev), self.step_days)
+
+    def maps(self, f: dict):
+        """The two maps the short-term attractor is measured in: the meridional wind at 500 hPa, the temperature at 850."""
+        return jnp.tensordot(self.w500, f["v"], 1), jnp.tensordot(self.w850, f["T"], 1)
+
+    def track(self, x, p=None):
+        v, T = self.maps(self.read(x))
+        return jnp.concatenate([(v / self.track_sd[0] * self.w_sqrt).reshape(-1), (T / self.track_sd[1] * self.w_sqrt).reshape(-1)])
+
+    def _with(self, x, vorticity):
+        return primitive_equations.State(vorticity=vorticity, divergence=x.divergence, temperature_variation=x.temperature_variation,
+                                         log_surface_pressure=x.log_surface_pressure)
+
+    def perturb(self, key, x, size):
+        """Add a random large-scale rotational wind (total wavenumbers 1-6, the same in every layer) that moves the
+        track by ``size``: the uncertainty of an analysis."""
+        hz = self.coords.horizontal
+        dvor = hz.laplacian(hz.to_modal(jax.random.normal(key, hz.nodal_shape)) * self.large)[None] * jnp.ones((len(self.sigma), 1, 1))
+        moved = jnp.sqrt(((self.track(self._with(x, x.vorticity + dvor)) - self.track(x)) ** 2).mean())  # the track is linear in the vorticity
+        return self._with(x, x.vorticity + dvor * size / moved)
+
+
+def bank(model: Earth, data: dict, start: dt.date, horizon: int = 16, ema_steps: int = 8, eps: float = 0.05, batch: int = 32, **analogues):
+    """The environment's bank from daily fields of the reanalysis, ``data`` = {u, v, T, w: [N, level, lon, lat], ps:
+    [N, lon, lat]} from the day ``start``: the model's state of every day (where episodes start), and the attractor of
+    the data read as the model is read. Sets the model's ``track_sd``. Returns the attractor and the report."""
+    dev = {k: jnp.asarray(data[k]) for k in ("u", "v", "T", "w", "ps")}
+    n = dev["u"].shape[0]
+    pick = lambda i: {k: dev[k][i] for k in dev}  # noqa: E731
+
+    def one(i):
+        f, prev = model.common(pick(i)), model.common(pick(i - 1))
+        return model.globe.blocks(f, prev, model.step_days), model.maps(f), model.from_data(pick(i))
+
+    feats, maps, states = jax.jit(lambda idx: jax.lax.map(one, idx, batch_size=batch))(jnp.arange(1, n))
+    att, report = era5.attractor_from(feats, list(maps), era5.day_of_year(start, n)[1:], model.globe.w_lat, horizon, ema_steps, eps, states, **analogues)
+    model.track_sd = report["track_sd"]
+    return att, report
+
+
+def load(data: str):
+    """Daily fields written by ``scripts/chaos/era5_fetch.py``: the arrays (memory-mapped) and ``meta.json``."""
+    import json
+    import os
+    meta = json.load(open(os.path.join(data, "meta.json")))
+    return {k: np.load(os.path.join(data, k + ".npy"), mmap_mode="r") for k in ("u", "v", "T", "w", "ps", "zs")}, meta
+
+
+def make_task(data: str, grid: str = "T21", layers: int = 8, horizon: int = 16, days: int = 0, **kw):
+    """Stage 2 against the reanalysis in the directory ``data``: the dry core with Held & Suarez' forcing is corrected,
+    ERA5 is the bank, the trajectory and the attractor. ``days``: use only the first so many days."""
+    from ncore.chaos.tasks import Task
+    fields, meta = load(data)
+    if days:
+        fields = {k: (v if k == "zs" else v[:days]) for k, v in fields.items()}
+    m = Earth(np.asarray(meta["level"]), np.asarray(meta["lat"]), fields["zs"], grid, layers)
+    att, report = bank(m, fields, dt.date.fromisoformat(meta["start"]), horizon, **kw)
+    return Task(m, None, SphereParams(), m.term_names, {}, horizon, {}, att, report, dict(clip=5.0))

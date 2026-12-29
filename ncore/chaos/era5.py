@@ -2,8 +2,9 @@
 
 ``Store`` reads a zarr (version 2) store of ERA5 on pressure levels without any zarr library: the public copies of
 WeatherBench 2 (Rasp et al. 2024) on Google Cloud, or the same layout on a disk. ``WB2_64x32`` is the coarsest one:
-6-hourly 1959-2023, 13 levels, 64 x 32 points, with u, v, T, the vertical velocity omega, the surface pressure, the
-orography and the radiation at the top of the atmosphere. Arrays come as ``[time, level, lon, lat]``.
+6-hourly 1959-2023, 13 levels, 64 x 32 points, with u, v, T, the vertical velocity omega, the surface pressure and
+the orography (its radiation fields are empty, so the heating is taken from the state, see below). Arrays come as
+``[time, level, lon, lat]``.
 
 ``Globe`` is the reward's physics in pressure coordinates (Peixoto & Oort ch. 14; Frisius & Fraedrich 4.7.2), written
 for fields ``[level, lon, lat]`` in SI units so that the reanalysis and a model interpolated to the same levels are read
@@ -253,11 +254,15 @@ def analog_growth(track, doy, horizon: int, pairs: int = 400, season: int = 30, 
     for i in starts:
         dd = np.abs(doy[:n] - doy[i])
         ok = np.where((np.minimum(dd, 365 - dd) <= season) & (np.abs(np.arange(n) - i) > gap))[0]
+        if ok.size == 0:  # a day with no other year to look in
+            continue
         d2 = ((track[ok] - track[i]) ** 2).mean(-1)
         j = ok[np.argmin(d2)]
         far.append(d2.mean())
         curve += ((track[i:i + horizon + 1] - track[j:j + horizon + 1]) ** 2).mean(-1)
-    growth, e_inf = np.sqrt(curve / len(starts)), float(np.sqrt(np.mean(far)))
+    if not far:
+        raise ValueError(f"no analogues: {track.shape[0]} states are too few for a gap of {gap} and a season of {season} days")
+    growth, e_inf = np.sqrt(curve / len(far)), float(np.sqrt(np.mean(far)))
     y = np.clip(growth / e_inf, 1e-3, 0.98)
     lead = np.arange(horizon + 1)
     use = y < 0.95
@@ -270,36 +275,54 @@ def lorenz_tube(e_inf: float, rate: float, eps: float, horizon: int):
     return e_inf / (1.0 + (1.0 / eps - 1.0) * np.exp(-rate * np.arange(horizon + 1)))
 
 
-def data_attractor(data: dict, lat, level, start, horizon: int = 32, ema_steps: int = 8, eps: float = 0.05, batch: int = 64, states=None):
-    """The attractor of the reanalysis as the reward's region (``attractor.Attractor``), from daily fields
-    ``data`` = {u, v, T, w: [N, level, lon, lat], ps: [N, lon, lat], zs: [lon, lat] (the surface's geopotential)}.
+def day_of_year(start: dt.date, n: int):
+    """The day of the year (0-364) of ``n`` consecutive days from ``start``."""
+    return np.array([min((start + dt.timedelta(days=int(i))).timetuple().tm_yday - 1, 364) for i in range(n)])
 
-    The features of every day are taken as anomalies from the mean of their day of the year (``offset``), so the region
-    is the attractor around the march of the seasons. The track of the short-term attractor is the meridional wind at
-    500 hPa and the temperature at 850 hPa as anomalies in units of their spread. Returns the attractor, the Globe and
-    a report with the raw features."""
+
+def attractor_from(feats: dict, fields, doy, w_lat, horizon: int = 32, ema_steps: int = 8, eps: float = 0.05, states=None, **analogues):
+    """The attractor of a reanalysis as the reward's region (``attractor.Attractor``) from what was read of it day by
+    day: ``feats`` block -> ``[N, d]`` (``Globe.blocks``), ``fields`` a list of maps ``[N, lon, lat]`` that the
+    short-term attractor is measured in, ``doy`` the days of the year, ``w_lat`` the latitudes' share of the area.
+
+    The features are taken as anomalies from the mean of their day of the year (``offset``): the region is the
+    attractor around the march of the seasons. The track is the maps in units of their anomalies' spread; the tube
+    around a trajectory comes from the analogues (``analog_growth``, ``lorenz_tube``), since the atmosphere cannot be
+    run twice (``analogues``: further arguments of ``analog_growth``). ``context`` tells the time of the year. Returns
+    the attractor and a report (``track_sd``: the spreads)."""
     from ncore.chaos import attractor as A
-    level = np.asarray(level)
-    globe = Globe(level, lat, data["u"].shape[-2], orography=np.asarray(data["zs"]) / GRAVITY)
-    n = data["u"].shape[0]
-    doy = np.array([(start + dt.timedelta(days=int(i))).timetuple().tm_yday - 1 for i in range(n)])
-
-    dev = {k: jnp.asarray(data[k]) for k in ("u", "v", "T", "w", "ps")}
-    feats = jax.jit(lambda idx: jax.lax.map(lambda i: globe.blocks({k: dev[k][i] for k in dev}, {k: dev[k][i - 1] for k in dev}), idx, batch_size=batch))(jnp.arange(1, n))
     feats = {b: np.asarray(v) for b, v in feats.items()}
-    doy = doy[1:]
+    n = len(doy)
     offset = {b: climatology(v, doy) for b, v in feats.items()}
     anom = {b: jnp.asarray(feats[b] - offset[b]) for b in feats}
     ema = A.running_mean(anom, ema_steps)
     mu, white, ref, d0 = A.cloud(ema)
-    k500, k850 = int(np.argmin(np.abs(level - 5.0e4))), int(np.argmin(np.abs(level - 8.5e4)))
-    w = np.sqrt(globe.w_lat * len(globe.w_lat))
-    fields = [np.asarray(data["v"][1:, k500]), np.asarray(data["T"][1:, k850])]
-    track = np.concatenate([((x - climatology(x, doy)) / (x - climatology(x, doy)).std() * w).reshape(n - 1, -1) for x in fields], -1)
-    curve, e_inf, rate = analog_growth(track, doy, horizon)
+    w = np.sqrt(np.asarray(w_lat) * len(w_lat))
+    anomaly = [np.asarray(x) - climatology(x, doy) for x in fields]
+    sd = [float(a.std()) for a in anomaly]
+    curve, e_inf, rate = analog_growth(np.concatenate([(a / s_ * w).reshape(n, -1) for a, s_ in zip(anomaly, sd)], -1), doy, horizon, **analogues)
     growth = lorenz_tube(e_inf, rate, eps, horizon)
+    track = np.concatenate([(np.asarray(x) / s_ * w).reshape(n, -1) for x, s_ in zip(fields, sd)], -1).astype(np.float32)
+    year = 2.0 * np.pi * np.asarray(doy) / 365.0
     att = A.Attractor(states=states, track=jnp.asarray(track), ema=ema, obs_mu={b: v.mean(0) for b, v in anom.items()},
                       obs_sd={b: jnp.maximum(v.std(0), 1e-9) for b, v in anom.items()}, mu=mu, white=white, ref=ref, d0=d0,
                       growth=jnp.asarray(growth, jnp.float32), e_inf=jnp.asarray(e_inf, jnp.float32), eps=jnp.asarray(eps * e_inf, jnp.float32),
-                      sigma=jnp.maximum(jnp.abs(jnp.asarray(feats["entropy"][:, :2])).mean(0), 1e-12), offset={b: jnp.asarray(v) for b, v in offset.items()})
-    return att, globe, dict(features=feats, doy=doy, analog_curve=curve, e_inf=e_inf, rate=rate)
+                      sigma=jnp.maximum(jnp.abs(jnp.asarray(feats["entropy"][:, :2])).mean(0), 1e-12), offset={b: jnp.asarray(v) for b, v in offset.items()},
+                      context=jnp.asarray(np.stack([np.sin(year), np.cos(year)], -1), jnp.float32))
+    return att, dict(features=feats, doy=np.asarray(doy), analog_curve=curve, e_inf=e_inf, rate=rate, track_sd=np.asarray(sd, np.float32))
+
+
+def data_attractor(data: dict, lat, level, start: dt.date, horizon: int = 32, ema_steps: int = 8, eps: float = 0.05, batch: int = 64):
+    """The attractor read straight from the reanalysis on its own levels and grid: daily fields ``data`` = {u, v, T, w:
+    [N, level, lon, lat], ps: [N, lon, lat], zs: [lon, lat] (the surface's geopotential)} from the day ``start``. The
+    track is the meridional wind at 500 hPa and the temperature at 850 hPa. Returns the attractor (of the days after
+    the first), the Globe and the report of ``attractor_from``."""
+    level = np.asarray(level)
+    globe = Globe(level, lat, data["u"].shape[-2], orography=np.asarray(data["zs"]) / GRAVITY)
+    n = data["u"].shape[0]
+    dev = {k: jnp.asarray(data[k]) for k in ("u", "v", "T", "w", "ps")}
+    feats = jax.jit(lambda idx: jax.lax.map(lambda i: globe.blocks({k: dev[k][i] for k in dev}, {k: dev[k][i - 1] for k in dev}), idx, batch_size=batch))(jnp.arange(1, n))
+    k500, k850 = int(np.argmin(np.abs(level - 5.0e4))), int(np.argmin(np.abs(level - 8.5e4)))
+    att, report = attractor_from(feats, [np.asarray(data["v"][1:, k500]), np.asarray(data["T"][1:, k850])], day_of_year(start, n)[1:], globe.w_lat,
+                                 horizon, ema_steps, eps)
+    return att, globe, report

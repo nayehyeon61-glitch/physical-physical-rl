@@ -7,6 +7,9 @@ strengths that do so, known here because the truth is ours; the learning never s
     qg           stage 1b, the atmosphere's mechanisms on a plane: two layers, beta, a mountain range, the sun's heating;
                  the model has too much friction, too small a beta and too low a mountain
     sphere       stage 2, the global atmosphere: Dinosaur's primitive equations with Held & Suarez' forcing
+    earth        stage 2 with the reanalysis as the truth (not a twin experiment): the same core over the real mountains
+                 is started from ERA5 and is rewarded with ERA5's trajectory and ERA5's attractor (``data``: the
+                 directory written by ``scripts/chaos/era5_fetch.py``)
 """
 from __future__ import annotations
 
@@ -21,6 +24,9 @@ class Task(NamedTuple):
     exact: dict  # term -> action that repairs the model (for the report only)
     horizon: int
     bank: dict  # arguments of ``attractor.build``
+    attractor: Any = None  # the attractor itself where the truth is not a model but data
+    report: Any = None  # what was read of the data
+    env: Any = None  # further settings of the environment (``EnvConfig``)
 
 
 def make(name: str, **kw) -> Task:
@@ -43,5 +49,8 @@ def make(name: str, **kw) -> Task:
                     {"drag2.m": -0.5, "drag2.e": -0.5, "beta": 0.5, "topo.m": 0.25, "topo.e": 0.25}, 64, dict(n=kw.get("bank", 4096), spinup=500, twins=64))
     if name == "sphere":
         from ncore.chaos.models.sphere import make_task
+        return make_task(**kw)
+    if name == "earth":
+        from ncore.chaos.models.earth import make_task
         return make_task(**kw)
     raise ValueError(name)

@@ -8,7 +8,6 @@ layers, over land or sea, in the tropics or outside them. This module holds
 * the regimes themselves (``band_of_layers``, ``horizontal_classes``),
 * the regression that asks whether the regimes want different TERMS or only different strengths of the same terms
   (``grams``, ``greedy``, ``explained``; used by ``scripts/discovery/regime_budget.py``),
-* the feedback text for an LLM that proposes terms for one regime (``regime_feedback``),
 * the smooth gates that carry a regime into the equation itself (``gate_fields``, ``gated``, ``GATE_SETS``): a term
   Mul(Gl, g) acts over land, Mul(Gt, g) in the tropics, and with the ungated term and the product of both the four
   horizontal classes are spanned; the layers already have their own coefficient (``cz``). A mixture of experts in the
@@ -338,16 +337,3 @@ def explained(Af: torch.Tensor, bf: torch.Tensor, Av: torch.Tensor, bv: torch.Te
             Avs = Av[(slice(None), *cell)][:, sel][:, :, sel]  # [Dv, k, k]
             out[(slice(None), *cell)] = 2 * (bv[(slice(None), *cell)][:, sel] @ c) - torch.einsum("i,dij,j->d", c, Avs, c)
     return out
-
-
-def regime_feedback(row: dict, global_terms: list[str]) -> str:
-    """What one regime's residual says, as text for an LLM that proposes terms for that regime (``row``: an entry of
-    ``regime_budget.py``'s output)."""
-    return (f"Regime: {row['regime']} (model layers {row['layers'][0]}-{row['layers'][-1]}). It carries "
-            f"{row['residual_share']:.1f}% of the squared one-day temperature residual. The terms of the "
-            f"whole-atmosphere equation ({', '.join(global_terms)}) explain {row['S0']:.1f}% of this regime's residual "
-            f"with one coefficient per layer and {row['S1']:.1f}% with coefficients of this regime's own; the best "
-            f"terms chosen for this regime alone explain {row['S2']:.1f}%: {', '.join(row['terms'])}. "
-            "Propose terms for THIS regime: what is special here (friction and heat exchange with the surface near "
-            "the ground, moist convection in the tropics, baroclinic waves outside them, radiation aloft) and is "
-            "not yet in the list.")

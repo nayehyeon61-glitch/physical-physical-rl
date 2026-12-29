@@ -3,7 +3,26 @@
 N-core의 **강화학습 부분**만 떼어 낸 저장소입니다. Dinosaur(NeuralGCM의 spectral 코어) primitive equation에 붙일 보정 방정식을
 강화학습으로 찾습니다. 코어 전체(manifold, hybrid, assimilation, KAI plugin 등)는 n-core에 남아 있고, `ncore/`에는 RL이 import하는 모듈만 들어 있습니다.
 
-같은 내용이 `n-core-rl.zip`에도 있습니다.
+같은 내용이 `n-core-rl.zip`에도 있습니다(12-29에 더한 `ncore/chaos`는 zip에 없습니다).
+
+## 어트랙터를 보상으로 쓰는 강화학습 (`ncore/chaos`, 12-29)
+
+LLM 없이 가는 새 방향입니다. 불완전한 모델에 물리 보정 항을 더하고 그 세기를 정책이 정합니다. 보상은 참 계의
+어트랙터입니다: 에너지 순환(태양 가열 → zonal 유효 위치 → eddy 유효 위치 → eddy 운동 → zonal 운동 에너지), EP flux와
+파동의 기하(지형파 포함), 단기 어트랙터와 로스비 위상 속도, 엔트로피. 학습은 CEM-RL이 하고, 방정식의 구조는 Edit Flow가
+제안하며, 어트랙터는 flow matching으로 생성할 수 있습니다. 1단계는 HydroGym의 Kolmogorov 흐름과 2층 준지균 모델,
+2단계는 Dinosaur 코어이고 참 계는 **ERA5 자체**입니다.
+
+설계, 결과(풀리지 않은 것 포함), 실행 방법은 [`docs/chaos_rl.md`](docs/chaos_rl.md)에 있습니다.
+
+```bash
+python -m pytest tests/test_chaos_*.py                                  # 28개
+python scripts/chaos/train.py --task kolmogorov --generations 40        # 1단계 (hydrogym[jax] 필요)
+python scripts/chaos/era5_fetch.py --out data/era5                      # ERA5 2010~2019, 1.6 GB, 1분
+python scripts/chaos/train.py --task earth --data data/era5             # 2단계, ERA5가 환경
+```
+
+아래부터는 기존 탐색 코드(`scripts/discovery`)의 설명입니다.
 
 ## 무엇을 학습하나
 

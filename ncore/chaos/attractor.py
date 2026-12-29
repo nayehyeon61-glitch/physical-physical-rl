@@ -16,7 +16,12 @@ A long run of the true system gives a bank of states. From it:
 
 A model is anything with ``step(x, p, a)``, ``blocks(x, p, a)`` (a dict of vectors with the keys BLOCKS; the first two
 numbers of "entropy" are productions that the second law wants positive), ``track(x, p)``, ``perturb(key, x, size)`` and
-``rest(key, p)``; ``a`` are the strengths of its correction terms.
+``rest(key, p)``; ``a`` are the strengths of its correction terms. A model with ``needs_prev`` reads its features from
+two states one step apart, ``blocks(x, p, a, prev)``, as a reanalysis has to be read.
+
+The truth need not be a model: ``era5.attractor_from`` makes the same object from the reanalysis itself (the features
+as anomalies from the march of the seasons, ``offset``; the short-term attractor from the growth of the distance
+between analogues), and ``build`` is then not used.
 """
 from __future__ import annotations
 
@@ -43,6 +48,7 @@ class Attractor(NamedTuple):
     eps: jnp.ndarray  # size of the twins' first distance (the uncertainty of an initial state)
     sigma: jnp.ndarray  # [2] the truth's mean entropy productions (scale of the second-law gate)
     offset: Any = None  # block -> [N, d] what is taken off the features at every state of the bank (the seasons' march)
+    context: Any = None  # [N, c] what the policy is told about every state of the bank (the time of the year)
 
 
 def knn(ref, z, k: int = 5):
