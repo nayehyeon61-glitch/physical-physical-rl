@@ -65,7 +65,7 @@ class Problem:
             _, info, ret = env.rollout(const, c, k, att, i)
             return ret, info
 
-        each = max(1, batch // jax.local_device_count())
+        each = max(1, batch // parts())
         f = spread(lambda c, k, i: jax.lax.map(one, (c, k, i), batch_size=each))
 
         def run(coeffs, keys, starts):
@@ -592,7 +592,7 @@ def judge_all(pb, truth, gen, laws, a, say):
     first = next(iter(laws))
     if not a.no_flow:
         env = EnsembleEnv(Wrapped(gen), pb.p, EnvConfig(horizon=H, clip=5.0, centred=a.around == "analysis", **DENSITY), None, a.members)
-        each = max(1, a.batch // jax.local_device_count())
+        each = max(1, a.batch // parts())
         f = spread(lambda k, i: jax.lax.map(lambda q: (lambda tr, info, ret: (ret, info))(*env.rollout(lambda c, o: c, jnp.zeros(gen.n_terms), q[0], truth, q[1])), (k, i), batch_size=each))
         ret, info = f(jax.random.split(jax.random.key(7), len(pb.test)), jnp.asarray(pb.test, jnp.int32))
         res["flow matching model"] = summary(ret, info, res[first]["each"], a.marks, a.members)

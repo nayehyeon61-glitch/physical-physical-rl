@@ -23,7 +23,7 @@ import numpy as np
 
 from ncore.chaos import attractor as A
 from ncore.chaos.attractor import Attractor, blocks_of
-from ncore.chaos.spread import spread
+from ncore.chaos.spread import parts, spread
 
 
 class Density(NamedTuple):
@@ -64,7 +64,7 @@ def density(model, p, att: Attractor, starts, members: int, horizon: int, key, a
         return track, jax.vmap(lambda v: _distance(v, att.band))(track)
 
     starts = jnp.asarray(starts, jnp.int32)
-    each = max(1, batch // jax.local_device_count())
+    each = max(1, batch // parts())
     track, half = spread(lambda s, k: jax.lax.map(one, (s, k), batch_size=each))(starts, jax.random.split(key, starts.shape[0]))
     return Density(track, jnp.maximum(half, 1e-6), jnp.full(n, -1, jnp.int32).at[starts].set(jnp.arange(starts.shape[0])), starts)
 
