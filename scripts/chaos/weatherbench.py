@@ -180,6 +180,11 @@ def ours(a, out, say):
     f = jax.jit(lambda q: jax.lax.map(m.from_data, q, batch_size=32))
     states = f({k: jnp.asarray(np.asarray(new[k][days])) for k in ("u", "v", "T", "ps")})
     say(f"{len(days)} analysed states")
+
+    def learnt():  # the days that the waves which stand still are learnt from
+        i = np.arange(0, (dt.date(2018, 1, 1) - start0).days, 3)
+        return f({k: jnp.asarray(np.asarray(old[k][i])) for k in ("u", "v", "T", "ps")}), jnp.asarray(angle(day_of_year(start0, i[-1] + 1)[i]))
+
     # ---- the models
     res = Residual.load(a.errors)
     core, gen, bare, column = (copy.copy(m) for _ in range(4))
@@ -188,7 +193,7 @@ def ours(a, out, say):
     bare.residual, bare.given, bare.physics = None, None, False
     gen.residual = res
     found = json.load(open(a.equation)) if a.equation else None
-    terms = tuple(v for v in Q.vocabulary(("z", "T"), second=False) if found is not None and v.name in found["terms"]) or Q.vocabulary(("z",), second=False)[:1]
+    terms = tuple(v for v in Q.vocabulary(("z", "T"), second=False, births=True) if found is not None and v.name in found["terms"]) or Q.vocabulary(("z",), second=False)[:1]
     laws = {"P + the season's errors": np.zeros(len(terms))}
     if found is not None:
         assert [v.name for v in terms] == list(found["terms"]), "the equation was found with another vocabulary"
@@ -204,14 +209,24 @@ def ours(a, out, say):
     year = angle(np.array([[(v + dt.timedelta(days=h)).timetuple().tm_yday - 1 for h in range(H + 1)] for v in D]))
     eps = float(a.eps)
 
-    def score(name, y, t):  # y [E, M, H, V, lon, lat]
-        np.savez(out / f"{name.replace(' ', '_').replace('/', '_')}.npz", **record([[bench.measures(y[e, :, h], truth[e, h + 1], climate[e, h + 1], w) for h in range(H)] for e in range(len(D))]))
-        say(f"{name}: {len(D)} dates x {M} members x {H} days in {t:.0f}s")
+    kept = lambda name: out / f"{name.replace(' ', '_').replace('/', '_')}.npz"  # noqa: E731
+
+    def score(name, run, *c):  # the forecasts are [E, M, H, V, lon, lat]
+        if a.new and kept(name).exists():
+            return
+        t = time.time()
+        y = run(*c)
+        np.savez(kept(name), **record([[bench.measures(y[e, :, h], truth[e, h + 1], climate[e, h + 1], w) for h in range(H)] for e in range(len(D))]))
+        say(f"{name}: {len(D)} dates x {M} members x {H} days in {time.time() - t:.0f}s")
 
     def forecasts(model, step):
         """``step(pair, params, key, c)``: all the members from all the dates."""
         eq = Q.WithEquation(model, GlobeOps(model, a.steps), terms, a.tau * model.day, a.steps)
-        eq.ops.depth = dict(zip("zT", a.depth or (found or {}).get("args", {}).get("depth", (0.0, 0.0))))
+        of = (found or {}).get("args", {})
+        eq.ops.births(a.depth or of.get("depth", (0.0, 0.0)), a.balanced or bool(of.get("balanced")), a.kin or bool(of.get("kin")), of.get("waves") if a.waves is None else a.waves, learnt)
+        grow = of.get("grow") if a.grow is None else a.grow
+        if grow is not None:
+            eq = eq.settled(jax.tree.map(lambda v: v[::5], learnt()[0]), grow)
         slow = jax.jit(jax.vmap(lambda i: jax.tree.map(lambda v: v[-1], eq.pairs(jax.tree.map(lambda v: v[i], states), model.day))))(jnp.asarray(order))
         P0 = EarthParams()
 
@@ -231,19 +246,15 @@ def ours(a, out, say):
     if "law" in a.what:
         run = forecasts(core, lambda eq, s, p, k, c: eq.step(s, p, c, k))
         for name, c in laws.items():
-            t = time.time()
-            score(name, run(c), time.time() - t)
+            score(name, run, c)
     if "physics" in a.what:
         run = forecasts(column, lambda eq, s, p, k, c: eq.step(s, p, c, k))
         for name, c in laws.items():
-            t = time.time()
-            score(name.replace("the season's errors", "N(x)").replace("P + eps", "P + N(x) + eps"), run(c), time.time() - t)
+            score(name.replace("the season's errors", "N(x)").replace("P + eps", "P + N(x) + eps"), run, c)
     if "flow" in a.what:
-        t = time.time()
-        score("flow matching model", forecasts(gen, lambda eq, s, p, k, c: s._replace(x=gen.step(s.x, p, jnp.zeros(gen.n_terms), k)))(np.zeros(len(terms))), time.time() - t)
+        score("flow matching model", forecasts(gen, lambda eq, s, p, k, c: s._replace(x=gen.step(s.x, p, jnp.zeros(gen.n_terms), k))), np.zeros(len(terms)))
     if "bare" in a.what:
-        t = time.time()
-        score("P alone (dry core)", forecasts(bare, lambda eq, s, p, k, c: eq.step(s, p, c, k))(np.zeros(len(terms))), time.time() - t)
+        score("P alone (dry core)", forecasts(bare, lambda eq, s, p, k, c: eq.step(s, p, c, k)), np.zeros(len(terms)))
 
 
 ORDER = ("climatology", "persistence", "P_alone_(dry_core)", "P_+_the_season's_errors", "P_+_eps(t)_C_(found)", "P_+_N(x)", "P_+_N(x)_+_eps(t)_C_(found)", "flow_matching_model", "NeuralGCM_ENS", "ECMWF_HRES", "ECMWF_ENS")
@@ -291,9 +302,14 @@ def main():
     ap.add_argument("--errors", help="ours: the model's errors of a day (scripts/chaos/learn_errors.py)")
     ap.add_argument("--equation", help="ours: equation.json of scripts/chaos/find_equation.py globe")
     ap.add_argument("--depth", type=float, nargs=2, metavar=("z", "T"), help="ours: the depth of the random eddies (GlobeOps.eddies); if not given, that of the equation's own search")
+    ap.add_argument("--balanced", action="store_true", help="ours: eddies take their balanced temperature and surface pressure along (GlobeOps.carry), also if the equation's own search did not")
+    ap.add_argument("--kin", action="store_true", help="ours: newborn eddies are mixtures of the living ones (GlobeOps.born), also if the equation's own search did not")
     ap.add_argument("--law", nargs="*", default=[], help="ours: further equations, name=term:strength,term:strength")
     ap.add_argument("--what", nargs="*", default=["law", "physics", "flow", "bare"], help="ours: the equations with the season's errors given, the same with N(x) given, "
                     "the flow matching model, the dry core alone")
+    ap.add_argument("--grow", type=float, help="ours: random stresses grow as this power of the flow's own (WithEquation.settled)")
+    ap.add_argument("--waves", type=float, help="ours: newborn eddies are the living waves with new phases, alike at latitudes closer than this many degrees (GlobeOps.rephased)")
+    ap.add_argument("--new", action="store_true", help="ours: leave out the models whose scores --out holds already")
     ap.add_argument("--members", type=int, default=4)
     ap.add_argument("--eps", type=float, default=0.05, help="ours: the size of the start's perturbation, as in the search")
     ap.add_argument("--tau", type=float, default=5.0)

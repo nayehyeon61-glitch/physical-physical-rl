@@ -155,6 +155,79 @@ def test_the_random_eddies_are_alike_in_layers_that_lie_close(earth):
     want = np.exp(-np.abs(np.asarray(m.sigma)[:, None] - np.asarray(m.sigma)[None]) / 0.3)
     assert np.allclose(np.corrcoef(xi), want, atol=0.03) and np.allclose(xi.std(1), 1.0, atol=0.02)
     assert (column == column[:1]).all() and abs(column.std() - 1.0) < 0.02
+    near, new = (np.asarray(ops.noise(jax.random.key(3), q, (2,) + shape)) for q in ("z", "T"))  # a random stress has two components
+    assert all(np.allclose(np.corrcoef(part.reshape(shape[0], -1)), want, atol=0.03) for part in near)
+    assert abs(np.corrcoef(near[0].ravel(), near[1].ravel())[0, 1]) < 0.02 and np.allclose(np.corrcoef(new[0].reshape(shape[0], -1)), np.eye(shape[0]), atol=0.03)
+
+
+def test_newborn_eddies_are_like_the_living_ones(earth):
+    """A mixture has the energy of the living eddies in every layer and at every wavenumber and their likeness from layer to layer."""
+    from ncore.chaos.models.earth import GlobeOps
+    m, att, _ = earth
+    ops, z = GlobeOps(m, m.substeps), np.asarray(jax.tree.map(lambda s: s[4], att.states).vorticity)
+    ops.kin = True
+    new = np.asarray(jax.lax.map(lambda k: ops.born(k, "z", jnp.asarray(z)), jax.random.split(jax.random.key(5), 400)))
+    l, on = 9, m.eddies[:, 9] > 0
+    was, now = z[:, on, l] @ z[:, on, l].T / on.sum(), np.einsum("nkm,njm->kj", new[:, :, on, l], new[:, :, on, l]) / new.shape[0] / on.sum()
+    assert np.allclose(now, was, atol=0.05 * np.abs(was).max())
+    assert abs(new[:, 0, on, l].mean()) < 0.1 * np.sqrt(was[0, 0])  # and no memory of where they were
+
+
+def test_rephased_waves_keep_the_ep_flux(earth):
+    """Waves with new phases carry heat and momentum as the living ones do and live at the same latitudes; an isotropic birth does neither."""
+    from dinosaur import spherical_harmonic
+    from ncore.chaos.models.earth import GlobeOps
+    m, att, _ = earth
+    ops, x, hz = GlobeOps(m, m.substeps), jax.tree.map(lambda s: s[4], att.states), m.coords.horizontal
+    ops.waves = 60.0
+
+    def means(s):
+        u, v = spherical_harmonic.vor_div_to_uv_nodal(hz, s.vorticity * m.eddies, s.divergence * m.eddies)
+        T = hz.to_nodal(s.temperature_variation * m.eddies)
+        return jnp.stack([(u * v).mean(-2), (v * T).mean(-2), (v * v).mean(-2)])
+
+    was = np.asarray(means(x))
+    now, iso = (np.asarray(jax.lax.map(lambda k: means(f(k)), jax.random.split(jax.random.key(6), 600), batch_size=50).mean(0))  # noqa: B023
+                for f in (lambda k: ops.rephased(k, x), lambda k: ops._state(z=ops.born(k, "z", x.vorticity))))
+    like = lambda a, b: (a * b).sum() / np.sqrt((a * a).sum() * (b * b).sum())  # noqa: E731
+    assert all(like(now[i], was[i]) > 0.9 and 0.7 < (now[i] * was[i]).sum() / (was[i] ** 2).sum() < 1.4 for i in range(3))
+    assert np.abs(iso[1]).max() < 0.05 * np.abs(was[1]).max() and like(iso[2], was[2]) < like(now[2], was[2])
+
+
+def test_what_stands_still_is_neither_born_nor_dies(earth):
+    """The usual state of the season has nothing that dies or is born, and births without a death grow more slowly than what is alive."""
+    from ncore.chaos.models.earth import WAVE, EarthParams, GlobeOps
+    m, att, _ = earth
+    turn = jnp.linspace(0.0, 6.0, len(att.track))
+    context = jnp.stack([jnp.sin(turn), jnp.cos(turn)], -1)
+    ops = GlobeOps(m, m.substeps).births(waves=40.0, learnt=lambda: (att.states, context))
+    today, k, terms = ops.at(EarthParams()._replace(context=context[4])), jax.random.key(0), [(0.8, 2.0)]
+    usual, x = today.now, jax.tree.map(lambda s: s[4], att.states)
+
+    def away(size):  # the usual state and the day's departure from it, ``size`` times
+        return type(x)(**{q: getattr(usual, q) + size * (getattr(x, q) - getattr(usual, q)) for q in WAVE})
+
+    one, eight = today.bear(k, away(1.0), terms, 0.1), today.bear(k, away(8.0), terms, 0.1)
+    for q in WAVE:
+        assert float(jnp.abs(getattr(today.renew(k, away(0.0), {"z": terms}, 0.1), q)).max()) < 1e-3 * float(jnp.abs(getattr(one, q)).max())
+        np.testing.assert_allclose(float((getattr(eight, q) ** 2).sum() / (getattr(one, q) ** 2).sum()), 64.0**ops.hold, rtol=0.03)
+
+
+def test_an_eddy_takes_its_temperature_and_pressure_along(earth):
+    """The pressure force of a balanced eddy holds its Coriolis force: little divergence comes out of it, and out of wind alone much.
+    The zonal mean is left as it is."""
+    from ncore.chaos.models.earth import GlobeOps
+    m = earth[0]
+    ops, l = GlobeOps(m, m.substeps), m.l_axis
+    ops.depth = {"z": 0.35}
+    z = 1e-3 * ops.eddies(jax.random.key(1), "z", (len(m.sigma),) + m.eddies.shape) * m.eddies * ((l >= 5) & (l <= 15))
+    wind, rest = ops._state(z=z), ops._state()
+    whole = ops.carry(wind)
+    grow = lambda x: (m.primitive.explicit_terms(x).divergence + m.primitive.implicit_terms(x).divergence) * (l < l[-1])  # noqa: E731
+    force = [float(jnp.sqrt(((grow(x) - grow(rest)) ** 2).mean())) for x in (wind, whole)]
+    assert force[1] < 0.35 * force[0]
+    assert np.allclose(whole.vorticity, wind.vorticity) and float(jnp.abs(whole.temperature_variation * (1.0 - m.eddies)).max()) == 0.0
+    assert float(jnp.abs(whole.log_surface_pressure).max()) > 0.0
 
 
 def test_a_step_with_noise_has_a_derivative(earth):

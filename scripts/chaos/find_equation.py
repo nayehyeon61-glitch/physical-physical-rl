@@ -170,13 +170,14 @@ def summary(ret, info, first, marks, members):
                 each=ret.round(3).tolist(), score_each=info["score_b"].mean(1).round(5).tolist(), **{k: round(float(info[k].mean()), 3) for k in READ if k in info})
 
 
-def table(run, laws, starts, a, members, seed=7):
-    """Every equation on the same starts with the same noise: return, its gain over the first, scores by scale, parts."""
+def table(run, laws, starts, a, members, seed=7, first=None):
+    """Every equation on the same starts with the same noise: return, its gain over the first (or over the returns ``first``), scores by
+    scale, parts."""
     names = list(laws)
     J = max(np.asarray(laws[n]).shape[0] if np.ndim(laws[n]) == 2 else 1 for n in names)
     ret, info = run(np.stack([laws[n] if np.ndim(laws[n]) == 2 else np.repeat(np.asarray(laws[n])[None], J, 0) for n in names]) if J > 1 else np.stack([laws[n] for n in names]),
                     jax.random.split(jax.random.key(seed), len(starts)), starts)
-    return {n: summary(ret[i], {k: v[i] for k, v in info.items()}, ret[0], a.marks, members) for i, n in enumerate(names)}
+    return {n: summary(ret[i], {k: v[i] for k, v in info.items()}, ret[0] if first is None else np.asarray(first), a.marks, members) for i, n in enumerate(names)}
 
 
 def versus(res, one, other):
@@ -250,7 +251,7 @@ def box(a, say):
 
 # the globe's vocabulary: what a run of a day per term and pair can pay for
 GLOBE = ("grad2", "visc.strain", "visc.fast[s]", "hyper.one", "adv[ff]", "adv[fs]", "adv[sf]", "fric[m]", "fric[e]", "fric[f]", "renew.0", "renew.2", "renew.4", "kick.strain")
-FOLLOW = ("renew.8",)  # read from the renewal with the next lower power (``Fit.with_power``)
+FOLLOW = ("renew.8", "birth.0", "birth.2", "birth.4")  # read from the renewal with the same or the next lower power (``Fit.with_power``)
 
 
 def globe(a, say):
@@ -261,16 +262,16 @@ def globe(a, say):
     from ncore.chaos.residual import Residual
     t = tasks.make("earth", data=a.data, residual=a.errors)
     gen, p, truth = t.model, t.p_model, A.sized(t.attractor)
-    import copy
     core = copy.copy(gen)
     core.residual, core.given, core.physics = None, gen.residual, a.given == "physics"
     n = len(truth.track)
     cut = int(a.share * n)
     say(f"ERA5: {n} days, {cut} of them to learn from")
-    pick = lambda names: tuple(v for v in Q.vocabulary(("z", "T"), second=False) if v.name[2:] in names and v.name != "T:fric[m]")  # noqa: E731
+    learnt = lambda: (jax.tree.map(lambda v: v[:cut], truth.states), truth.context[:cut])  # noqa: E731
+    pick = lambda names: tuple(v for v in Q.vocabulary(("z", "T"), second=False, births=True) if v.name[2:] in names and v.name != "T:fric[m]")  # noqa: E731
     terms = pick(GLOBE)
     eq = Q.WithEquation(core, GlobeOps(core, a.every), terms, a.tau * core.day, a.every)
-    eq.ops.depth = dict(zip("zT", a.depth))
+    eq.ops.births(a.depth, a.balanced, a.kin, a.waves, learnt)
     pairs = eq.pairs(truth.states, core.day)
     # the numbers of a state by variable and total wavenumber; divergence and surface pressure follow the other two
     L, K = int(core.wavenumber.max()) + 1, len(core.sigma)
@@ -290,7 +291,7 @@ def globe(a, say):
         sys.exit()
     terms = pick(GLOBE + FOLLOW)
     eq = Q.WithEquation(core, GlobeOps(core, a.every), terms, a.tau * core.day, a.every)
-    eq.ops.depth = dict(zip("zT", a.depth))
+    eq.ops.births(a.depth, a.balanced, a.kin, a.waves, learnt)
     fit = fit.with_power(eq, np.r_[np.arange(L), np.arange(L), 0], float(L - 1))
     starts = np.unique(np.linspace(12, cut - a.horizon - 2, a.starts).astype(int))
     f = pathlib.Path(a.out) / "density.npz"
@@ -372,9 +373,14 @@ def main():
                     "the part of the errors that the state of the air foretells (P + N, as in NeuralGCM)")
     ap.add_argument("--depth", type=float, nargs=2, default=(0.0, 0.0), metavar=("z", "T"), help="globe: over which depth, in sigma, the random eddies of the vorticity and "
                     "of the temperature stay alike (GlobeOps.eddies); 0: one eddy for the whole column")
+    ap.add_argument("--balanced", action="store_true", help="globe: eddies that die or are born take the temperature and the surface pressure with them that belong to "
+                    "their wind (GlobeOps.carry)")
+    ap.add_argument("--kin", action="store_true", help="globe: newborn eddies are random mixtures of the living ones of the same wavenumber (GlobeOps.born)")
+    ap.add_argument("--waves", type=float, help="globe: newborn eddies are the living waves with new phases, alike at latitudes closer than this many degrees (GlobeOps.rephased)")
     ap.add_argument("--pairs", type=int, default=112, help="globe: days whose error is read by every term")
     ap.add_argument("--stop-after-fit", action="store_true")
     ap.add_argument("--only-test", nargs="*", help="no search: test the known equations and these (terms joined by +; hyper.one=0.015+renew.8=0.5 for strengths other than those of the fit)")
+    ap.add_argument("--no-flow", action="store_true", help="do not test the flow matching model once more")
     ap.add_argument("--known", nargs="*", help="with --only-test: which of the known equations beside the given one alone (all if not given)")
     a = ap.parse_args()
     a.marks = tuple(a.marks if a.marks is not None else {"box": (0, 3, 6, 9), "globe": (0, 1, 2, 4, 7)}[a.where])
@@ -388,14 +394,14 @@ def main():
     if a.only_test:  # the equations of the literature and a few of ours, without a search
         laws = {k: (pb.fit.strengths([index[x] for x in v]) if v else np.zeros(eq.n_terms)) for k, v in known.items() if a.known is None or k in ("nothing", *a.known)}
         for q in a.only_test:
-            laws[q] = law_of(q.removesuffix(CONSTANT), index, pb.fit)
+            laws[q] = law_of(q.split("@")[0], index, pb.fit)
         for k, c in laws.items():
             say(f"{k:28s} {({short[i]: round(float(c[i]), 4) for i in np.nonzero(c)[0]})}  one step: takes off {np.round(pb.fit.taken(c, pb.bands), 3)}  likelihood {pb.fit.score(c):.3f}")
         res = judge_all(pb, truth, gen, laws, a, say)
         json.dump(dict(args=vars(a), laws={k: v.tolist() for k, v in laws.items()}, terms=names, test=res), open(out / "known.json", "w"), indent=1)
         run = pb.runner(pb.att, a.members, a.horizon, a.batch)
         starts = np.asarray(pb.learn)[:: max(1, len(pb.learn) // 24)][:24]
-        laws = {k: v for k, v in laws.items() if not k.endswith(CONSTANT)}
+        laws = {k: v for k, v in laws.items() if "@" not in k}
         ret, info = run(np.stack(list(laws.values())), jax.random.split(jax.random.key(11), len(starts)), starts)
         for i, k in enumerate(laws):
             d = ret[i] - ret[0]
@@ -480,14 +486,25 @@ def main():
                             for s, v in archive.items()]), open(out / "equation.json", "w"), indent=1)
 
 
-CONSTANT = "@constant"  # after an equation of --only-test: with epsilon held at its mean over the days learnt from
-
-
-def constant(eq, states):
-    """``eq`` with the turnover rates, and so epsilon, held at their mean over ``states``."""
+def variant(eq, options, states):
+    """``eq`` as the options after an equation of --only-test say (``z:renew.2=1.2@kin@balanced``): "constant": epsilon held at its mean
+    over ``states``; "kin", "balanced", "depth=0.35", "waves=40": how eddies are born on the globe (``GlobeOps``); "grow=0.33": random stresses that the attractor
+    holds back (``WithEquation.settled``)."""
     eq = copy.copy(eq)
     eq.ops = copy.copy(eq.ops)
-    eq.ops.held = jax.lax.map(eq.ops.turn, states.x, batch_size=32).mean(0)
+    for q in options:
+        if q == "constant":
+            eq.ops.held = jax.lax.map(eq.ops.turn, states.x, batch_size=32).mean(0)
+        elif q in ("kin", "balanced") and hasattr(eq.ops, q):
+            setattr(eq.ops, q, True)
+        elif q.startswith("depth=") and hasattr(eq.ops, "depth"):
+            eq.ops.depth = dict.fromkeys(eq.fields, float(q[6:]))
+        elif q.startswith("waves=") and hasattr(eq.ops, "waves"):
+            eq.ops.waves = float(q[6:])
+        elif q.startswith("grow="):
+            eq = eq.settled(states.x, float(q[5:]))
+        else:
+            raise ValueError(f"no option @{q}")
     return eq
 
 
@@ -505,18 +522,22 @@ def judge_all(pb, truth, gen, laws, a, say):
     score by scale) and against the truth's attractor."""
     eq = pb.eq
     final = pb.runner(truth, a.members, a.test_horizon or a.horizon, a.batch, judge=False)
-    H, still = a.test_horizon or a.horizon, {k: v for k, v in laws.items() if k.endswith(CONSTANT)}
-    res = table(final, {k: v for k, v in laws.items() if k not in still}, pb.test, a, a.members)
-    if still:
-        some = np.linspace(1, int(a.share * len(truth.track)) - 1, 192).astype(int)  # of the part that is learnt from
-        follows, pb.eq = pb.eq, constant(pb.eq, jax.tree.map(lambda v: v[some], truth.states))
-        res.update({k: v for k, v in table(pb.runner(truth, a.members, H, a.batch, judge=False), {"nothing": 0.0 * next(iter(still.values())), **still}, pb.test, a, a.members).items() if k != "nothing"})
-        pb.eq = follows
-    env = EnsembleEnv(Wrapped(gen), pb.p, EnvConfig(horizon=H, clip=5.0, centred=a.around == "analysis", **DENSITY), None, a.members)
-    f = jax.jit(lambda k, i: jax.lax.map(lambda q: (lambda tr, info, ret: (ret, info))(*env.rollout(lambda c, o: c, jnp.zeros(gen.n_terms), q[0], truth, q[1])), (k, i), batch_size=a.batch))
-    ret, info = f(jax.random.split(jax.random.key(7), len(pb.test)), jnp.asarray(pb.test, jnp.int32))
+    H, ways = a.test_horizon or a.horizon, {}
+    for k, v in laws.items():
+        ways.setdefault(tuple(k.split("@")[1:]), {})[k] = v
+    res = table(final, ways.pop(()), pb.test, a, a.members)
+    some = np.linspace(1, int(a.share * len(truth.track)) - 1, 192).astype(int)  # of the part that is learnt from
+    follows = pb.eq
+    for options, those in ways.items():
+        pb.eq = variant(follows, options, jax.tree.map(lambda v: v[some], truth.states))
+        res.update(table(pb.runner(truth, a.members, H, a.batch, judge=False), those, pb.test, a, a.members, first=next(iter(res.values()))["each"]))
+    pb.eq = follows
     first = next(iter(laws))
-    res["flow matching model"] = summary(ret, info, res[first]["each"], a.marks, a.members)
+    if not a.no_flow:
+        env = EnsembleEnv(Wrapped(gen), pb.p, EnvConfig(horizon=H, clip=5.0, centred=a.around == "analysis", **DENSITY), None, a.members)
+        f = jax.jit(lambda k, i: jax.lax.map(lambda q: (lambda tr, info, ret: (ret, info))(*env.rollout(lambda c, o: c, jnp.zeros(gen.n_terms), q[0], truth, q[1])), (k, i), batch_size=a.batch))
+        ret, info = f(jax.random.split(jax.random.key(7), len(pb.test)), jnp.asarray(pb.test, jnp.int32))
+        res["flow matching model"] = summary(ret, info, res[first]["each"], a.marks, a.members)
     for k, v in res.items():
         say(f"{k:32s} return {v['ret']:.3f}  gain {v['gain']:+.3f} +- {v['gain_se']:.3f}  score {np.round(v['score'], 3).tolist()}  spread/error {np.round(v['spread_over_error'], 2).tolist()}  weakest {weakest(v)[:2]}")
         say(f"{'':32s} structures die and are born at the rate {v['dying']['rate']} per step between the leads {v['dying']['edges']}")

@@ -38,6 +38,7 @@ model is the deterministic one.
 """
 from __future__ import annotations
 
+import copy
 import datetime as dt
 from typing import Any, NamedTuple
 
@@ -121,6 +122,7 @@ class Earth(Corrected, Sphere):
         # of every number of ``flat``: its total wavenumber, its variable and layer, and its weight in the total energy
         # (m^2/s^2: winds from vorticity and divergence, cp T^2 / T_ref and R T_ref (ln p_s)^2, all over 2)
         self.wavenumber = np.tile(l_mesh.reshape(-1)[self.kept], 3 * layers + 1)
+        self.mode_of = np.abs(m_mesh.reshape(-1)[self.kept])  # the zonal wavenumber of one layer's numbers
         self.part = np.repeat(np.arange(3 * layers + 1), self.kept.size)
         el, t_ref, R = np.maximum(l_mesh.reshape(-1)[self.kept], 1.0), float(np.mean(self.ref)), float(self.specs.R)
         wind = np.sqrt(self.dsig)[:, None] / np.sqrt(el * (el + 1.0))[None]
@@ -324,6 +326,9 @@ class Earth(Corrected, Sphere):
         return self._with(x, x.vorticity + dvor * size / moved)
 
 
+WAVE = ("vorticity", "divergence", "temperature_variation", "log_surface_pressure")
+
+
 class GlobeOps:
     """What the terms of ``ncore.chaos.equation`` are made of, for a state of ``Earth``: the equations of the vorticity ("z") and of
     the temperature ("T") on every layer, with the same terms as in the box of stage 1. Lengths are in radii of the earth; the
@@ -338,7 +343,14 @@ class GlobeOps:
         n = self.hz.nodal_shape[0]
         self.im = 1j * np.arange(n // 2 + 1, dtype=np.float32)[:, None]
         self.n, self.tan, self.sec = n, (model.sin_lat / model.cos_lat).astype(np.float32), (1.0 / model.cos_lat).astype(np.float32)
-        self.f = None  # set by ``finish``
+        self.coriolis = (2.0 * float(model.specs.angular_velocity) * model.sin_lat).astype(np.float32)
+        # the pressure force of every layer, Phi + R T_ref ln p_s, to the temperature of every layer and ln p_s: T = -(1/R) dP/d ln sigma
+        # between the neighbours, and what the lowest layer's P holds beyond its own geopotential is the surface pressure's
+        K, R, ln = len(model.sigma), float(model.specs.R), np.log(np.asarray(model.sigma, np.float64))
+        lo, hi = np.maximum(np.arange(K) - 1, 0), np.minimum(np.arange(K) + 1, K - 1)
+        T = (np.eye(K)[lo] - np.eye(K)[hi]) / (R * (ln[hi] - ln[lo]))[:, None]
+        low = primitive_equations.get_geopotential_weights_sigma(model.coords.vertical, R)[-1]
+        self.mass = np.concatenate([T, (np.eye(K)[-1:] - low[None] @ T) / (R * float(np.mean(model.ref)))]).astype(np.float32)  # [K + 1, K]
 
     def _dx(self, f):
         """The zonal derivative of a grid field."""
@@ -388,35 +400,150 @@ class GlobeOps:
         return self._state(**d)
 
     held = None  # the turnover rates, if they are not to follow the flow (a constant epsilon, for comparison)
-    depth = {}  # {"z": D, "T": D}: over which depth (in sigma) the random eddies of a field stay alike; left out: one eddy for the whole column
+    # {"z": D, "T": D}: over which depth (in sigma) the random numbers of a field stay alike; left out: one eddy for the whole column in the
+    # renewal, and a new stress in every layer
+    depth = {}
 
-    def eddies(self, key, field: str, shape):
-        """``[layer, m, l]`` random numbers of variance 1, new in every (m, l) and alike in layers that lie close to each other: the
-        correlation of two layers is exp(-|sigma - sigma'| / D). The errors of a day are far from being the same in a whole column
-        (a quarter to a half of their energy is), and eddies that are the same in all layers move the pressure fields too much and
-        the temperature too little. The backscatter of ECMWF had the same fault and the same cure (Palmer et al. 2009, 5.2.2)."""
-        D = self.depth.get(field, 0.0)
+    def noise(self, key, field: str, shape):
+        """``[.., layer, x, y]`` random numbers of variance 1, alike in layers that lie close to each other: the correlation of two layers
+        is exp(-|sigma - sigma'| / D). The errors of a day are far from being the same in a whole column (a quarter to a half of their
+        energy is), and just as far from being new in every layer (neighbours correlate by 0.6 to 0.75). Eddies that are the same in all
+        layers move the pressure fields too much and the temperature too little. The backscatter of ECMWF had the same fault and the
+        same cure (Palmer et al. 2009, 5.2.2)."""
+        new, D = jax.random.normal(key, shape), self.depth.get(field, 0.0)
         if not D:
-            return jnp.broadcast_to(jax.random.normal(key, shape[-2:]), shape)
-        new = jax.random.normal(key, shape)
+            return new
         s = np.asarray(self.m.sigma)
         like = np.exp(-np.abs(s[:, None] - s[None]) / D).astype(np.float32)
-        return jnp.einsum("ij,j...->i...", jnp.asarray(np.linalg.cholesky(like)), new)
+        return jnp.einsum("ij,...jxy->...ixy", jnp.asarray(np.linalg.cholesky(like)), new)
+
+    def eddies(self, key, field: str, shape):
+        """``[layer, m, l]`` the random eddies of the renewal: ``noise``, or without a depth one for the whole column."""
+        if not self.depth.get(field, 0.0):
+            return jnp.broadcast_to(jax.random.normal(key, shape[-2:]), shape)
+        return self.noise(key, field, shape)
+
+    balanced = False  # True: eddies that die or are born take the temperature and the surface pressure with them that belong to their wind
+
+    def carry(self, d):
+        """The change ``d`` of the state with the temperature and the surface pressure that belong to its eddies' vorticity, in geostrophic
+        and hydrostatic balance: lap P = div(f grad psi), dP/d ln sigma = -R T. The eddies of the air keep this balance (their temperature
+        and the balanced one correlate by 0.8 to 0.97), and so do the errors of a day in part. An eddy of wind alone is torn apart by
+        gravity waves, and it leaves the temperature as it was."""
+        hz, m = self.hz, self.m
+        gx, gy = hz.cos_lat_grad(hz.inverse_laplacian(d.vorticity * m.eddies))
+        F = tuple(hz.to_modal(self.coriolis * self.sec**2 * hz.to_nodal(g)) for g in (gx, gy))
+        P = hz.inverse_laplacian(hz.div_cos_lat(F))
+        Y = jnp.einsum("ij,j...->i...", self.mass, P) * m.eddies
+        return primitive_equations.State(vorticity=d.vorticity, divergence=d.divergence, temperature_variation=d.temperature_variation + Y[:-1],
+                                         log_surface_pressure=d.log_surface_pressure + Y[-1:])
 
     def turn(self, x):
-        """[layer, l] how fast the eddies of every wavenumber turn over now, per unit of time: what makes epsilon a function of time."""
+        """``[l]`` how fast the eddies of every wavenumber turn over now in the vertical mean, per unit of time: what makes epsilon a
+        function of time."""
         return self.m.turnover(x.vorticity) if self.held is None else self.held
+
+    kin = False  # True: the newborn eddies are mixtures of the living ones
+
+    def born(self, key, field: str, f):
+        """``[layer, m, l]`` newborn eddies with the energy that the eddies of ``f`` have in every layer and at every total wavenumber:
+        random numbers of that size (``eddies``), or with ``kin`` a random mixture of the living eddies of the same wavenumber,
+        sum_m' f(m', l) g(m', m, l) / sqrt(n). A mixture has the same energy and also the vertical structure of the eddies of the day,
+        so that what is born is like what has died, and there is nothing to set."""
+        m = self.m
+        if self.kin:
+            g = jax.random.normal(key, f.shape[-2:-1] + f.shape[-2:])
+            return jnp.einsum("kal,aml->kml", f * m.eddies, g) / jnp.sqrt(jnp.asarray(m.eddies_n))
+        size = root((f**2 * m.eddies).sum(-2) / m.eddies_n)
+        return size[:, None, :] * self.eddies(key, field, f.shape)
+
+    waves = None  # in degrees of latitude: the newborn eddies are the living waves with new phases, alike over this distance
+    wide = 40.0  # the same distance for births without a death
+
+    still = now = None  # ``season``: the waves that stand still, for the times of the year and for the day at hand
+
+    def births(self, depth=(0.0, 0.0), balanced=False, kin=False, waves=None, learnt=None):
+        """Sets how the eddies of a renewal are born. ``learnt()``: the states and the times of the year of the days that ``season``
+        learns from; ``waves`` and the births without a death need them."""
+        self.depth, self.balanced, self.kin, self.waves = dict(zip("zT", depth)), balanced, kin, waves
+        if learnt is not None:
+            self.season(*learnt())
+        return self
+
+    def season(self, states, context):
+        """Learns from the days ``states`` the mean state of every time of the year (``still``), and how much energy the eddies that
+        depart from it have as a rule and how fast they turn over (``usual``). The waves of the mean state are held in their places
+        by the mountains and the coasts, so chance does not shift them: with ``waves`` only what departs from them dies and is born.
+        (The surface pressure is the clearest case, for its waves are above all the mountains themselves.)"""
+        H = harmonics(context)
+        W = jnp.linalg.solve(H.T @ H, H.T)
+        self.still = primitive_equations.State(**{k: jnp.tensordot(W, getattr(states, k), 1) for k in WAVE})
+        self.now = jax.tree.map(lambda v: v[0], self.still)  # the year's mean, until ``at`` is told the day
+
+        def one(q):
+            x, h = q
+            return self.alive(x.vorticity - jnp.tensordot(h, self.still.vorticity, 1)), self.m.turnover(x.vorticity)
+
+        self.usual = tuple(v.mean(0) for v in jax.lax.map(one, (primitive_equations.State(**{k: getattr(states, k) for k in WAVE}), H), batch_size=64))
+
+    def at(self, p):
+        """These operators on the day of the year that ``p`` stands for."""
+        if self.still is None:
+            return self
+        new, h = copy.copy(self), harmonics(p.context)
+        new.now = jax.tree.map(lambda v: jnp.tensordot(h, v[:h.shape[0]], 1), self.still)
+        return new
+
+    def rephased(self, key, x):
+        """The eddies of ``x`` as the same waves with new phases: every zonal wavenumber is multiplied by a random complex number of
+        variance 1, the same one in all layers and for all variables, and alike at latitudes closer than ``waves`` degrees. What is
+        quadratic in the waves and averaged along a circle of latitude stays as it is in the mean: the energy at every latitude, the
+        poleward flux of heat, and that of momentum as far as the phase turns slowly with latitude. So the newborn eddies have the EP
+        flux of the living ones, live where they live, and have their winds, temperatures and pressures in the same balance."""
+        m, hz, lat = self.m, self.hz, np.degrees(np.arcsin(np.asarray(self.m.sin_lat, np.float64)))
+        like = np.exp(-0.5 * ((lat[:, None] - lat[None]) / max(self.waves or self.wide, 1e-3)) ** 2) + 1e-4 * np.eye(lat.size)
+        g = jax.random.normal(key, (2, self.n // 2 + 1, lat.size)) @ jnp.asarray(np.linalg.cholesky(like).T / np.sqrt(2.0), jnp.float32)
+        g = g[0] + 1j * g[1]
+
+        def one(v):
+            return hz.to_modal(jnp.fft.irfft(jnp.fft.rfft(hz.to_nodal(v * m.eddies), axis=-2) * g, n=self.n, axis=-2)) * m.eddies
+
+        return primitive_equations.State(**{k: one(getattr(x, k)) for k in WAVE})
+
+    usual = None  # the energy and the turnover rate of the travelling eddies by total wavenumber in the mean over the attractor (``season``)
+    hold = 1.0 / 3.0  # the power of the living energy with which the energy grows that is born in a day
+
+    def alive(self, vorticity):
+        """``[l]`` the eddies' mean square vorticity at every total wavenumber, in the mean over the layers."""
+        return jnp.tensordot(self.m.dsig, (vorticity**2 * self.m.eddies).sum(-2), 1)
+
+    def bear(self, key, x, terms, h):
+        """Births without a death: in the time ``h`` the travelling waves get new ones beside them (``rephased``), whose energy at the
+        total wavenumber l is  2 h R (l / l_c)^p E (E(t) / E)^hold  for the term of power p, with E and R the usual energy and the
+        usual turnover rate on the attractor. That the living energy enters with a power below 1 is what ERA5 says: from day to day
+        the energy of a day's errors grows as the power 0.3 to 0.4 of the energy of the small eddies, and hardly at all with that of
+        the large ones. With the power 1 or more every storm would breed the next, and a run can leave the attractor for good."""
+        m, l = self.m, self.m.l_axis / self.k_c
+        x = primitive_equations.State(**{k: getattr(x, k) - (0.0 if self.now is None else getattr(self.now, k)) for k in WAVE})
+        E, R = self.usual
+        share = (self.alive(x.vorticity) / jnp.maximum(E, 1e-30) + 1e-3) ** (self.hold - 1.0)
+        size = root(2.0 * h * R * sum(jax.nn.relu(c) ** 2 * l**p for c, p in terms) * share)
+        return jax.tree.map(lambda v: size * v, self.rephased(key, x))
 
     def renew(self, key, x, ren, h, quiet=False):
         """Every eddy forgets a share of itself and a random one of the same size takes its place (``Earth.kick``)."""
         m, out = self.m, {}
         turn, l = self.turn(x), m.l_axis / self.k_c
+        if self.waves is not None:  # the whole wave dies and is born, with everything that belongs to it
+            z, T = (sum(jax.nn.relu(c) ** 2 * l**p for c, p in ren.get(q, [])) for q in "zT")
+            x = primitive_equations.State(**{k: getattr(x, k) - (0.0 if self.now is None else getattr(self.now, k)) for k in WAVE})
+            keep, new = {k: jnp.exp(-(z + (T if k == "temperature_variation" else 0.0)) * turn * h) for k in WAVE}, None if quiet else self.rephased(key, x)
+            return primitive_equations.State(**{k: m.eddies * ((v - 1.0) * getattr(x, k) + (0.0 if quiet else root(1.0 - v**2) * getattr(new, k))) for k, v in keep.items()})
         for j, (q, terms) in enumerate(ren.items()):
             f = x.vorticity if q == "z" else x.temperature_variation
             keep = jnp.exp(-sum(jax.nn.relu(c) ** 2 * l**p for c, p in terms) * turn * h)
-            size = root((f**2 * m.eddies).sum(-2) / m.eddies_n)
-            xi = 0.0 if quiet else self.eddies(jax.random.fold_in(key, j), q, f.shape)
-            out[q] = m.eddies * ((keep - 1.0) * f + (root(1.0 - keep**2) * size)[:, None, :] * xi)
+            new = 0.0 if quiet else self.born(key if self.kin else jax.random.fold_in(key, j), q, f)  # one mixture for all the fields
+            out[q] = m.eddies * ((keep - 1.0) * f + root(1.0 - keep**2) * new)
         return self._state(**out)
 
     def advance(self, x, p):
