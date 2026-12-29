@@ -13,13 +13,17 @@ LLM 없이 가는 새 방향입니다. 불완전한 모델에 물리 보정 항�
 제안하며, 어트랙터는 flow matching으로 생성할 수 있습니다. 1단계는 HydroGym의 Kolmogorov 흐름과 2층 준지균 모델,
 2단계는 Dinosaur 코어이고 참 계는 **ERA5 자체**입니다.
 
+2단계의 대기는 스케일별로도 읽습니다(전파수별 스펙트럼과 캐스케이드, 로스비 파동과 파속). 예보는 위상 공간의 확률
+밀도로 보고(리우빌 방정식), 스케일마다 궤적을 따라갈 수 있는 선행 시간을 재서 강화학습 로드맵의 조건으로 씁니다.
+
 설계, 결과(풀리지 않은 것 포함), 실행 방법은 [`docs/chaos_rl.md`](docs/chaos_rl.md)에 있습니다.
 
 ```bash
-python -m pytest tests/test_chaos_*.py                                  # 28개
+python -m pytest tests/test_chaos_*.py                                  # 43개
 python scripts/chaos/train.py --task kolmogorov --generations 40        # 1단계 (hydrogym[jax] 필요)
 python scripts/chaos/era5_fetch.py --out data/era5                      # ERA5 2010~2019, 1.6 GB, 1분
 python scripts/chaos/train.py --task earth --data data/era5             # 2단계, ERA5가 환경
+python scripts/chaos/diagnose.py --data data/era5                       # 스케일, 로스비 파동, 예보 밀도, 생성 어트랙터 검증
 ```
 
 아래부터는 기존 탐색 코드(`scripts/discovery`)의 설명입니다.
