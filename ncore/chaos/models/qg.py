@@ -28,6 +28,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from ncore.chaos import plane
 from ncore.chaos.spectral import Grid, imex_step
 
 
@@ -45,7 +46,7 @@ class QGParams(NamedTuple):
 # conservative (they do no work: <psi c> = 0) and heat is an exchange with the outside (the sun).
 TERMS = (("drag1.m", "mech", "m", 1.0, True), ("drag1.e", "mech", "e", 1.0, True), ("drag2.m", "mech", "m", 1.0, True),
          ("drag2.e", "mech", "e", 1.0, True), ("therm.m", "therm", "m", 0.2, True), ("therm.e", "therm", "e", 0.2, True),
-         ("heat", "therm", "m", 2.0, False), ("beta", "mech", "e", 8.0, False), ("topo.m", "mech", "m", 4.0, False),
+         ("heat", "therm", "m", 0.2, False), ("beta", "mech", "e", 8.0, False), ("topo.m", "mech", "m", 4.0, False),
          ("topo.e", "mech", "e", 4.0, False), ("visc.m", "mech", "m", 0.01, True), ("visc.e", "mech", "e", 0.01, True))
 TERM_NAMES = tuple(t[0] for t in TERMS)
 
@@ -166,3 +167,17 @@ class QG:
         return dict(psi=g.ifft(psi), dpsi=g.ifft(dpsi), u=g.ifft(-g.dy(psi)), v=g.ifft(g.dx(psi)), zeta=g.ifft(g.lap(psi)), q=g.ifft(q_hat),
                     W=g.ifft(W), R=g.ifft(R), mech=g.ifft(sub + o["corr_mech"]), hb=p.topo * self.hb_unit, F=p.F, beta=p.beta,
                     irr_pv=g.ifft(sub + o["irr_mech"] + heat(R_damp)), corr_pv=g.ifft(o["corr_mech"] + heat(o["corr_R"])))
+
+    # ---- what the attractor and the environment ask of a model (``ncore.chaos.attractor``)
+    def blocks(self, q_hat, p: QGParams, a=None):
+        return plane.feature_blocks(self.grid, self.fields(q_hat, p, a))
+
+    def track(self, q_hat, p: QGParams):
+        return self.grid.ifft(self.invert(q_hat, p.F))
+
+    def perturb(self, key, q_hat, size, F: float = QGParams().F):
+        """Add a random large-scale stream function of rms ``size`` to both layers."""
+        g = self.grid
+        k = np.sqrt(np.asarray(g.K2))
+        r = g.ifft(((k >= 1) & (k <= 6)) * g.fft(jax.random.normal(key, (2, g.nx, g.ny))))
+        return q_hat + self.pv(g.fft(size * r / jnp.sqrt((r**2).mean())), F).astype(q_hat.dtype)
