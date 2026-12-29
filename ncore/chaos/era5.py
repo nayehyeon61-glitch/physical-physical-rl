@@ -53,9 +53,10 @@ class Store:
         self.level = self._array("level", (0,)).astype(np.float64) * 100.0  # Pa
         self.lat = np.radians(self._array("latitude", (0,)))
         self.lon = np.radians(self._array("longitude", (0,)))
-        units = self.meta["time/.zattrs"]["units"]  # "hours since 1959-01-01"
-        self.t0 = dt.datetime.fromisoformat(units.split("since")[1].strip()[:10])
-        self.hours = int(units.split()[0] == "hours")
+        if "time/.zattrs" in self.meta:  # (a climatology has none)
+            units = self.meta["time/.zattrs"]["units"]  # "hours since 1959-01-01"
+            self.t0 = dt.datetime.fromisoformat(units.split("since")[1].strip()[:10])
+            self.hours = int(units.split()[0] == "hours")
         self.step_hours = 6
 
     def _get(self, key: str) -> bytes:
