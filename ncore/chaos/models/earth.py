@@ -462,11 +462,10 @@ class GlobeOps:
 
     still = now = None  # ``season``: the waves that stand still, for the times of the year and for the day at hand
 
-    def births(self, depth=(0.0, 0.0), balanced=False, kin=False, waves=None, learnt=None, place=0.0, thin=0.0, lean=0.0):
+    def births(self, depth=(0.0, 0.0), balanced=False, kin=False, waves=None, learnt=None):
         """Sets how the eddies of a renewal are born. ``learnt()``: the states and the times of the year of the days that ``season``
-        learns from; ``waves`` and the births without a death need them. ``place``: ``placed``; ``thin``: ``chance``; ``lean``: ``rephased``."""
+        learns from; ``waves`` and the births without a death need them."""
         self.depth, self.balanced, self.kin, self.waves = dict(zip("zT", depth)), balanced, kin, waves
-        self.place, self.thin, self.lean = float(place or 0.0), float(thin or 0.0), float(lean or 0.0)
         if learnt is not None:
             self.season(*learnt())
         return self
@@ -495,22 +494,46 @@ class GlobeOps:
         new.now = jax.tree.map(lambda v: jnp.tensordot(h, v[:h.shape[0]], 1), self.still)
         return new
 
-    thin = 0.0  # in scale heights: over which depth the births are alike that are alike at all scales; 0: through the whole column
-    lean = 0.0  # the share of the births that lean against the living waves (``mirror``)
+    # how whole waves are born beside the living ones, the ``FORMS`` of ncore.chaos.equation (numbers, or traced in the search)
+    thin = loose = lean = hold = place = 0.0
+    parts = leans = placing = False  # what the births can do at all: differ from layer to layer, lean the other way, choose their places
+    # what is known of the forms from ERA5's errors of one day (docs/chaos_loop.md, turns 10 and 15 to 19): where the search begins
+    measured = {"memory": 1.0, "thin": 1.0 / 0.55, "loose": 0.5, "lean": 0.6, "hold": 2.0 / 3.0, "place": 0.3}
+
+    def able(self, forms):
+        """These operators with births that can have the ``forms``."""
+        new = copy.copy(self)
+        new.parts, new.leans, new.placing = "thin" in forms or "loose" in forms, "lean" in forms, "place" in forms
+        return new
+
+    def made(self, **how):
+        """These operators with births of these forms: ``made(thin=1.8, lean=0.6)``."""
+        new = copy.copy(self)
+        new.__dict__.update(how)
+        return new
 
     def numbers(self, key):
         """The random numbers of a birth: two for every zonal wavenumber and latitude, and two more for the waves that lean the other way."""
-        return jax.random.normal(key, (4 if self.lean else 2, self.n // 2 + 1, np.size(self.m.sin_lat)))
+        return jax.random.normal(key, (4 if self.leans else 2, self.n // 2 + 1, np.size(self.m.sin_lat)))
 
     def chance(self, key):
-        """The random numbers of the births that are alike at all scales: ``numbers``. With ``thin`` others for the wind and for the temperature of every
-        layer, those of two layers as like as exp(-|d ln sigma| / thin)."""
-        if not self.thin:
+        """The random numbers of the births that are alike at all scales: ``numbers``, or if these births differ from layer to layer some for the wind and
+        others for the temperature of every layer ``[2, layers, ..]``, which ``tied`` ties to each other."""
+        if not self.parts:
             return self.numbers(key)
+        K = np.size(self.m.sigma)
+        g = jax.vmap(self.numbers)(jax.random.split(key, 2 * K))
+        return g.reshape((2, K) + g.shape[1:])
+
+    def tied(self, g):
+        """The numbers of ``chance`` as the births take them: those of two layers are as like as exp(-thin |d ln sigma|), and the share ``loose`` of the
+        temperature's is its own, the rest the wind's in the same layer. The births carry heat to the poles in so far as the two go together."""
+        if not self.parts:
+            return g
         ln = np.log(np.asarray(self.m.sigma, np.float64))
-        like = np.exp(-np.abs(ln[:, None] - ln) / self.thin) + 1e-6 * np.eye(ln.size)
-        g = jax.vmap(self.numbers)(jax.random.split(key, 2 * ln.size))
-        return jnp.einsum("kq,vqcml->vkcml", jnp.asarray(np.linalg.cholesky(like), jnp.float32), g.reshape((2, ln.size) + g.shape[1:]))
+        like = jnp.exp(-self.thin * jnp.asarray(np.abs(ln[:, None] - ln), jnp.float32)) + 1e-4 * jnp.eye(ln.size)
+        g = jnp.einsum("kq,vqcml->vkcml", jnp.linalg.cholesky(like), g)
+        return jnp.stack([g[0], root(1.0 - self.loose) * g[0] + root(self.loose) * g[1]])
 
     def mirror(self, x):
         """The eddies of ``x`` leaning the other way over the latitudes. Every zonal wavenumber is a sum of waves that each have one shape over the
@@ -545,7 +568,7 @@ class GlobeOps:
         quadratic in the waves and averaged along a circle of latitude stays as it is in the mean: the energy at every latitude, the
         poleward flux of heat, and that of momentum as far as the phase turns slowly with latitude. So the newborn eddies have the EP
         flux of the living ones, live where they live, and have their winds, temperatures and pressures in the same balance.
-        ``chance``: these random numbers and not the key's. They may differ from layer to layer and between wind and temperature (``thin``).
+        ``chance``: these random numbers and not the key's. They may differ from layer to layer and between wind and temperature (``tied``).
         ``lean``: this share of the newborn energy leans the other way (``mirror``), and the flux of momentum that is born is 1 - 2 lean times that of
         the living waves. A grown wave feeds the jets; what ERA5 gives birth to in a day carries heat to the poles as the living waves do
         (0.65 of theirs for the same energy) but takes momentum out of the jets (-0.21): it is a wave at the beginning of its life."""
@@ -555,16 +578,15 @@ class GlobeOps:
         g = g @ jnp.asarray(np.linalg.cholesky(like).T / np.sqrt(2.0), jnp.float32)
         g = jnp.moveaxis(g[..., 0::2, :, :] + 1j * g[..., 1::2, :, :], -3, 0)  # [the living waves, those that lean the other way]
         to = lambda v: jnp.fft.rfft(hz.to_nodal(v * m.eddies), axis=-2)  # noqa: E731
-        shares = ((x, 1.0),) if not self.lean else ((x, 1.0 - self.lean), (self.mirror(x), self.lean))
+        shares = ((x, 1.0),) if not self.leans else ((x, 1.0 - self.lean), (self.mirror(x), self.lean))
 
         def one(k):
             own = lambda g: g if g.ndim == 2 else g[1] if k == "temperature_variation" else g[0, -1:] if k == "log_surface_pressure" else g[0]  # noqa: E731
-            return hz.to_modal(jnp.fft.irfft(sum(np.sqrt(share) * to(getattr(y, k)) * own(g[i]) for i, (y, share) in enumerate(shares)), n=self.n, axis=-2)) * m.eddies
+            return hz.to_modal(jnp.fft.irfft(sum(root(share) * to(getattr(y, k)) * own(g[i]) for i, (y, share) in enumerate(shares)), n=self.n, axis=-2)) * m.eddies
 
         return primitive_equations.State(**{k: one(k) for k in WAVE})
 
     usual = None  # the energy and the turnover rate of the travelling eddies by total wavenumber in the mean over the attractor (``season``)
-    hold = 1.0 / 3.0  # the power of the living energy with which the energy grows that is born in a day
 
     def alive(self, vorticity):
         """``[l]`` the eddies' mean square vorticity at every total wavenumber, in the mean over the layers."""
@@ -572,26 +594,25 @@ class GlobeOps:
 
     def bear(self, key, x, terms, h, chance=None):
         """Births without a death: in the time ``h`` the travelling waves get new ones beside them (``rephased``), whose energy at the
-        total wavenumber l is  2 h R (l / l_c)^p E (E(t) / E)^hold  for the term of power p, with E and R the usual energy and the
+        total wavenumber l is  2 h R (l / l_c)^p E (E(t) / E)^(1 - hold)  for the term of power p, with E and R the usual energy and the
         usual turnover rate on the attractor. That the living energy enters with a power below 1 is what ERA5 says: from day to day
         the energy of a day's errors grows as the power 0.3 to 0.4 of the energy of the small eddies, and hardly at all with that of
         the large ones. With the power 1 or more every storm would breed the next, and a run can leave the attractor for good.
         The power ``None`` is the same share at all wavenumbers, with the rate of the fastest eddies in the place of R (l / l_c)^p: the
         largest waves turn over in weeks, and yet a twentieth of their energy is new every day. ``chance``: these births take the
-        random numbers given here, which remember those of the step before (``WithEquation.memory``)."""
+        random numbers given here, which remember those of the step before (born.memory)."""
         l = self.m.l_axis / self.k_c
         x = primitive_equations.State(**{k: getattr(x, k) - (0.0 if self.now is None else getattr(self.now, k)) for k in WAVE})
         E, R = self.usual
-        share = (self.alive(x.vorticity) / jnp.maximum(E, 1e-30) + 1e-3) ** (self.hold - 1.0)
+        share = (self.alive(x.vorticity) / jnp.maximum(E, 1e-30) + 1e-3) ** -self.hold
         size = lambda those: root(2.0 * h * sum(jax.nn.relu(c) ** 2 * (R.max() if p is None else R * l**p) for c, p in those) * share)  # noqa: E731
-        if chance is None and self.thin:
+        if chance is None and self.parts:
             chance = self.chance(jax.random.fold_in(key, 1))
-        kinds = [(terms, None)] if chance is None else [([q for q in terms if q[1] is None], chance), ([q for q in terms if q[1] is not None], None)]
+        kinds = [(terms, None)] if chance is None else [([q for q in terms if q[1] is None], self.tied(chance)), ([q for q in terms if q[1] is not None], None)]
         new = [jax.tree.map(lambda v: size(those) * v, self.rephased(key, x, nu)) for those, nu in kinds if those]  # noqa: B023
         new = jax.tree.map(lambda *v: sum(v), *new)
-        return self.placed(new, x) if self.place else new
+        return self.placed(new, x) if self.placing else new
 
-    place = 0.0  # the power of the living eddies' energy at a place with which the energy grows that is born there
     near = 0.1256  # what counts as one place: a Gaussian of this width, in radii of the earth (800 km)
 
     def placed(self, new, x):

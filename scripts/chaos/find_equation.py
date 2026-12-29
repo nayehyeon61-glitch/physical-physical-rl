@@ -20,6 +20,7 @@ cross-entropy method on the reward for the structures that are kept.
 """
 import argparse
 import copy
+import itertools
 import json
 import pathlib
 import sys
@@ -103,20 +104,20 @@ def path(fit, n_terms, max_len, least=1e-3):
 
 def lasting(pb, a):
     """``f(coeffs [B, K])``: the reward per step ``[B]`` that free runs of ``a.long`` steps get from the attractor's regions after the
-    first ``a.long_skip``, and the share ``[B]`` of the runs that have not been lost at the end. ``a.long_top`` equations at a time."""
+    first ``a.long_skip``, and the share ``[B]`` of the runs that have not been lost at the end. Four equations at a time."""
     go = generate.wanderer(pb.eq, pb.p, pb.att)
     far = np.linspace(int(pb.learn.min()), int(a.share * pb.att.track.shape[0]) - a.long - 2, a.long_starts).astype(int)
     size = 5.0 * np.sqrt((np.asarray(pb.att.track) ** 2).mean())
 
-    def f(coeffs, seed=0):
+    def f(coeffs, seed=0, some=4):
         out = []
-        for b in range(0, len(coeffs), a.long_top):
-            c = np.zeros((a.long_top, pb.eq.n_terms), np.float32)  # always the same shape, so that it is compiled once
-            c[: len(coeffs[b:b + a.long_top])] = coeffs[b:b + a.long_top]
-            i = np.tile(far, a.long_top)
+        for b in range(0, len(coeffs), some):
+            c = np.zeros((some, pb.eq.n_terms), np.float32)  # always the same shape, so that it is compiled once
+            c[: len(coeffs[b:b + some])] = coeffs[b:b + some]
+            i = np.tile(far, some)
             feats, track = go(i, a.long, jax.random.key(100 + seed + b), np.repeat(c, len(far), 0))
             left = np.sqrt((np.where(np.isfinite(track[:, -1]), track[:, -1], 1e9) ** 2).mean(-1)) < size
-            out.append(np.stack([on_attractor(generate.stays(pb.att, feats, i, a.long_skip)), left]).reshape(2, a.long_top, -1).mean(-1))
+            out.append(np.stack([on_attractor(generate.stays(pb.att, feats, i, a.long_skip)), left]).reshape(2, some, -1).mean(-1))
         return np.concatenate(out, 1)[:, : len(coeffs)]
 
     return f
@@ -277,7 +278,8 @@ def box(a, say):
 
 # the globe's vocabulary: what a run of a day per term and pair can pay for
 GLOBE = ("grad2", "visc.strain", "visc.fast[s]", "hyper.one", "adv[ff]", "adv[fs]", "adv[sf]", "fric[m]", "fric[e]", "fric[f]", "renew.0", "renew.2", "renew.4", "kick.strain")
-FOLLOW = ("renew.8", "birth.all", "birth.0", "birth.2", "birth.4", "birth.8", "die.2", "die.4", "die.8")  # read from the renewal with the same or the next lower power (``Fit.with_power``)
+FOLLOW = ("renew.8", "birth.all", "birth.0", "birth.2", "birth.4", "birth.8", "die.2", "die.4", "die.8",
+          "born.memory", "born.thin", "born.loose", "born.lean", "born.hold")  # read from the renewal with the same or the next lower power (``Fit.with_power``)
 
 
 def globe(a, say):
@@ -296,7 +298,7 @@ def globe(a, say):
     pick = lambda names: tuple(v for v in Q.vocabulary(("z", "T"), second=False, births=True) if v.name[2:] in names and v.name != "T:fric[m]")  # noqa: E731
     terms = pick(GLOBE)
     eq = Q.WithEquation(core, GlobeOps(core, a.every), terms, a.tau * core.day, a.every)
-    eq.ops.births(a.depth, a.balanced, a.kin, a.waves, learnt, a.place, a.thin, a.lean)
+    eq.ops.births(a.depth, a.balanced, a.kin, a.waves, learnt)
     pairs = eq.pairs(truth.states, core.day)
     # the numbers of a state by variable and total wavenumber; divergence and surface pressure follow the other two
     L, K = int(core.wavenumber.max()) + 1, len(core.sigma)
@@ -315,8 +317,8 @@ def globe(a, say):
     if a.stop_after_fit:
         sys.exit()
     terms = pick(GLOBE + FOLLOW)
-    eq = Q.WithEquation(core, GlobeOps(core, a.every), terms, a.tau * core.day, a.every, memory=a.memory * core.day)
-    eq.ops.births(a.depth, a.balanced, a.kin, a.waves, learnt, a.place, a.thin, a.lean)
+    eq = Q.WithEquation(core, GlobeOps(core, a.every), terms, a.tau * core.day, a.every)
+    eq.ops.births(a.depth, a.balanced, a.kin, a.waves, learnt)
     fit = fit.with_power(eq, np.r_[np.arange(L), np.arange(L), 0], float(L - 1), None if eq.ops.usual is None else np.r_[np.tile(np.asarray(eq.ops.usual[1])[:L], 2), 1.0])
     starts = np.unique(np.linspace(12, cut - a.horizon - 2, a.starts).astype(int))
     f = pathlib.Path(a.out) / "density.npz"
@@ -389,6 +391,9 @@ def main():
     ap.add_argument("--march", type=int, default=4, help="generations for epsilon(t), the factor of the chaos terms in every interval")
     ap.add_argument("--structure", nargs="*", help="no search: these equations are the finalists (terms joined by +)")
     ap.add_argument("--begin", nargs="*", default=[], help="equations that are scored before the search, beside the known ones")
+    ap.add_argument("--any-of", nargs="*", default=[], help="begin with the equations of --begin and every combination of these terms added to them, and with none of the known ones "
+                    "(--rounds 0: a complete table of what each of the terms is worth, alone and with the others)")
+    ap.add_argument("--held", nargs="*", default=[], help="term=strength: terms whose strengths are known from an earlier search and are not asked of the fit")
     ap.add_argument("--tries", nargs="*", default=["1:1"], help="the strengths at which every structure is judged, as factors on those of the fit: deterministic:random. The best counts")
     ap.add_argument("--path", action="store_true", help="begin the search also at the equations that the errors of one step ask for, term by term")
     ap.add_argument("--compare", action="store_true", help="learn epsilon(t) also by the return of the whole episode, to see what the intervals are worth")
@@ -406,10 +411,6 @@ def main():
     ap.add_argument("--balanced", action="store_true", help="globe: eddies that die or are born take the temperature and the surface pressure with them that belong to "
                     "their wind (GlobeOps.carry)")
     ap.add_argument("--kin", action="store_true", help="globe: newborn eddies are random mixtures of the living ones of the same wavenumber (GlobeOps.born)")
-    ap.add_argument("--place", type=float, default=0.0, help="globe: more is born where the living eddies are strong, in every equation that is tried (GlobeOps.placed)")
-    ap.add_argument("--thin", type=float, default=0.0, help="globe: scale heights over which the births alike at all scales are alike, 0 for the whole column (GlobeOps.chance)")
-    ap.add_argument("--lean", type=float, default=0.0, help="globe: the share of the births that lean against the living waves (GlobeOps.rephased)")
-    ap.add_argument("--memory", type=float, default=0.0, help="globe: days that the births alike at all scales go on, in every equation that is tried (WithEquation.memory)")
     ap.add_argument("--waves", type=float, help="globe: newborn eddies are the living waves with new phases, alike at latitudes closer than this many degrees (GlobeOps.rephased)")
     ap.add_argument("--pairs", type=int, default=112, help="globe: days whose error is read by every term")
     ap.add_argument("--stop-after-fit", action="store_true")
@@ -453,9 +454,12 @@ def main():
     keys = jax.random.split(jax.random.key(a.seed + 5), a.episodes)
 
     smooth = np.array([v.kind in ("hyper", "die") for v in eq.terms])
+    held = {index[k]: float(v) for k, v in (q.split("=") for q in a.held)}
 
     def fitted(s):  # a negative strength for the smallest scales' damping, which the regression may ask for, has no solution
         c = pb.fit.strengths(s) if s else np.zeros(eq.n_terms)
+        for i in set(s) & set(held):
+            c[i] = held[i]
         return np.where(smooth, np.maximum(c, 0.0), c)
 
     tries = np.array([[float(v) for v in q.split(":")] for q in a.tries])
@@ -490,7 +494,8 @@ def main():
                 out[s] = archive[s]._replace(score=archive[s].score + a.horizon * (stay[s][0] - stay[()][0]))
                 say(f"  free runs: on the attractor {v:.3f}, not lost {e:.2f}; score {archive[s].score:.3f} -> {out[s].score:.3f}  {[short[i] for i in s]}")
 
-    begin = [tuple(sorted(index[x] for x in v)) for v in list(known.values()) + [q.split("+") for q in a.begin] if v]
+    asked = [q.split("+") + [x for x, on in zip(a.any_of, some) if on] for q in a.begin for some in itertools.product((False, True), repeat=len(a.any_of))]
+    begin = [tuple(sorted(index[x] for x in v)) for v in ([] if a.any_of else list(known.values())) + asked if v]
     if a.path:
         steps = path(pb.fit, eq.n_terms, a.max_terms)
         say("asked for by the errors of one step:", *[f"\n        {[short[i] for i in s]} likelihood {v:.3f}" for s, v in steps])
@@ -507,7 +512,7 @@ def main():
         c = tune(run, archive[s].strengths, pb.learn, rng, a, j + 1, say)
         found[s] = c
     judge = np.sort(rng.choice(pb.learn, min(24, len(pb.learn)), replace=False))
-    both = np.stack([v for s in top for v in (archive[s].strengths, found[s])])
+    both = eq.legal(np.stack([v for s in top for v in (archive[s].strengths, found[s])]))
     ret = run(both, jax.random.split(jax.random.key(99), len(judge)), judge)[0].mean(1) - a.penalty * np.repeat([len(s) for s in top], 2)
     if a.long:
         r, end = free(both, 1000)
@@ -553,9 +558,7 @@ def main():
 def variant(eq, options, states):
     """``eq`` as the options after an equation of --only-test say (``z:renew.2=1.2@kin@balanced``): "constant": epsilon held at its mean
     over ``states``; "kin", "balanced", "depth=0.35", "waves=40": how eddies are born on the globe (``GlobeOps``); "grow=0.33": random stresses that the attractor
-    holds back (``WithEquation.settled``); "memory=2": the births that are alike at all scales go on for so many days (``WithEquation.memory``);
-    "place=0.3": more is born where the living eddies are strong (``GlobeOps.placed``); "thin=0.5": the births alike at all scales differ from layer to
-    layer (``GlobeOps.chance``)."""
+    holds back (``WithEquation.settled``). How the births are made is told by terms (born.memory=1)."""
     eq = copy.copy(eq)
     eq.ops = copy.copy(eq.ops)
     for q in options:
@@ -567,14 +570,6 @@ def variant(eq, options, states):
             eq.ops.depth = dict.fromkeys(eq.fields, float(q[6:]))
         elif q.startswith("waves=") and hasattr(eq.ops, "waves"):
             eq.ops.waves = float(q[6:])
-        elif q.startswith("memory="):  # in days
-            eq.memory = float(q[7:]) * eq.model.day
-        elif q.startswith("place=") and hasattr(eq.ops, "place"):
-            eq.ops.place = float(q[6:])
-        elif q.startswith("thin=") and hasattr(eq.ops, "thin"):
-            eq.ops.thin = float(q[5:])
-        elif q.startswith("lean=") and hasattr(eq.ops, "lean"):
-            eq.ops.lean = float(q[5:])
         elif q.startswith("grow="):
             eq = eq.settled(states.x, float(q[5:]))
         else:

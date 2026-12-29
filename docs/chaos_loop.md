@@ -805,7 +805,7 @@ R은 그 크기의 소용돌이가 도는 빠르기, E는 에너지이고 윗줄
   1. Lorenz '96에서 flow matching으로 배운 확률 항을 기억 있게(AR(1)) 뽑으면 앙상블의 퍼짐이 오차와 맞아 가고, 저자들은 시간의 지속성이 믿을 수 있는 퍼짐에 결정적이라고 적습니다
      ([Decomposing Ensemble Spread in Lorenz '96 With Learned Stochastic Parameterizations](https://arxiv.org/pdf/2605.22242) 5.4절).
   2. 기억을 짧게 잡으면 앙상블이 지나치게 확신하고, 기후의 통계도 기억의 길이를 맞출 때 가장 가깝습니다([Brolly 2025](https://arxiv.org/html/2411.07041v2) 3.1절과 4절).
-- **보강.** 고르게 태어나는 항(`birth.all`)의 무작위 수를 Ornstein-Uhlenbeck 과정으로 바꿉니다(`WithEquation.memory`). 하루에 태어나는 양은 그대로이고, 여러 날에 걸쳐 같은 쪽으로 쌓이는 것만 달라집니다.
+- **보강.** 고르게 태어나는 항(`birth.all`)의 무작위 수를 Ornstein-Uhlenbeck 과정으로 바꿉니다(`born.memory`). 하루에 태어나는 양은 그대로이고, 여러 날에 걸쳐 같은 쪽으로 쌓이는 것만 달라집니다.
 - **재측정: 기억의 길이.** 40년에서 배운 P + N(x)에 바퀴 12의 항(다시 맞춘 세기)을 붙이고, 배우지 않은 2014~2017년의 시작 24개에서 기억만 바꿨습니다. 멤버 3개, 열흘입니다.
 
 | 기억 | 분포의 오차, P + N(x)와의 차이(%) | 퍼짐/오차, 1일째 | 6일째 | 10일째 |
@@ -844,7 +844,7 @@ R은 그 크기의 소용돌이가 도는 빠르기, E는 에너지이고 윗줄
   장소에도 있는 것입니다. 바람의 변형률로 재면 지수가 더 큽니다(북반구 저기압파 0.28, 작은 파 0.36). flow matching 모델은 북반구에서 절반, 다른 곳에서는 4분의 1 정도만 압니다.
 - **웹 조사.** ECMWF 앙상블의 확률적 에너지 되돌림(backscatter)은 태어나는 유선함수의 세기를 그곳의 소산율의 제곱근에 비례하게 둡니다([Shutts 2004](https://www.ecmwf.int/sites/default/files/elibrary/2004/12214-stochastic-kinetic-energy-backscatter-algorithm-use-ensemble-prediction-systems.pdf) 3.3절 식 2).
   소산율을 상수로 둔 단순한 판보다 흐름을 따르게 한 판이 퍼짐과 오차의 관계, 확률 예보의 기량에서 가장 좋았다고 보고합니다([Berner 외 2009](https://impacts.ucar.edu/en/publications/a-spectral-stochastic-kinetic-energy-backscatter-scheme-and-its-i/)).
-- **보강.** 새로 태어난 파동의 유선함수, 온도, 지표 기압에 (그곳의 소용돌이 에너지 / 위도권 평균)^(γ/2)를 곱합니다(`GlobeOps.placed`, `@place=0.45`). 위도권 평균 에너지는 그대로이고,
+- **보강.** 새로 태어난 파동의 유선함수, 온도, 지표 기압에 (그곳의 소용돌이 에너지 / 위도권 평균)^(γ/2)를 곱합니다(`GlobeOps.placed`, `born.place` = 0.45). 위도권 평균 에너지는 그대로이고,
   유선함수에 곱하므로 바람과 온도의 균형이 유지됩니다. 태어나는 파동의 크기가 곱하는 무늬와 비슷해서 실제로 나오는 지수는 γ의 0.4배입니다. γ = 0.45일 때 저기압파와 작은 파의 지수 평균이
   ERA5의 0.17과 같아집니다. 예보 점수가 아니라 이 표에 맞춘 값입니다.
 - **재측정.** 태어나는 곳은 맞아졌지만(세 지역을 평균한 지수가 저기압파 0에서 0.16, 작은 파 0에서 0.20. ERA5는 0.15와 0.20) 예보는 달라지지 않았습니다. 바퀴 15와 같은 2018~2019년의 시작 24개, 같은 잡음에서 기억만 있는 식과 견주면
@@ -877,7 +877,7 @@ R은 그 크기의 소용돌이가 도는 빠르기, E는 에너지이고 윗줄
 
   얕은 것은 열대만의 일이 아니고 중위도에서도 같으며(이웃한 층의 상관이 행성파 .13~.77), 큰 파일수록 온도가 바람과 균형을 이루지 않습니다. 하루 만에 새로 생긴 큰 파동은 아직 균형에
   이르지 못한 것입니다. flow matching 모델이 낳는 것도 거의 같습니다.
-- **보강.** 고르게 태어나는 파동의 무작위 수를 층마다 다르게 뽑고, 두 층의 상관을 exp(-|Δ ln σ| / D)로 둡니다(`GlobeOps.thin`, `@thin=D`). 바람과 온도는 서로 다른 수를 씁니다. 처음에는 온도를 새 바람과 균형을
+- **보강.** 고르게 태어나는 파동의 무작위 수를 층마다 다르게 뽑고, 두 층의 상관을 exp(-|Δ ln σ| / D)로 둡니다(`GlobeOps.tied`, `born.thin` = 1/D). 바람과 온도는 서로 다른 수를 씁니다. 처음에는 온도를 새 바람과 균형을
   이루게 했는데 온도의 에너지가 ERA5의 6.3 / 3.2 / 1.1배로 넘쳤고, 그래서 측정 2를 했습니다. 난류의 몫은 그대로 깊고 균형을 이룹니다. D = 0.55에서 이웃한 층의 상관은 행성파 .07 / .32 / .47 / .58 / .65 / .71 / .75로
   ERA5와 거의 같습니다.
 - **재측정.** 혼자서는 나아지지 않습니다. 2018~2019년의 시작 24개에서 기억만 있는 식과 견주면 분포의 오차가 +3.6 ± 3.1 / +2.6 ± 1.6 / +2.5 ± 0.8%이고, 열흘째 퍼짐/오차가 1.04 / 1.00 / 0.89에서
@@ -912,7 +912,7 @@ R은 그 크기의 소용돌이가 도는 빠르기, E는 에너지이고 윗줄
 - **조사.** 참고 문헌으로 받은 책(Frisius와 Fraedrich, Weather Dynamics: An Introduction) 281~283쪽과 5.2절이 같은 그림을 줍니다. 자라는 파동은 축이 바람의 시어에 거슬러 기울고, 그러면
   운동량속은 바람이 약한 쪽을 향해 평균 흐름의 에너지를 받습니다(그림 4.28). 경압파의 일생을 모의하면 처음에는 EP flux가 위를 향하고(열속), 며칠 뒤 상층에서 적도 쪽으로 돌면서 제트에 에너지를
   돌려줍니다(그림 5.5). 정상 상태의 폭풍 경로를 흉내 낸 [Ait-Chaalal과 Schneider](https://arxiv.org/pdf/1506.04021) 4절도 열속은 성장의, 운동량속은 쇠퇴의 몫이라고 나눕니다.
-- **보강.** 태어나는 파동의 일부 q를 거울에 비춘 파동으로 낳습니다(`GlobeOps.mirror`, `@lean=q`).
+- **보강.** 태어나는 파동의 일부 q를 거울에 비춘 파동으로 낳습니다(`GlobeOps.mirror`, `born.lean` = q).
 
       X̃* = √(1-q) Re Σ_m g_m X*_m e^{imλ} + √q Re Σ_m g'_m M(X*)_m e^{imλ},    M: ζ_m → U Uᵀ ζ̄_m
 
@@ -960,6 +960,25 @@ R은 그 크기의 소용돌이가 도는 빠르기, E는 에너지이고 윗줄
 - **판정.** 둘을 함께 채택합니다. 열흘 예보의 점수는 행성파와 저기압파에서 같고 작은 파에서 2% 나쁘지만, 보상이 보는 세 부분의 합은 표준 오차의 다섯 배만큼 높아지고, 석 달 뒤의 어트랙터와 에너지 순환이 ERA5에 가까워집니다.
   두 수(D = 0.55, q = 0.6)는 하루 오차의 모양에서 읽은 것이고 이 표를 보고 고른 것이 아닙니다.
 - **남은 약점.** 엔트로피(.84, flow matching .93)와 작은 파의 좁은 퍼짐(0.73~0.88)입니다. 동서 평균(전파수 0)에서는 아무것도 태어나지 않는데, N(x)이 맞히지 못하는 행성파 오차의 13~18%가 거기에 있습니다. 다음 바퀴의 후보입니다.
+
+### 바퀴 19: 태어나는 파동이 극으로 나르는 열이 절반이다
+
+- **약점.** 바퀴 18의 식이 하루에 낳는 파동을 배우지 않은 202일에서 위도마다 ERA5와 견주면 운동량은 맞고 열은 절반입니다(그림 `ep_flux_of_births.png`).
+
+| 새로 태어난 파동이 하루에 나르는 것 | ERA5 | flow matching 모델 | 바퀴 15의 식 | 바퀴 18의 식 |
+|---|---|---|---|---|
+| 극으로 나르는 열, 20~70도 북 / 남 (K m/s) | 0.49 / 0.63 | 0.50 / 0.66 | 0.59 / 0.79 | **0.25 / 0.27** |
+| 극으로 나르는 동서 운동량, 20~50도 북 / 남 (m²/s²) | -0.36 / -0.66 | -0.31 / -0.64 | +1.42 / +2.46 | -0.23 / -0.57 |
+
+  까닭은 바퀴 17에서 바람과 온도에 서로 무관한 무작위 수를 준 것입니다. 열속은 같은 곳의 바람과 온도가 함께 움직이는 만큼만 생기므로, 고르게 태어나는 몫은 열을 전혀 나르지 않습니다.
+  석 달 기후에서 태양이 만드는 위치 에너지(1.63, ERA5 1.75 W/m²)와 가열이 만드는 엔트로피(6.7, ERA5 7.8 mW/m²/K)가 모자란 것도 같은 방향입니다.
+- **웹 조사.** ECMWF는 모수화의 오차를 흉내 내는 확률 항(SPPT)에서 처음에는 바람, 온도, 습도에 서로 다른 무작위 수를 곱했다가 2009년에 한 수를 함께 쓰도록 바꿨습니다. 변수마다 따로 흔들면 상태가
+  **모델의 어트랙터에서 밀려나기 쉽고**, 한 수를 함께 쓰면 어트랙터 가까이 남는다는 것이 이유입니다([Palmer 외 2009](https://www.ecmwf.int/sites/default/files/elibrary/2009/11577-stochastic-parametrization-and-model-uncertainty.pdf) 2.1.2절).
+  재분석에서 극으로 가는 열속이 커지는 때를 보면 먼저 바람과 온도의 상관이 0.9까지 오르고, 그다음에 두 변수의 크기가 자랍니다([극향 열속 정점의 일생](https://www.ncbi.nlm.nih.gov/pmc/articles/PMC9302984/)).
+  곧 자라기 시작하는 파동은 바람과 온도가 묶여 있습니다.
+- **보강.** 같은 층에서 온도의 무작위 수를 바람의 수에 묶고, 온도가 따로 갖는 몫만 `born.loose`로 남깁니다. 몫 0.5(두 수의 상관 0.7)에서 하루의 열속(살아 있는 파동에 견준 비, 행성파 / 저기압파 / 작은 파)이 -.04 / .20 / .50에서
+  .03 / .59 / .61로 바뀌어 ERA5의 -.27 / .57 / .76에 다가갑니다. 운동량속과 에너지, 층의 닮음은 바뀌지 않습니다.
+- **재측정.** (재는 중)
 
 ## 4. 예보 점수: WeatherBench 2
 
@@ -1132,12 +1151,12 @@ python scripts/chaos/find_equation.py globe --given physics --data data/era5 --e
 python scripts/chaos/find_equation.py globe --data data/era5 --errors runs/chaos/earth_errors/errors.npz --out runs/chaos/equation_globe --every 4 --tau 5 --members 3 \
     --test-starts 12 --test-horizon 10 --around truth --known --only-test z:renew.2=1.1945 z:renew.2=0.85@kin@balanced z:renew.2=0.85@waves=40
 python scripts/chaos/find_equation.py globe --given physics --data data/era5 --errors runs/chaos/earth_errors/errors.npz --out runs/chaos/equation_physics --every 4 --tau 5 --members 3 \
-    --test-starts 25 --test-horizon 10 --waves 40 --known --only-test z:birth.2=0.7 z:kick.strain=2.8505@grow=0.33
+    --test-starts 25 --test-horizon 10 --waves 40 --known --only-test z:birth.2=0.7+z:born.hold=0.667 z:kick.strain=2.8505@grow=0.33
 
 # 바퀴 11: 오래 돌린 결과까지 보상에 넣고(--long), 무작위 항을 하나씩 모두 채점한 데서 시작한다(--begin)
 python scripts/chaos/find_equation.py globe --given physics --waves 40 --data data/era5 --errors runs/chaos/earth_errors/errors.npz --stage1 runs/chaos/equation_box/equation.json \
     --out runs/chaos/equation_long --every 4 --tau 5 --horizon 6 --members 3 --episodes 4 --rounds 3 --children 8 --population 8 --tune 3 --finalists 1 --march 0 --tries 1:0.35 1:0.6 \
-    --path --begin z:renew.0 z:renew.2 z:renew.4 z:birth.0 z:birth.2 z:birth.4 z:kick.strain --long 50 --long-skip 20 --long-starts 3 --long-top 4 --test-starts 12 --test-horizon 10
+    --path --begin z:renew.0 z:renew.2 z:renew.4 z:birth.0+z:born.hold z:birth.2+z:born.hold z:birth.4+z:born.hold z:kick.strain --long 50 --long-skip 20 --long-starts 3 --long-top 4 --test-starts 12 --test-horizon 10
 
 # 바퀴 13과 14: 40년에서 배운 하루 오차(소멸 포함)와, 여러 날에서 잰 소멸과 생성의 빠르기
 python scripts/chaos/era5_fetch.py --out data/era5_1980 --start 1980-01-01 --years 10        # 1990, 2000도 같은 방법으로
@@ -1145,15 +1164,17 @@ python scripts/chaos/learn_errors.py --data data/era5 --more data/era5_1980 data
     --lam 0.075 0.15 0.3 0.6 1.0 --recent 2800 --steps 5000 --hold 0.1
 python scripts/chaos/rates.py globe --data data/era5 --errors runs/chaos/earth_errors_40/errors.npz --out runs/chaos/rates_40
 
-# 바퀴 15~18: 태어나는 방식을 @로 적는다. memory는 기억(일), place는 장소, thin은 깊이(scale height), lean은 거꾸로 기운 파동의 몫. --test-span은 시험이 시작되는 날의 범위
+# 바퀴 15~18: 파동이 태어나는 모양도 식의 항이다. born.memory는 기억(일), born.thin은 층마다 달라지는 정도(1/scale height), born.loose는 온도가 따로 갖는 몫, born.lean은 거꾸로 기운 몫,
+# born.hold는 살아 있는 에너지에 끌려가지 않는 정도(ε의 지수), born.place는 장소. --test-span은 시험이 시작되는 날의 범위
 CORES=4 python scripts/chaos/find_equation.py globe --given physics --data data/era5 --errors runs/chaos/earth_errors_40/errors.npz --out runs/chaos/equation_memory --every 4 --tau 5 --members 3 \
-    --test-starts 24 --test-horizon 10 --waves 40 --known nothing --brief --only-test z:birth.all=0.16+z:birth.4=0.757+z:die.8=1.4 \
-    z:birth.all=0.16+z:birth.4=0.757+z:die.8=1.4@memory=1 z:birth.all=0.16+z:birth.4=0.757+z:die.8=1.4@memory=1@thin=0.55@lean=0.6
+    --test-starts 24 --test-horizon 10 --waves 40 --known nothing --brief --max-terms 9 --only-test \
+    z:birth.all=0.16+z:birth.4=0.757+z:die.8=1.4+z:born.hold=0.667 z:birth.all=0.16+z:birth.4=0.757+z:die.8=1.4+z:born.hold=0.667+z:born.memory=1 \
+    z:birth.all=0.16+z:birth.4=0.757+z:die.8=1.4+z:born.hold=0.667+z:born.memory=1+z:born.thin=1.82+z:born.loose=1+z:born.lean=0.6
 
 # 잣대 A: 석 달을 자유롭게 돌린 기후
 python scripts/chaos/climate.py --data data/era5 --errors runs/chaos/earth_errors/errors.npz --law z:renew.2=0.85 --waves 40 --given season physics --what given law flow --out runs/chaos/climate
-python scripts/chaos/climate.py --data data/era5 --errors runs/chaos/earth_errors_40/errors.npz --given physics --waves 40 --what law --law "z:birth.all=0.16+z:birth.4=0.757+z:die.8=1.4" \
-    --memory 1 --thin 0.55 --lean 0.6 --out runs/chaos/climate/turn_18
+python scripts/chaos/climate.py --data data/era5 --errors runs/chaos/earth_errors_40/errors.npz --given physics --waves 40 --what law --out runs/chaos/climate/turn_18 \
+    --law "z:birth.all=0.16+z:birth.4=0.757+z:die.8=1.4+z:born.hold=0.667+z:born.memory=1+z:born.thin=1.82+z:born.loose=1+z:born.lean=0.6"
 python scripts/chaos/energy_cycle.py --data data/era5 --out runs/chaos/climate/cycle.json "turn 18=runs/chaos/climate/turn_18/states_P___N_x____eps_t__C.npz"     # 그 기후의 Lorenz 순환과 가열
 
 # 예보 점수 (WeatherBench 2)

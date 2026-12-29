@@ -1,4 +1,6 @@
 """The equation of the chaos effect: the vocabulary, the runner, the fit of the strengths and the generated attractor."""
+import copy
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -110,6 +112,30 @@ def test_a_renewal_with_another_power_follows_from_the_one_that_was_read(box):
     assert follow.eq is both and list(follow.order) == list(direct.order)
     high = np.arange(direct.G) >= 5
     assert np.allclose(follow.V[1][high] / direct.V[1][high], 1.0, atol=0.35)
+
+
+def test_the_forms_of_the_births_are_terms_that_no_spectrum_tells(box):
+    """They get what is known of them, leave the fit of the other terms alone and stay within what they can mean. A record from before they were
+    terms is read as the same law."""
+    m, eq, states = box
+    ops = copy.copy(eq.ops)
+    ops.able, ops.measured = lambda forms: ops, {"thin": 1.8, "lean": 0.6}
+    pairs = jax.tree.map(lambda v: v[20::16], eq.pairs(states, m.step_time))
+    nxt = states[21::16][: pairs.x.shape[0]]
+    plain = [t for t in Q.vocabulary(("z",)) if t.name in ("z:hyper.one", "z:renew.2")]
+    one = Q.WithEquation(m, ops, plain, eq.tau, eq.every)
+    both = Q.WithEquation(m, ops, plain + [t for t in Q.vocabulary(("z",), births=True) if t.name in ("z:born.thin", "z:born.lean")], eq.tau, eq.every)
+    fit = Q.Fit(one, jax.tree.map(lambda v: v[: nxt.shape[0]], pairs), nxt, P, jax.random.key(7))
+    more = fit.with_power(both, np.arange(fit.G), eq.ops.k_c)
+    c = more.strengths([0, 1, 2, 3])
+    np.testing.assert_allclose(c, np.r_[fit.strengths([0, 1]), 1.8, 0.6], rtol=1e-6)
+    np.testing.assert_allclose(more.score(c), fit.score(c[:2]), rtol=1e-6)
+    np.testing.assert_allclose(both.legal(np.array([-1.0, 2.0, 3.0, 4.0])), [-1.0, 2.0, 3.0, 1.0])
+
+    old = dict(terms=["z:birth.all", "z:die.8", "z:grad2"], strengths=[0.2, 1.4, 0.0], args=dict(thin=0.5, lean=0.6, memory=1.0))
+    law = Q.recorded(old)
+    assert law == {"z:birth.all": 0.2, "z:die.8": 1.4, "z:born.hold": 2.0 / 3.0, "z:born.memory": 1.0, "z:born.lean": 0.6, "z:born.thin": 2.0, "z:born.loose": 1.0}
+    assert Q.recorded(dict(terms=list(law), strengths=list(law.values()), args=old["args"])) == law
 
 
 def test_the_reward_of_an_interval_asks_for_the_rate_of_dying_and_being_born(box):

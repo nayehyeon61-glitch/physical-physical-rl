@@ -207,10 +207,11 @@ def test_what_stands_still_is_neither_born_nor_dies(earth):
     def away(size):  # the usual state and the day's departure from it, ``size`` times
         return type(x)(**{q: getattr(usual, q) + size * (getattr(x, q) - getattr(usual, q)) for q in WAVE})
 
-    one, eight = today.bear(k, away(1.0), terms, 0.1), today.bear(k, away(8.0), terms, 0.1)
+    held = today.made(hold=2.0 / 3.0)
+    one, eight = held.bear(k, away(1.0), terms, 0.1), held.bear(k, away(8.0), terms, 0.1)
     for q in WAVE:
         assert float(jnp.abs(getattr(today.renew(k, away(0.0), {"z": terms}, 0.1), q)).max()) < 1e-3 * float(jnp.abs(getattr(one, q)).max())
-        np.testing.assert_allclose(float((getattr(eight, q) ** 2).sum() / (getattr(one, q) ** 2).sum()), 64.0**ops.hold, rtol=0.03)
+        np.testing.assert_allclose(float((getattr(eight, q) ** 2).sum() / (getattr(one, q) ** 2).sum()), 64.0 ** (1.0 / 3.0), rtol=0.03)
     # a death of its own is the forgetting of a renewal, whose strength is told by its root
     dies, forgets = today.fade(away(1.0), [(0.64, 2.0)], 0.1), today.renew(k, away(1.0), {"z": terms}, 0.1, quiet=True)
     for q in WAVE:
@@ -223,25 +224,24 @@ def test_what_stands_still_is_neither_born_nor_dies(earth):
 
 def test_births_that_remember_add_up_over_the_days(earth):
     """Births alike at all scales go on: as many in one step of the environment as without a memory, and more over several. The others stay new."""
-    import copy
-
     from ncore.chaos import equation as Q
     from ncore.chaos.models.earth import EarthParams, GlobeOps
     m, att, _ = earth
     turn = jnp.linspace(0.0, 6.0, len(att.track))
     context = jnp.stack([jnp.sin(turn), jnp.cos(turn)], -1)
-    terms = tuple(t for t in Q.vocabulary(("z", "T"), second=False, births=True) if t.name in ("z:birth.all", "z:birth.0"))
-    white = Q.WithEquation(m, GlobeOps(m, 1), terms, 5 * m.day, 1)
-    white.ops.births(waves=40.0, learnt=lambda: (att.states, context))
-    white.ops.advance = lambda x, p: x  # an air that does nothing by itself
-    if hasattr(white.ops, "finish"):
-        white.ops.finish = lambda x, p: x
-    red = copy.copy(white)
-    red.memory = 2.0 * white.n_eq * white.h
+
+    def equation(*names):
+        eq = Q.WithEquation(m, GlobeOps(m, 1), [t for t in Q.vocabulary(("z", "T"), second=False, births=True) if t.name in names], 5 * m.day, 1)
+        eq.ops.births(waves=40.0, learnt=lambda: (att.states, context))
+        eq.ops.advance = eq.ops.finish = lambda x, p: x  # an air that does nothing by itself
+        return eq
+    white, red = equation("z:birth.all", "z:birth.0"), equation("z:birth.all", "z:birth.0", "z:born.memory")
     p, keys = EarthParams()._replace(context=context[4]), jax.random.split(jax.random.key(3), 400)
     s0 = jax.tree.map(lambda v: v[4], white.pairs(att.states, m.day))
 
     def born(eq, steps, c=(0.01, 0.0)):
+        c = c + (2.0,) * (eq is red)  # steps
+
         def one(k):
             s = eq.wake(k, s0)
             first = s.born
@@ -279,10 +279,10 @@ def test_births_are_put_where_the_living_eddies_are_strong(earth):
     log = lambda v: jnp.log(v) - jnp.log(v).mean(0)  # noqa: E731
 
     def born(place):
-        ops.place = place
+        put = ops.able({"place"}).made(place=place)
 
         def one(k):
-            b = ops.bear(k, x, [(0.1, None)], m.day)
+            b = put.bear(k, x, [(0.1, None)], m.day)
             return jnp.tensordot(m.dsig, wind(b.vorticity, b.divergence), 1), (b.divergence**2).sum()
         got, div = jax.lax.map(one, jax.random.split(jax.random.key(4), 600), batch_size=50)
         return got.mean(0), float(div.mean())
@@ -297,7 +297,9 @@ def test_births_are_put_where_the_living_eddies_are_strong(earth):
 
 def test_births_over_a_depth_are_as_strong(earth):
     """Births that differ from layer to layer have in every layer the wind and the temperature that they have through the whole column; the winds of two
-    layers are as much less alike as ``thin`` says, and the temperature goes its own way."""
+    layers are as much less alike as ``thin`` says, and they carry the more heat the less of the temperature is its own (``loose``)."""
+    from dinosaur import spherical_harmonic
+
     from ncore.chaos.models.earth import EarthParams, GlobeOps
     m, att, _ = earth
     turn = jnp.linspace(0.0, 6.0, len(att.track))
@@ -306,21 +308,25 @@ def test_births_over_a_depth_are_as_strong(earth):
     x = jax.tree.map(lambda v: v[5], att.states)
     K = len(m.sigma)
 
-    def born(thin):
-        ops.thin = thin
+    def born(**how):
+        put, hz = ops.able(how).made(**how), m.coords.horizontal
 
         def one(k):
-            b = ops.bear(k, x, [(0.1, None)], m.day)
-            return b.vorticity.reshape(K, -1) @ b.vorticity.reshape(K, -1).T, (b.temperature_variation**2).sum((-2, -1))
-        zz, tt = jax.lax.map(one, jax.random.split(jax.random.key(4), 600), batch_size=50)
+            b = put.bear(k, x, [(0.1, None)], m.day)
+            v, T = spherical_harmonic.vor_div_to_uv_nodal(hz, b.vorticity, b.divergence)[1], hz.to_nodal(b.temperature_variation)
+            return b.vorticity.reshape(K, -1) @ b.vorticity.reshape(K, -1).T, (b.temperature_variation**2).sum((-2, -1)), (v * T).mean(-2)
+        zz, tt, heat = jax.lax.map(one, jax.random.split(jax.random.key(4), 600), batch_size=50)
         zz = np.asarray(zz.mean(0), np.float64)
-        return np.diag(zz), zz / np.sqrt(np.outer(np.diag(zz), np.diag(zz))), np.asarray(tt.mean(0))
+        return np.diag(zz), zz / np.sqrt(np.outer(np.diag(zz), np.diag(zz))), np.asarray(tt.mean(0)), np.asarray(heat.mean(0))
 
-    (whole, c0, t0), (layers, c1, t1) = born(0.0), born(0.5)
+    (whole, c0, t0, h0), (layers, c1, t1, h1), (_, _, t2, h2) = born(), born(thin=2.0, loose=0.36), born(thin=2.0, loose=1.0)
     ln = np.log(np.asarray(m.sigma, np.float64))
     np.testing.assert_allclose(layers, whole, rtol=0.15)
     np.testing.assert_allclose(t1, t0, rtol=0.15)
-    np.testing.assert_allclose(c1, c0 * np.exp(-np.abs(ln[:, None] - ln) / 0.5), atol=0.12)
+    np.testing.assert_allclose(t2, t0, rtol=0.15)
+    np.testing.assert_allclose(c1, c0 * np.exp(-2.0 * np.abs(ln[:, None] - ln)), atol=0.12)
+    slope = lambda h: float((h * h0).sum() / (h0**2).sum())  # noqa: E731
+    assert abs(slope(h1) - 0.8) < 0.1 and abs(slope(h2)) < 0.1, (slope(h1), slope(h2))
 
 
 def test_a_mirrored_wave_takes_momentum_out_of_the_jets(earth):
@@ -351,8 +357,8 @@ def test_a_mirrored_wave_takes_momentum_out_of_the_jets(earth):
     ops.now = jax.tree.map(jnp.zeros_like, ops.now)
 
     def born(lean):
-        ops.lean = lean
-        return slope(jax.lax.map(lambda k: momentum(ops.rephased(k, x)), jax.random.split(jax.random.key(2), 400), batch_size=50).mean(0))
+        put = ops.able({"lean"}).made(lean=lean)
+        return slope(jax.lax.map(lambda k: momentum(put.rephased(k, x)), jax.random.split(jax.random.key(2), 400), batch_size=50).mean(0))
     a, b = born(0.0), born(1.0)
     assert a > 0.4 and b < -0.4 and abs(born(0.5) - 0.5 * (a + b)) < 0.35
 

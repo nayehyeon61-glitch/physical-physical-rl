@@ -194,17 +194,19 @@ def ours(a, out, say):
     bare.residual, bare.given, bare.physics = None, None, False
     gen.residual = res
     found = json.load(open(a.equation)) if a.equation else None
-    terms = tuple(v for v in Q.vocabulary(("z", "T"), second=False, births=True) if found is not None and v.name in found["terms"]) or Q.vocabulary(("z",), second=False)[:1]
+    law = {} if found is None else {**dict.fromkeys(found["terms"], 0.0), **Q.recorded(found)}
+    terms = tuple(v for v in Q.vocabulary(("z", "T"), second=False, births=True) if v.name in law) or Q.vocabulary(("z",), second=False)[:1]
     laws = {"P + the season's errors": np.zeros(len(terms))}
     if found is not None:
-        assert [v.name for v in terms] == list(found["terms"]), "the equation was found with another vocabulary"
-        laws["P + eps(t) C (found)"] = np.asarray(found["strengths"])
+        assert len(terms) == len(law), "the equation was found with another vocabulary"
+        names = [v.name for v in terms]
+        laws["P + eps(t) C (found)"] = np.array([law[v] for v in names])
         for q in a.law:  # further equations: name=term:strength,term:strength
             name, body = q.split("=")
             c = np.zeros(len(terms))
             for v in body.split(","):
                 n, s = v.rsplit(":", 1)
-                c[list(found["terms"]).index(n)] = float(s)
+                c[names.index(n)] = float(s)
             laws[name] = c
     order = np.searchsorted(days, at[:, None] - np.arange(before + 1)[::-1])  # [E, before + 1] in order of time
     year = angle(np.array([[(v + dt.timedelta(days=h)).timetuple().tm_yday - 1 for h in range(H + 1)] for v in D]))
@@ -223,10 +225,8 @@ def ours(a, out, say):
     def forecasts(model, step):
         """``step(pair, params, key, c)``: all the members from all the dates."""
         of = (found or {}).get("args", {})
-        memory = of.get("memory") or 0.0 if a.memory is None else a.memory
-        eq = Q.WithEquation(model, GlobeOps(model, a.steps), terms, a.tau * model.day, a.steps, memory=memory * model.day)
-        eq.ops.births(a.depth or of.get("depth", (0.0, 0.0)), a.balanced or bool(of.get("balanced")), a.kin or bool(of.get("kin")), of.get("waves") if a.waves is None else a.waves, learnt,
-                      of.get("place") if a.place is None else a.place, of.get("thin") if a.thin is None else a.thin, of.get("lean") if a.lean is None else a.lean)
+        eq = Q.WithEquation(model, GlobeOps(model, a.steps), terms, a.tau * model.day, a.steps)
+        eq.ops.births(a.depth or of.get("depth", (0.0, 0.0)), a.balanced or bool(of.get("balanced")), a.kin or bool(of.get("kin")), of.get("waves") if a.waves is None else a.waves, learnt)
         grow = of.get("grow") if a.grow is None else a.grow
         if grow is not None:
             eq = eq.settled(jax.tree.map(lambda v: v[::5], learnt()[0]), grow)
@@ -316,10 +316,6 @@ def main():
     ap.add_argument("--waves", type=float, help="ours: newborn eddies are the living waves with new phases, alike at latitudes closer than this many degrees (GlobeOps.rephased)")
     ap.add_argument("--new", action="store_true", help="ours: leave out the models whose scores --out holds already")
     ap.add_argument("--members", type=int, default=4)
-    ap.add_argument("--memory", type=float, help="ours: days that the births alike at all scales go on (WithEquation.memory)")
-    ap.add_argument("--place", type=float, help="ours: more is born where the living eddies are strong (GlobeOps.placed)")
-    ap.add_argument("--thin", type=float, help="ours: scale heights over which the births alike at all scales are alike (GlobeOps.chance)")
-    ap.add_argument("--lean", type=float, help="ours: the share of the births that lean against the living waves (GlobeOps.rephased)")
     ap.add_argument("--eps", type=float, default=0.05, help="ours: the size of the start's perturbation, as in the search")
     ap.add_argument("--tau", type=float, default=5.0)
     ap.add_argument("--steps", type=int, default=4, help="ours: the core's time steps that the equation's terms are held for")
