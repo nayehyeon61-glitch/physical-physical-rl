@@ -477,11 +477,16 @@ def bank(model: Earth, data: dict, start: dt.date, horizon: int = 16, ema_steps:
     return att, report
 
 
-def load(data: str):
-    """Daily fields written by ``scripts/chaos/era5_fetch.py``: the arrays (memory-mapped) and ``meta.json``."""
+def load(data: str, every_hours: int | None = 24):
+    """Fields written by ``scripts/chaos/era5_fetch.py``: the arrays (memory-mapped) and ``meta.json``. A bank, a step of
+    the task and an attractor take one state a day, so data with another interval are refused, unless ``every_hours`` is
+    that interval or None (any)."""
     import json
     import os
     meta = json.load(open(os.path.join(data, "meta.json")))
+    if every_hours is not None and meta.get("every_hours", 24) != every_hours:
+        raise ValueError(f"{data} holds one state every {meta['every_hours']} hours, and one every {every_hours} is needed "
+                         f"(era5_fetch.py --hour-step {every_hours})")
     return {k: np.load(os.path.join(data, k + ".npy"), mmap_mode="r") for k in ("u", "v", "T", "w", "ps", "zs")}, meta
 
 

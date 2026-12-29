@@ -109,6 +109,19 @@ def test_rossby_phase_speed():
     assert float(w["c_rossby"][1]) == pytest.approx(-p.beta / 5.0, rel=1e-3)
 
 
+def test_phase_speed_counts_every_mode_once():
+    """Two Rossby waves with the same variance, (2, 0) and (2, 1): the mean of their speeds, -beta (1/4 + 1/5) / 2. The
+    first is its own mirror image in l and must not count twice; the second is the pair (2, 1), (2, -1)."""
+    g, beta = Grid(32, 32), 32.0
+    a, b = np.cos(2 * g.X), np.sqrt(2.0) * np.cos(2 * g.X) * np.cos(g.Y)  # equal variance
+    turn_a, turn_b = beta * 2 / 4.0, beta * 2 / 5.0  # d/dt cos(2 x + w t) = -w sin(2 x + w t): to the west
+    da, db = -turn_a * np.sin(2 * g.X), -turn_b * np.sqrt(2.0) * np.sin(2 * g.X) * np.cos(g.Y)
+    f = dict(psi=jnp.asarray(a + b)[None], dpsi=jnp.asarray(da + db)[None], u=jnp.zeros((1, 32, 32)), beta=beta)
+    w = plane.waves(g, f)
+    assert float(w["c"][1]) == pytest.approx(-7.2, rel=1e-4)
+    assert float(w["c_rossby"][1]) == pytest.approx(-7.2, rel=1e-4)
+
+
 def test_second_law_in_the_mean(flow):
     m, p, q = flow
     s = plane.entropy(m.grid, m.fields(q, p))

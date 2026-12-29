@@ -123,6 +123,18 @@ def test_store_reads_a_zarr_directory(tmp_path):
     assert s.read("zs", dt.date(1959, 1, 1), 1).shape == (4, 3)
 
 
+def test_data_with_another_interval_are_refused(tmp_path):
+    """The task's step, the heating and the attractor's days take one state a day."""
+    from ncore.chaos.models import earth
+    for name in ("u", "v", "T", "w", "ps", "zs"):
+        np.save(tmp_path / (name + ".npy"), np.zeros(4, np.float32))
+    json.dump({"start": "2010-01-01", "days": 1, "every_hours": 6}, open(tmp_path / "meta.json", "w"))
+    with pytest.raises(ValueError, match="every 6 hours"):
+        earth.load(str(tmp_path))
+    fields, meta = earth.load(str(tmp_path), None)
+    assert meta["every_hours"] == 6 and fields["u"].shape == (4,)
+
+
 def test_the_attractor_of_a_data_series():
     """Features with a march of the seasons and weather on top: the offset takes the seasons, fresh days of the truth
     are inside the region and a day far from all others is not; the tube grows from the first error to the size of the

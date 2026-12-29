@@ -244,7 +244,7 @@ def main():
     result["conditions"] = {**roadmap.conditions(att, report), "stages": roadmap.stages(att)}
     print(json.dumps({k: result[k] for k in ("scales", "rossby", "conditions")}, indent=1), flush=True)
     if a.data_6h:
-        f6, m6 = earth.load(a.data_6h)
+        f6, m6 = earth.load(a.data_6h, None)
         model6 = earth.Earth(np.asarray(m6["level"]), np.asarray(m6["lat"]), f6["zs"], step_hours=float(m6["every_hours"]))
         result["regime"] = {"start": m6["start"], "every_hours": m6["every_hours"], **regimes(model6, f6, float(m6["every_hours"]))}
         print(json.dumps(result["regime"], indent=1), flush=True)

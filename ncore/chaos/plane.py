@@ -156,8 +156,10 @@ def waves(g: Grid, f: dict, n: int = 6) -> dict:
     a, da = g.fft(psi)[1:n + 1], g.fft(dpsi)[1:n + 1]  # [n, nyh]: m = 1..n, l >= 0 (l < 0 is the conjugate of -m)
     b, db = jnp.conj(g.fft(psi)[-n:][::-1]), jnp.conj(g.fft(dpsi)[-n:][::-1])  # the modes (m, -l)
     m = np.arange(1, n + 1, dtype=np.float32)[:, None]
-    w = jnp.abs(a) ** 2 + jnp.abs(b) ** 2
-    rot = -(jnp.imag(da * jnp.conj(a)) + jnp.imag(db * jnp.conj(b)))  # omega |a|^2
+    l = np.arange(a.shape[-1])
+    once = np.where((l == 0) | (2 * l == g.ny), 0.5, 1.0).astype(np.float32)  # there a and b are one and the same mode
+    w = once * (jnp.abs(a) ** 2 + jnp.abs(b) ** 2)
+    rot = -once * (jnp.imag(da * jnp.conj(a)) + jnp.imag(db * jnp.conj(b)))  # omega |a|^2
     c = rot.sum(-1) / (m[:, 0] * w.sum(-1) + 1e-20)
     amp = _cov_m(g, psi, psi)[:n]  # [n, ny]
     U = (amp * g.zonal(f["u"].mean(0))[0]).sum(-1) / (amp.sum(-1) + 1e-20)
