@@ -9,7 +9,7 @@ jax = pytest.importorskip("jax")
 pytest.importorskip("dinosaur")
 import jax.numpy as jnp  # noqa: E402
 
-from ncore.chaos.env import CorrectionEnv, EnvConfig  # noqa: E402
+from ncore.chaos.env import CorrectionEnv, EnsembleEnv, EnvConfig  # noqa: E402
 from ncore.chaos.models import sphere as S  # noqa: E402
 from ncore.chaos.models.earth import Earth, bank  # noqa: E402
 
@@ -114,3 +114,38 @@ def test_an_episode_against_the_data(earth):
     assert info["err_b"].shape == (3, 3) and bool((info["err_b"] > 0).all()) and bool(jnp.isfinite(info["r_scale"]).all())
     assert 0.0 <= float(ret) <= 3.0 and bool(info["alive"].all())
     assert np.allclose(np.asarray(tr["obs"][:, -2:]), np.asarray(att.context[7:10]), atol=1e-6)  # the policy is told the time of the year
+
+
+def test_the_noise_renews_the_eddies_and_makes_no_energy(earth):
+    """The noise terms forget a part of every eddy of the cyclone waves and the smaller ones and put a random eddy of
+    the same size in its place. Nothing else changes, and on average the eddies keep the energy they had."""
+    m, att, _ = earth
+    x = jax.tree.map(lambda s: s[5], att.states)
+    a = jnp.zeros(m.n_terms).at[m.term_names.index("noise.small")].set(1.0).at[m.term_names.index("noise.cyclone")].set(1.0)
+    y = m.kick(jax.random.key(0), x, a)
+    d, l = np.asarray(y.vorticity - x.vorticity), np.asarray(m.l_axis)
+    assert np.abs(d[:, 1:, l >= 5]).max() > 0.0
+    assert np.all(d[:, 0] == 0.0) and np.all(d[:, :, l <= 4] == 0.0)  # the zonal flow and the planetary waves are left as they are
+    assert np.all(np.asarray(y.divergence) == np.asarray(x.divergence)) and np.all(np.asarray(y.temperature_variation) == np.asarray(x.temperature_variation))
+    for sign in (0.0, -1.0):  # no strength or a negative one: no noise
+        assert np.all(np.asarray(m.kick(jax.random.key(0), x, a * sign).vorticity) == np.asarray(x.vorticity))
+    eddies = np.asarray(m.eddies)
+    enstrophy = lambda v: float(((np.asarray(v) * eddies) ** 2)[:, :, l >= 5].sum())  # noqa: E731
+    kicked = np.asarray(jax.vmap(lambda k: m.kick(k, x, a).vorticity)(jax.random.split(jax.random.key(1), 128)))
+    assert np.mean([enstrophy(v) for v in kicked]) == pytest.approx(enstrophy(x.vorticity), rel=0.05)
+    # the turnover rates the noise goes by are those of the diagnosis: of the order of one a day in the cyclone waves
+    per_day = np.asarray(m.turnover(x.vorticity)) * m.step_time
+    assert per_day.shape == l.shape and 0.05 < per_day[(l >= 5) & (l <= 10)].max() < 5.0
+
+
+def test_an_ensemble_with_noise_against_the_data(earth):
+    """Two runs from states an analysis apart: with the noise on they part faster in the scales that are renewed."""
+    m, att, _ = earth
+    env = EnsembleEnv(m, S.SphereParams(), EnvConfig(horizon=2, clip=5.0, ema_steps=4), m.term_names, members=2)
+    loud = jnp.zeros(env.act_dim).at[m.term_names.index("noise.small")].set(1.0).at[m.term_names.index("noise.cyclone")].set(1.0)
+    run = jax.jit(lambda a, k: env.rollout(lambda p, o: p, a, k, att, 7))
+    (tr, info, ret), (_, quiet, ret0) = run(loud, jax.random.key(0)), run(jnp.zeros(env.act_dim), jax.random.key(0))
+    assert tr["obs"].shape == (2, 2, env.obs_dim(att)) and tr["act"].shape == (2, 2, env.act_dim) and bool(jnp.isfinite(tr["obs"]).all())
+    assert info["spread_b"].shape == info["score_b"].shape == info["mean_err_b"].shape == (2, 3) and bool(quiet["alive"].all())
+    assert bool((info["spread_b"][:, 1:] > 1.5 * quiet["spread_b"][:, 1:]).all())  # the cyclone waves and the smaller ones
+    assert 0.0 <= float(ret) <= 2.0 and 0.0 < float(ret0) <= 2.0

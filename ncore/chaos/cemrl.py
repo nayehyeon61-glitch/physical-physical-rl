@@ -15,6 +15,9 @@ the learning actors are taken side by side after the critic's (there: actor by a
 is fixed (there: the number of environment steps of the last generation, which is the same number when no episode ends
 early). All actors of a generation start their episodes from the same states (common random numbers), so their
 fitnesses differ by what they do and not by where they started.
+
+The environment may be an ensemble (``env.EnsembleEnv``): a rollout's transitions then have one more axis, the
+members, each with its own observation and action and the ensemble's reward; the buffer takes them all.
 """
 from __future__ import annotations
 
@@ -103,7 +106,7 @@ class CEMRL:
         self.state = State(mu, jnp.full_like(mu, cfg.sigma_init), jnp.asarray(cfg.sigma_init), critic, critic, self.critic_tx.init(critic), buf,
                            jnp.zeros((), jnp.int32), jnp.zeros((), jnp.int32), jnp.zeros((), jnp.int32), k3)
         self.n_grad = cfg.pop_size // 2
-        self.steps_per_gen = cfg.pop_size * cfg.episodes * env.cfg.horizon
+        self.steps_per_gen = cfg.pop_size * cfg.episodes * env.cfg.horizon * getattr(env, "members", 1)  # steps of the model
         self.actor_steps = cfg.actor_steps or self.steps_per_gen
         self.policy = lambda flat, obs: actor_apply(self.unravel(flat), obs)
         self._generation = jax.jit(self._gen)
@@ -171,8 +174,8 @@ class CEMRL:
         tr, info, ret = jax.vmap(lambda f: jax.vmap(lambda k: self.env.rollout(self.policy, f, k, att))(keys))(allz)
         fit = ret[:-1].mean(1)
         # the buffer takes the population's transitions; the end of an episode's time is a true end (the lead is observed)
-        last = jnp.arange(H) == H - 1
-        new = {k: v[:-1].reshape((-1,) + v.shape[3:]) for k, v in tr.items()}
+        last = (jnp.arange(H) == H - 1).reshape((H,) + (1,) * (tr["done"].ndim - 3))  # [H] or, for an ensemble, [H, 1]
+        new = {k: v[:-1].reshape((-1,) + s.buf[k].shape[1:]) for k, v in tr.items()}
         new["done"] = (tr["done"][:-1] | last).reshape(-1)
         n = new["rew"].shape[0]
         idx = (s.ptr + jnp.arange(n)) % cfg.buffer
@@ -187,7 +190,7 @@ class CEMRL:
         eps = cfg.tau_cem * s.eps + (1.0 - cfg.tau_cem) * cfg.sigma_end
         rank = jnp.argsort(jnp.argsort(-fit))
         log = dict(fit_mean=fit.mean(), fit_max=fit.max(), fit_mu=ret[-1].mean(), grad_in_elite=(rank[: self.n_grad] < mu_n).mean() * learn,
-                   act_mu=(tr["act"][-1] * tr["mask"][-1][..., None]).sum((0, 1)) / jnp.maximum(tr["mask"][-1].sum(), 1.0),
+                   act_mu=(tr["act"][-1] * tr["mask"][-1][..., None]).reshape(-1, self.act_dim).sum(0) / jnp.maximum(tr["mask"][-1].sum(), 1.0),
                    alive=info["alive"][-1].mean(), **{k: info[k][-1].mean() for k in ("r_energy", "r_geometry", "r_time", "r_track", "gate")})
         s = s._replace(mu=mu, var=var, eps=eps, buf=buf, ptr=(s.ptr + n) % cfg.buffer, size=jnp.minimum(s.size + n, cfg.buffer), gen=s.gen + 1, key=key)
         return s, log
@@ -213,3 +216,8 @@ class CEMRL:
     def save(self, path):
         np.savez(path, mu=np.asarray(self.state.mu), var=np.asarray(self.state.var), terms=np.asarray(self.env.terms),
                  hidden=np.asarray(self.cfg.hidden), history=np.asarray([h["fit_mu"] for h in self.history]))
+
+    def transitions(self) -> dict:
+        """What the buffer holds, oldest first while it is not full: the experience a world model can be learnt from."""
+        n = int(self.state.size)
+        return {k: np.asarray(v[:n]) for k, v in self.state.buf.items()}

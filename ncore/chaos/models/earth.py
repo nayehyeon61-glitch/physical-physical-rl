@@ -22,6 +22,15 @@ With ``by_scale`` (the default) the state is also read by total wavenumber: the 
 and the cascade of the vertical-mean flow, ``scales.Scales``), the waves' part has the form of the wave packets, and
 the track is kept as spherical-harmonic coefficients sorted in three scales (``TRACK_BANDS``), so that every scale has
 its own short-term attractor. ``by_scale=False`` is the reading of the first runs (``runs/chaos/earth``).
+
+The scales that the truth forgets within a step cannot be carried as a trajectory; they are carried as a noise
+(Hasselmann 1976). Two more terms, ``NOISE``, are the strengths of that noise in the cyclone waves and in the smaller
+ones, and ``step`` takes a key: before the step every eddy of these scales is renewed in part (``kick``): it forgets a part of
+itself at a rate of strength^2 times its own turnover rate and a random eddy of the same size takes that part's place,
+the Langevin model of a turbulence. The noise so makes no energy. The turnover rate is what the errors of a scale grow
+with in a turbulence (Lorenz 1969), so the strength is a number without units that means the same in every scale, and
+the state itself says where on the attractor the noise is large. Without a key, or with these strengths at zero, the
+model is the deterministic one.
 """
 from __future__ import annotations
 
@@ -41,13 +50,17 @@ from ncore.chaos.spectral import Grid
 TRACK_BANDS = ((0, 4), (5, 10), (11, 10**6))  # total wavenumbers of the planetary, the cyclone and the smaller waves
 
 # name, scale of a unit action: K, K, share of the cooling of rising air, 1/day, 1/day, 1/day per km of mountain, share
-# of the thermal relaxation rate
-TERMS = (("heat", 10.0), ("season", 10.0), ("moist", 0.5), ("drag.m", 0.5), ("drag.e", 0.5), ("drag.oro", 1.0), ("therm.m", 0.5), ("therm.e", 0.5))
+# of the thermal relaxation rate; and of the noise terms: share of a full renewal at the turnover rate
+NOISE = ("noise.cyclone", "noise.small")  # the scales of TRACK_BANDS after the first
+TERMS = (("heat", 10.0), ("season", 10.0), ("moist", 0.5), ("drag.m", 0.5), ("drag.e", 0.5), ("drag.oro", 1.0), ("therm.m", 0.5), ("therm.e", 0.5),
+         ("noise.cyclone", 0.5), ("noise.small", 0.5))
 
 
 class Earth(Sphere):
     TERMS = TERMS
     needs_prev = True
+    stochastic = True  # ``step`` takes a key
+    noise_terms = NOISE
 
     def __init__(self, level, lat, zs, grid: str = "T21", layers: int = 8, dt_minutes: float = 30.0, step_hours: float = 24.0, by_scale: bool = True):
         """``level`` (Pa, top first), ``lat`` (radians, south first), ``zs`` ``[lon, lat]`` (the surface's geopotential,
@@ -76,6 +89,14 @@ class Earth(Sphere):
             self.keep = np.nonzero((np.abs(m_mesh) <= l_mesh) & (l_mesh <= self.scales.top))[0]
             self.band = np.tile(np.stack([(l_mesh[self.keep] >= a) & (l_mesh[self.keep] <= b) for a, b in TRACK_BANDS]), (1, 2))
         self.w_sqrt = np.sqrt(self.globe.w_lat * len(self.lat)).astype(np.float32)
+        # the noise: the eddies' coefficients (m != 0) of every total wavenumber, and the wavenumbers of each noise term
+        m_mesh, l_mesh = (np.asarray(x) for x in hz.modal_mesh)
+        self.l_axis = np.asarray(hz.modal_axes[1], np.float32)
+        top = int(self.l_axis[-1]) - 1  # the last total wavenumber is cut by the grid's own operators
+        eddies = (np.abs(m_mesh) <= l_mesh) & (m_mesh != 0) & (l_mesh <= top)
+        self.eddies, self.eddies_n = eddies.astype(np.float32), np.maximum(eddies.sum(0), 1).astype(np.float32)
+        self.noise_band = np.stack([(self.l_axis >= a) & (self.l_axis <= min(b, top)) for a, b in TRACK_BANDS[1:]]).astype(np.float32)  # [2, l]
+        self.step_time = self.dt * self.substeps
         self.w500 = np.array([np.interp(5.0e4, self.p_read, e) for e in np.eye(layers)], np.float32)
         self.w850 = np.array([np.interp(8.5e4, self.p_read, e) for e in np.eye(layers)], np.float32)
         self.track_sd = np.ones(2, np.float32)  # set by ``bank``: the spread of the anomalies of the two maps
@@ -163,6 +184,37 @@ class Earth(Sphere):
         return primitive_equations.State(vorticity=vorticity, divergence=x.divergence, temperature_variation=x.temperature_variation,
                                          log_surface_pressure=x.log_surface_pressure)
 
+    # ---- the scales that are forgotten within a step, as a noise
+    def turnover(self, vorticity):
+        """``[l]`` how fast the eddies of every total wavenumber turn over, per unit of the model's time: sqrt(l^3 K(l)) / a
+        as ``scales.Scales.turnover``, from the vertical-mean vorticity ``[layer, m, l]`` of the state itself."""
+        z = (jnp.tensordot(self.dsig, vorticity, 1) ** 2 * self.eddies).sum(0) / (4.0 * np.pi)  # the eddies' mean square vorticity at every l
+        return jnp.sqrt(0.5 * z * self.l_axis**2 / (self.l_axis + 1.0) + 1e-30)
+
+    def kick(self, key, x, a):
+        """Renew a part of every eddy of the noise terms' scales, as the Langevin model of a turbulence does (an
+        Ornstein-Uhlenbeck step: Pope 2000 ch. 12): a coefficient c of total wavenumber l becomes
+
+            keep c + sqrt(1 - keep^2) size xi,     keep = exp(-strength^2 x turnover rate of l x step)
+
+        with ``size`` the root-mean-square coefficient of that wavenumber in the layer and xi a standard normal number,
+        the same in every layer (an eddy is one column). What the eddy forgets and what is put in its place have the
+        same energy on average, so the noise makes no energy. ``a``: the strengths of all terms; a noise has no
+        negative strength. With the strength 1 an eddy is forgotten in its own turnover time; for a small strength the
+        random part is the strength times sqrt(2 x turnover rate x step) of the eddy's size."""
+        s = jnp.asarray(a) * self.term_scale
+        strength = jax.nn.relu(jnp.stack([s[self.term_names.index(n)] for n in NOISE]))
+        vor = x.vorticity
+        size = jnp.sqrt((vor**2 * self.eddies).sum(-2) / self.eddies_n)  # [layer, l]
+        keep = jnp.exp(-((strength @ self.noise_band) ** 2) * self.turnover(vor) * self.step_time)  # [l]
+        new = jnp.sqrt(jnp.maximum(1.0 - keep**2, 0.0))
+        xi = jax.random.normal(key, vor.shape[-2:])
+        return self._with(x, vor + self.eddies * ((keep - 1.0) * vor + (new * size)[:, None, :] * xi))
+
+    def step(self, x, p, a=None, key=None):
+        """One step of the model; with a ``key`` the noise terms act first (``kick``)."""
+        return super().step(x if key is None or a is None else self.kick(key, x, a), p, a)
+
     def perturb(self, key, x, size):
         """Add a random large-scale rotational wind (total wavenumbers 1-6, the same in every layer) that moves the
         track by ``size``: the uncertainty of an analysis."""
@@ -227,4 +279,5 @@ def make_task(data: str, grid: str = "T21", layers: int = 8, horizon: int = 16, 
         fields = {k: (v if k == "zs" else v[:days]) for k, v in fields.items()}
     m = Earth(np.asarray(meta["level"]), np.asarray(meta["lat"]), fields["zs"], grid, layers, by_scale=by_scale)
     att, report = bank(m, fields, dt.date.fromisoformat(meta["start"]), horizon, **kw)
-    return Task(m, None, SphereParams(), m.term_names, {}, horizon, {}, att, report, dict(clip=5.0))
+    # the agent's terms are the deterministic ones; the noise terms are for an ensemble (``env.EnsembleEnv``)
+    return Task(m, None, SphereParams(), tuple(t for t in m.term_names if t not in NOISE), {}, horizon, {}, att, report, dict(clip=5.0))
