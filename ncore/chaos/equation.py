@@ -58,8 +58,9 @@ FORMS = {"memory": "steps of the environment that the births alike at all scales
          "loose": "the share of the temperature's random numbers in them that is its own and not the wind's",
          "lean": "the share of all births that lean against the shear, as growing waves do",
          "hold": "how the attractor holds the births: their energy goes with the power 1 - c of the living waves'",
-         "place": "the births' energy at a place goes with the power c of the living waves' energy there"}
-SHARES = ("loose", "lean")  # those that cannot be more than 1
+         "even": "the births' energy at a height and a latitude goes with the power 1 - c of the living waves' energy there",
+         "place": "the births' energy along a circle of latitude goes with the power c of the living waves' energy there"}
+SHARES = ("loose", "lean", "even")  # those that cannot be more than 1
 
 
 class Term(NamedTuple):
@@ -151,6 +152,7 @@ class WithEquation:
     """
     stochastic = True
     quiet = False  # True: the renewal forgets but puts nothing in the place (``Fit`` asks what the forgetting alone does)
+    kinds = None  # only the terms of these kinds act (``newborn``)
 
     def __init__(self, model, ops, terms, tau: float, every: int, sway=None):
         """``tau``: the memory of the slow flow, in the model's time; ``every``: how many of the model's own time steps the
@@ -261,6 +263,8 @@ class WithEquation:
         add = lambda d, q, v: d.__setitem__(q, d[q] + v if q in d else v)  # noqa: E731
         rates = {}
         for i, t in enumerate(self.terms):
+            if self.kinds is not None and t.kind not in self.kinds:
+                continue
             ci, q = c[i], t.of
             if t.rate and t.kind in ("visc", "hyper", "kick") and t.rate not in rates:
                 rates[t.rate] = self._rates(a, part["f"], t.rate)
@@ -300,13 +304,30 @@ class WithEquation:
             dx = jax.tree.map(jnp.add, dx, ops.fade(x, old, h))
         return ops.carry(dx) if getattr(ops, "balanced", False) else dx
 
-    def step(self, s, p, a=None, key=None):
-        """One step of the environment: the terms and the given equations by turns, each for the time ``h``."""
-        c, today = jnp.zeros(self.n_terms) if a is None else jnp.asarray(a) * self.term_scale, self.at(p)
+    def today(self, p, c):
+        """This equation on the day of ``p`` with the births in the forms that the coefficients ``c`` say, and these forms."""
+        new = self.at(p)
         how = {k: jnp.clip(c[i], 0.0, 1.0 if k in SHARES else None) for k, i in self.forms.items()}
         if how:
-            today = copy.copy(today)
-            today.ops = today.ops.made(**{k: v for k, v in how.items() if k != "memory"})
+            new = copy.copy(new)
+            new.ops = new.ops.made(**{k: v for k, v in how.items() if k != "memory"})
+        return new, how
+
+    def newborn(self, s, p, a, key):
+        """What the random terms with the strengths ``a`` put into the state ``s`` in a whole step, before the given equations move it: a draw."""
+        c = jnp.asarray(a) * self.term_scale
+        day = copy.copy(self.today(p, c)[0])
+        day.h, day.kinds = self.h * self.n_eq, ("kick", "renew", "birth")
+        d = day.change(s.x, s.slow, c, key)
+        if any(t.kind == "renew" for t in self.terms):  # a renewal also forgets, which is no birth
+            day.quiet, day.kinds = True, ("renew",)
+            d = jax.tree.map(jnp.subtract, d, day.change(s.x, s.slow, c, key))
+        return d
+
+    def step(self, s, p, a=None, key=None):
+        """One step of the environment: the terms and the given equations by turns, each for the time ``h``."""
+        c = jnp.zeros(self.n_terms) if a is None else jnp.asarray(a) * self.term_scale
+        today, how = self.today(p, c)
         forget = float(np.exp(-self.h / self.tau))
         keys = jax.random.split(jax.random.key(0) if key is None else key, self.n_eq)
         if "memory" in how:

@@ -8,6 +8,7 @@ own. Two things of it are the region of the reward:
                   p(x_t | x_0), narrow at first and as wide as the whole attractor when the start is forgotten;
     ``wander``    the attractor itself: long runs, read as the features of the reward (energy, geometry, waves, entropy, scales).
     ``stays``     the other way round: whether the long runs of an equation stay in the region of such an attractor.
+    ``births``    what the attractor gives birth to in a step, as shapes: the fluxes, the energies and the layers of the new eddies.
 
 ``generated`` puts both in the place of the truth's own in an ``Attractor``. The truth then judges twice, once as what the
 model was learnt from and once at the end, on the part of its record that nothing was learnt from; between the two an
@@ -15,6 +16,7 @@ equation can be tried against as many states and as many members as one likes, w
 """
 from __future__ import annotations
 
+import copy
 from typing import Any, NamedTuple
 
 import jax
@@ -23,6 +25,7 @@ import numpy as np
 
 from ncore.chaos import attractor as A
 from ncore.chaos.attractor import Attractor, blocks_of
+from ncore.chaos.equation import Pair
 from ncore.chaos.spread import parts, spread
 
 
@@ -43,6 +46,40 @@ def _distance(track, band):
 
 def _params(p, att, i):
     return p if att.context is None or not hasattr(p, "context") else p._replace(context=att.context[i])
+
+
+class Generator:
+    """The flow matching model as it is run: on states, or on the pairs of an equation, whose slow part it carries along. If the errors that it draws
+    have a memory (``Residual.memory``), the Gaussian that a draw starts from goes on from step to step with the state (``Pair.born``)."""
+    stochastic = True
+
+    def __init__(self, model):
+        self.m, self.needs_prev, self.day = model, getattr(model, "needs_prev", False), getattr(model, "day", None)
+        self.term_names, self.n_terms, self.term_scale = model.term_names, model.n_terms, model.term_scale
+        self.goes_on = getattr(getattr(model, "residual", None), "memory", None) is not None
+
+    def wake(self, key, s):
+        """The state with what its draws remember of the day before."""
+        s = s if isinstance(s, Pair) else Pair(s, None)
+        return s._replace(born=self.m.residual._gauss(key) if self.goes_on else None)
+
+    def step(self, s, p, a=None, key=None):
+        s = s if isinstance(s, Pair) else Pair(s, None)
+        if key is None or not self.goes_on:
+            return s._replace(x=self.m.step(s.x, p, a, key))
+        day = copy.copy(self.m)
+        day.chance = self.m.residual.go_on(s.born, jax.random.fold_in(key, 10**7 + 1))
+        return s._replace(x=day.step(s.x, p, a, key), born=day.chance)
+
+    def blocks(self, s, p, a=None, prev=None):
+        return self.m.blocks(s.x, p, None, prev.x if isinstance(prev, Pair) else prev) if self.needs_prev else self.m.blocks(s.x, p, None)
+
+    def track(self, s, p):
+        return self.m.track(s.x, p)
+
+    def perturb(self, key, s, size):
+        s = s if isinstance(s, Pair) else Pair(s, None)
+        return self.wake(jax.random.fold_in(key, 10**7), s._replace(x=self.m.perturb(key, s.x, size)))
 
 
 def density(model, p, att: Attractor, starts, members: int, horizon: int, key, a=None, batch: int = 8) -> Density:
@@ -112,6 +149,57 @@ def stays(att: Attractor, feats: dict, starts, skip: int = 0, ema_steps: int = 8
         r = jax.lax.map(lambda q: A.region(att, b, q)[0], x, batch_size=512)  # noqa: B023
         out[b] = np.nan_to_num(np.asarray(r)).reshape(v.shape[0], -1).mean(1)
     return out
+
+
+class Births(NamedTuple):
+    """What the model draws in a step at some states of the bank, read as shapes (``ops.shape``: numbers quadratic in the new eddies)."""
+    states: Any  # [n, ..] the states beside which it is born
+    rows: Any  # [n] their rows in the bank
+    shape: dict  # kind -> [n, J, Q] in units of its spread over the states
+    unit: dict  # kind -> [Q]
+    half: dict  # kind -> half the mean distance of two draws at the same state
+
+
+def births(model, p, att: Attractor, rows, draws: int, key, shape, batch: int = 4) -> Births:
+    """The births of the generated attractor: ``draws`` steps of the model from every state in ``rows``, less the step without chance."""
+    rows = jnp.asarray(rows, jnp.int32)
+
+    def one(q):
+        i, k = q
+        x, now = jax.tree.map(lambda s: s[i], att.states), _params(p, att, i)
+        plain = model.step(x, now, None, None)
+        return plain, jax.vmap(lambda kk: shape(jax.tree.map(jnp.subtract, model.step(x, now, None, kk), plain)))(jax.random.split(k, draws))
+
+    states, made = spread(lambda r, k: jax.lax.map(one, (r, k), batch_size=max(1, batch // parts())))(rows, jax.random.split(key, rows.shape[0]))
+    made = {k: np.asarray(v, np.float64) for k, v in made.items()}
+    unit = {k: v.std((0, 1)) + 1e-3 * v.std((0, 1)).max() + 1e-30 for k, v in made.items()}
+    made = {k: v / unit[k] for k, v in made.items()}
+    return Births(states, np.asarray(rows), made, unit, {k: 0.5 * float(_apart(v, v).mean()) * draws / max(draws - 1, 1) for k, v in made.items()})
+
+
+def _apart(a, b):
+    """The mean distance between the draws ``a [n, I, Q]`` and ``b [n, J, Q]`` of the same state: ``[n]``."""
+    return np.sqrt(((a[:, :, None] - b[:, None]) ** 2).mean(-1)).mean((1, 2))
+
+
+def born_alike(b: Births, made: dict, agree: float = 0.5, whole: bool = False):
+    """How alike the shapes ``made`` {kind: [n, M, Q]} of what an equation gives birth to at the states of ``b`` are to the attractor's own, kind by
+    kind, as the mean of two numbers that are 1 where nothing tells them apart. State by state: 1 / (1 + e / agree) with e the excess of the energy
+    score over that of the attractor's own draws, as for the states in the reward. A proper score of numbers that are made of the state is a proper
+    score of the state (Pic et al. 2024, proposition 1), and this one looks where the energy score of the state itself is nearly blind: at how its
+    numbers go together (Scheuerer and Hamill 2015). And in the mean over the states: 1 / (1 + d / agree) with d the distance of the two mean shapes in
+    units of the attractor's own. A flux that is a little wrong every day is lost in the scatter of the days, but over a season it
+    adds up and moves the attractor. ``whole``: both numbers of every kind."""
+    out = {}
+    for k, v in made.items():
+        x, M = np.asarray(v, np.float64) / b.unit[k], v.shape[1]
+        if not np.isfinite(x).all():
+            out[k] = (0.0, 0.0)
+            continue
+        score = _apart(x, b.shape[k]).mean() - 0.5 * _apart(x, x).mean() * M / max(M - 1, 1)
+        mean = b.shape[k].mean((0, 1))
+        out[k] = (1.0 / (1.0 + max(score / b.half[k] - 1.0, -0.5 * agree) / agree), 1.0 / (1.0 + np.linalg.norm(x.mean((0, 1)) - mean) / np.linalg.norm(mean) / agree))
+    return out if whole else {k: 0.5 * (u + v) for k, (u, v) in out.items()}
 
 
 def running(feats: dict, start: dict, ema_steps: int) -> dict:

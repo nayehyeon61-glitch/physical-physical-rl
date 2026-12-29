@@ -163,3 +163,38 @@ def test_columns_find_what_patterns_of_the_whole_cannot(tmp_path):
     for r in (res, again):
         r.out = np.asarray(r.increment(x0, noise=1.0, key=jax.random.key(5), model=Line))
     np.testing.assert_allclose(res.out, again.out, rtol=1e-5)
+
+
+def test_draws_that_remember_have_the_density_of_those_that_do_not(learnt, tmp_path):
+    """The errors of two steps go together for one kind of numbers and not for the other: so do the draws of the generating model from step to step,
+    and every single one of them is as large as without a memory."""
+    import copy
+
+    from ncore.chaos.generate import Generator
+    res = copy.copy(learnt[0])
+    res.flow = None  # the Gaussian alone: what a flow makes of it, it makes of every step's by itself
+    rng, kind = np.random.default_rng(2), Toy.part
+    size = np.asarray(jax.vmap(res._gauss)(jax.random.split(jax.random.key(5), 4000))).std(0)
+    first, new = rng.normal(size=(2, 4000, 12)) * size
+    then = np.where(kind == 0, 0.6 * first + 0.8 * new, new)
+    res.remember(first, then, kind)
+    assert np.allclose(np.asarray(res.memory), np.where(kind == 0, 0.6, 0.0), atol=0.04)
+    res.save(tmp_path / "e.npz")
+    np.testing.assert_allclose(Residual.load(tmp_path / "e.npz").memory, res.memory)
+
+    class Model:
+        residual, chance, term_names, n_terms, term_scale = res, None, (), 0, np.zeros(0)
+
+        def step(self, x, p, a=None, key=None):
+            return 0.0 * x + self.residual.increment(x, jnp.asarray([0.0, 1.0]), 0.0, 0.0, None if key is None else 1.0, key, gauss=self.chance)
+
+    gen = Generator(Model())
+    s = jax.vmap(lambda k: gen.wake(k, jnp.zeros(12)))(jax.random.split(jax.random.key(6), 4000))
+    days = []
+    for t in range(3):
+        s = jax.vmap(lambda q, k: gen.step(q, None, None, k))(s, jax.random.split(jax.random.key(7 + t), 4000))
+        days.append(np.asarray(s.x))
+    both = lambda a, b: (a * b).mean(0) / np.sqrt((a**2).mean(0) * (b**2).mean(0))  # noqa: E731
+    np.testing.assert_allclose(both(days[0], days[1]), np.asarray(res.memory), atol=0.06)
+    np.testing.assert_allclose(both(days[0], days[2]), np.asarray(res.memory) ** 2, atol=0.06)
+    np.testing.assert_allclose(days[2].std(0), size, rtol=0.05)

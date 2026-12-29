@@ -31,6 +31,7 @@ from ncore.chaos import equation as Q
 from ncore.chaos import tasks
 from ncore.chaos.attractor import blocks_of
 from ncore.chaos.env import CorrectionEnv
+from ncore.chaos.generate import Generator
 from ncore.chaos.models.earth import GlobeOps
 from ncore.chaos.spread import spread
 
@@ -100,7 +101,7 @@ def main():
         if "law" in a.what and law:
             models[P + " + eps(t) C"] = (eq, np.array([law[v.name] for v in terms], np.float32))
     if "flow" in a.what:
-        models["flow matching model"] = (gen, np.zeros(gen.n_terms, np.float32))
+        models["flow matching model"] = (Generator(gen), np.zeros(gen.n_terms, np.float32))
 
     env, flat = CorrectionEnv(gen, p), jax.jit(jax.vmap(gen.flat))
     own = np.stack([np.asarray(flat(jax.tree.map(lambda v: v[i + 1:i + T + 1], att.states))) for i in starts])  # noqa: B023
@@ -114,16 +115,14 @@ def main():
         paired = isinstance(model, Q.WithEquation)
         if paired and pairs is None:
             pairs = model.pairs(att.states, gen.day)
-        air = (lambda s: s.x) if paired else (lambda s: s)
 
         def one(s, i, k):
             y = model.step(s, p._replace(context=att.context[i]), c, k)  # noqa: B023
-            return y, gen.flat(air(y)), env._blocks(att, air(y), None, air(s), i + 1)[1]  # noqa: B023
+            return y, gen.flat(y.x), env._blocks(att, y.x, None, s.x, i + 1)[1]  # noqa: B023
 
         day = spread(jax.vmap(one))
         s = jax.tree.map(lambda v: v[starts], pairs if paired else att.states)
-        if paired:
-            s = jax.vmap(model.wake)(jax.random.split(jax.random.key(2), len(starts)), s)
+        s = jax.vmap(model.wake)(jax.random.split(jax.random.key(2), len(starts)), s)
         ema, F, key, reg = {b: att.ema[b][starts] for b in blocks_of(att)}, [], jax.random.key(1), []
         for t in range(T):
             key, k = jax.random.split(key)

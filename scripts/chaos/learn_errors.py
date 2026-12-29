@@ -8,6 +8,11 @@ foretells (in patterns of the globe and in the column above every point) and the
 the globe, given its shape in the columns by flow matching). At last the deaths are read (``Residual.let_die``): the share of the
 forecast's eddies that the truth turns out not to have. ``--more``: earlier years to learn from as well. The report gives the errors of the years after the share, which
 are not learnt from. Writes ``errors.npz`` (what ``--errors`` of train.py reads) and ``report.json``.
+
+    python scripts/chaos/learn_errors.py --data data/era5 --remember runs/chaos/earth_errors/errors.npz --first 1790 --every 4 --out runs/chaos/earth_errors_memory
+
+reads for errors that are learnt already how much of a day's error is still there the next day (``Residual.remember``), from pairs of successive days after the
+day ``--first``, which the nets have not learnt.
 """
 import argparse
 import json
@@ -23,7 +28,7 @@ import numpy as np
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
 from ncore.chaos import tasks  # noqa: E402
 from ncore.chaos.models.earth import TRACK_BANDS  # noqa: E402
-from ncore.chaos.residual import Residual, harmonics  # noqa: E402
+from ncore.chaos.residual import Residual  # noqa: E402
 
 
 def pairs(m, att, p, idx, batch: int = 32):
@@ -92,6 +97,8 @@ def main():
     ap.add_argument("--hold", type=float, default=0.15, help="the last share of the pairs that is looked at and not learnt")
     ap.add_argument("--immortal", action="store_true", help="leave out the deaths")
     ap.add_argument("--pairs", default="", help="a file for the pairs (X, R, idx): read if it is there, written if not")
+    ap.add_argument("--remember", help="errors.npz: learn nothing but the memory of its draws")
+    ap.add_argument("--first", type=int, default=0, help="with --remember: the first day that its nets have not learnt")
     a = ap.parse_args()
     out, t0 = pathlib.Path(a.out), time.time()
     out.mkdir(parents=True, exist_ok=True)
@@ -99,6 +106,17 @@ def main():
     ready = bool(a.pairs) and os.path.exists(a.pairs)
     task = tasks.make("earth", data=a.data, **(dict(days=400) if ready else {}))  # with the pairs at hand only the model is needed
     m, att = task.model, task.attractor
+    K = len(m.sigma)
+    kind, eddy = np.where(m.part < K, 0, np.where(m.part < 2 * K, 1, np.where(m.part < 3 * K, 2, 3))), np.tile(m.mode_of, 3 * K + 1) > 0  # vorticity, divergence, temperature, surface pressure
+    if a.remember:
+        res, i = Residual.load(a.remember), np.arange(a.first, int(a.share * att.track.shape[0]) - 3, a.every)
+        e = [res.by_chance(*pairs(m, att, task.p_model, j), np.asarray(att.context)[j], m) for j in (i, i + 1)]
+        report = dict(pairs=len(i), **res.remember(*e, 2 * kind + eddy))
+        for q, name in enumerate(("vorticity", "divergence", "temperature", "surface pressure")):
+            say(f"of a day's error in the {name} is there the next day: zonal mean {report['remembers'][2 * q]} waves {report['remembers'][2 * q + 1]}")
+        res.save(out / "errors.npz")
+        json.dump(report, open(out / "memory.json", "w"), indent=1)
+        return
     if ready:
         f = np.load(a.pairs)
         idx, X, R, context, n = f["idx"], f["X"], f["R"], f["context"], int(f["days"])
@@ -126,9 +144,8 @@ def main():
                      recent=a.recent or None, steps=a.steps,
                      columns=dict(steps=a.steps), log=say)
     if not a.immortal:
-        K, held = len(m.sigma), slice(report["learnt"], m_learn)  # the pairs that were only looked at
-        kind = np.where(m.part < K, 0, np.where(m.part < 2 * K, 1, np.where(m.part < 3 * K, 2, 3)))  # vorticity, divergence, temperature, surface pressure
-        report["deaths"] = res.let_die(X[held], R[held], context[held], m, np.tile(m.mode_of, 3 * K + 1) > 0, kind)
+        held = slice(report["learnt"], m_learn)  # the pairs that were only looked at
+        report["deaths"] = res.let_die(X[held], R[held], context[held], m, eddy, kind)
     # the years that were not learnt: the energy of a day's error by scale (m2/s2), and the share each part takes off
     r, w = R[unseen], res.weight
     season, mean, y, _ = res.parts(X[unseen], r, context[unseen], m)

@@ -70,6 +70,7 @@ class Corrected:
     ``models.kolmogorov.Kolmogorov``). The model has ``flat``, ``unflat``, ``turns(x) [l]`` (how often the eddies of every
     wavenumber turn over in a step) and the terms of LAW."""
     residual = None  # a ``Residual``
+    chance = None  # the Gaussian that the draw starts from, if it is not to be a new one (``Residual.go_on``)
 
     def make_good(self, y, context=None, a=None, key=None, actor=None):
         """The model's step ``y`` with what the model misses in a step added, with the strengths of ``law``: the
@@ -83,7 +84,7 @@ class Corrected:
         distribution of the next state given this one, as far as the three parts hold it."""
         s = jnp.zeros(len(LAW)) if a is None else (jnp.asarray(a) * self.term_scale)[jnp.asarray([self.term_names.index(n) for n, _ in LAW])]
         season, noise, mean = law(s, self.turns(y), self.residual.relative)
-        dx = self.residual.increment(self.flat(y), context, season, mean, None if key is None else noise, key, self, actor=actor)
+        dx = self.residual.increment(self.flat(y), context, season, mean, None if key is None else noise, key, self, actor=actor, gauss=self.chance)
         return jax.tree.map(jnp.add, y, self.unflat(dx))
 
 
@@ -107,6 +108,7 @@ class Residual:
         self.trust = self.level = None  # [l] of the columns' nets: how far the mean is believed, the size of the draws
 
     keep = less = None  # [D] the share of the forecast's eddies that does not die, and the size of the draws beside it (``let_die``)
+    memory = None  # [D] how much of what the draw of a step starts from is still there a step later (``remember``)
 
     # ---- learning
     def fit(self, x, r, context, key, model=None, patterns: int = 512, state_patterns: int = 256, lam=0.3, hold: float = 0.15, folds: int = 5,
@@ -266,6 +268,26 @@ class Residual:
         self.keep, self.less = (jnp.asarray(np.where(eddies, v[g], 1.0), jnp.float32) for v in (keep, less))
         return dict(dies=(1.0 - keep).reshape(-1, size).round(3).tolist(), draws=less.reshape(-1, size).round(3).tolist())
 
+    def remember(self, first, then, kind) -> dict:
+        """The memory. Two draws of the density have nothing to do with each other, and the errors of two days in ERA5 do: a process that the
+        model does not have goes on for some days. An ensemble without it is too sure of itself in the second week, for errors that go the same way
+        for days add up faster than errors that do not. ``first, then [n, D]``: what is left of the errors of a step and of the step after it, of pairs that
+        the nets have not learnt; ``kind [D]``: the numbers that share a memory. Their correlation at every wavenumber (and its two neighbours) becomes that of the
+        Gaussians which the draws of two steps start from (``go_on``), so that the density of one step stays what it is."""
+        size = int(self.wavenumber.max()) + 1
+        n, w2 = (int(np.max(kind)) + 1) * size, self.weight**2
+        g = np.asarray(kind) * size + self.wavenumber
+        near = lambda v: (lambda q: q[:, 1:-1] + 0.5 * (q[:, :-2] + q[:, 2:]))(np.pad(v.reshape(-1, size), ((0, 0), (1, 1))))  # noqa: E731
+        by = lambda a, b: near(np.bincount(g, (np.asarray(a, np.float64) * b).mean(0) * w2, minlength=n))  # noqa: E731
+        both = by(first, then) / np.maximum(np.sqrt(by(first, first) * by(then, then)), 1e-30)
+        self.memory = jnp.asarray(np.clip(both, 0.0, 0.95).ravel()[g], jnp.float32)
+        return dict(remembers=np.clip(both, 0.0, 0.95).round(3).tolist())
+
+    def go_on(self, gauss, key):
+        """The Gaussian that the next draw starts from, after ``gauss``."""
+        new = self._gauss(key)
+        return new if self.memory is None or gauss is None else self.memory * gauss + jnp.sqrt(1.0 - self.memory**2) * new
+
     def _relative(self, anom, left):
         """``[l]`` the size of what is left of the error beside the size of the truth's eddies, wavenumber by wavenumber."""
         tot = lambda v: np.bincount(self.wavenumber, (v**2).mean(0))  # noqa: E731
@@ -284,6 +306,14 @@ class Residual:
                 model.unflat(q[0]), None if context is None else q[1]))) * self.trust[self.wavenumber], (v, c), batch_size=64))(jnp.asarray(x, jnp.float32), ctx))
         return season, mean, (r - season - mean) @ np.asarray(self.read), z
 
+    def by_chance(self, x, r, context, model=None):
+        """What the pairs' errors have that nothing foretells ``[n, D]``: what a draw of the density stands for."""
+        season, mean, _, _ = self.parts(x, r, context, model)
+        left = np.asarray(r) - season - mean
+        if self.keep is None:
+            return left
+        return left + (1.0 - np.asarray(self.keep)) * (np.asarray(x) - np.asarray(harmonics(context)) @ np.asarray(self.clim) + mean)
+
     def explained(self, x, r, context, model=None) -> dict:
         """The share of the error's energy, scale by scale, that is taken off by the season's part, and by it together
         with the part the forecast foretells."""
@@ -299,11 +329,12 @@ class Residual:
         a = jax.random.normal(k1, (self.draws.shape[0],))
         return (a if y is None else a.at[: y.shape[0]].set(y)) @ self.draws + self.rough * jax.random.normal(k2, self.rough.shape)
 
-    def increment(self, x, context=None, season=1.0, learnt=1.0, noise=None, key=None, model=None, flow_steps: int = 8, actor=None, dies: bool = True):
+    def increment(self, x, context=None, season=1.0, learnt=1.0, noise=None, key=None, model=None, flow_steps: int = 8, actor=None, dies: bool = True, gauss=None):
         """The change of the state ``[D]`` at the end of a step, from the forecast's vector ``x``: ``season`` times the
         season's part, ``learnt`` times the part that the forecast foretells and, with a ``key``, a draw of what is left
         with the strength ``noise``. The strengths are numbers or one for every wavenumber ``[l]``. ``actor``: other
-        weights for the column's mean net; ``dies``: False leaves out the deaths (``let_die``)."""
+        weights for the column's mean net; ``dies``: False leaves out the deaths (``let_die``); ``gauss``: what the draw starts from
+        (``go_on``; not with a flow of the globe's patterns, which has a start of its own)."""
         by = lambda v: jnp.asarray(v)[self.wavenumber] if jnp.ndim(v) else v  # noqa: E731
         h = harmonics(context)
         z = (x - h @ self.clim) @ self.to_z
@@ -318,13 +349,14 @@ class Residual:
         if key is None or noise is None:
             return dx
         k0, k1 = jax.random.split(key)
+        start = self._gauss(k1) if gauss is None else gauss
         if self.local is not None and self.local.flow_net is not None:
-            draw = model.from_grid(self.local.draw(model.to_grid(self._gauss(k1)), column, flow_steps)) * self.level[self.wavenumber]
+            draw = model.from_grid(self.local.draw(model.to_grid(start), column, flow_steps)) * self.level[self.wavenumber]
         elif self.flow is not None:
             cond = z[:self.k_state] if context is None else jnp.concatenate([z[:self.k_state], jnp.asarray(context)])
             draw = self._gauss(k1, self.flow._sample(self.flow.params, k0, cond[None], flow_steps)[0])
         else:
-            draw = self._gauss(k1)
+            draw = start
         return dx + by(noise) * (draw * self.less if dies else draw)
 
     # ---- keeping
@@ -335,6 +367,8 @@ class Residual:
         nets = {}
         if self.keep is not None:
             d.update(keep=np.asarray(self.keep), less=np.asarray(self.less))
+        if self.memory is not None:
+            d.update(memory=np.asarray(self.memory))
         if self.flow is not None:
             d.update(k_flow=self.k_flow, k_state=self.k_state)
             nets["flow"] = self.flow.params
@@ -348,7 +382,7 @@ class Residual:
         f, new = np.load(path), cls.__new__(cls)
         new.wavenumber, new.part, new.weight, new.scale = f["wavenumber"], f["part"], f["weight"], f["scale"]
         new.n_scales, new.flow, new.local = int(new.scale.max()) + 1, None, None
-        for k in cls.ARRAYS + tuple(k for k in ("keep", "less") if k in f.files):
+        for k in cls.ARRAYS + tuple(k for k in ("keep", "less", "memory") if k in f.files):
             setattr(new, k, jnp.asarray(f[k]))
 
         def net(name):

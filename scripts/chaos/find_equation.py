@@ -36,7 +36,7 @@ from ncore.chaos import equation as Q  # noqa: E402
 from ncore.chaos import generate  # noqa: E402
 from ncore.chaos.env import DENSITY, EnsembleEnv, EnvConfig, on_attractor  # noqa: E402
 from ncore.chaos.spread import parts, spread  # noqa: E402
-from ncore.chaos.structure import search  # noqa: E402
+from ncore.chaos.structure import Critic, search  # noqa: E402
 
 PARTS = ("r_given", "r_inside", "r_change")  # the balances of the given equations, inside the attractor, structures that die and are born
 READ = ("r_track", "r_energy", "r_cycle", "r_scale", "r_geometry", "r_wave", "r_entropy")
@@ -104,12 +104,12 @@ def path(fit, n_terms, max_len, least=1e-3):
 
 def lasting(pb, a):
     """``f(coeffs [B, K])``: the reward per step ``[B]`` that free runs of ``a.long`` steps get from the attractor's regions after the
-    first ``a.long_skip``, and the share ``[B]`` of the runs that have not been lost at the end. Four equations at a time."""
+    first ``a.long_skip``, and the share ``[B]`` of the runs that have not been lost at the end. Two equations at a time."""
     go = generate.wanderer(pb.eq, pb.p, pb.att)
     far = np.linspace(int(pb.learn.min()), int(a.share * pb.att.track.shape[0]) - a.long - 2, a.long_starts).astype(int)
     size = 5.0 * np.sqrt((np.asarray(pb.att.track) ** 2).mean())
 
-    def f(coeffs, seed=0, some=4):
+    def f(coeffs, seed=0, some=2):
         out = []
         for b in range(0, len(coeffs), some):
             c = np.zeros((some, pb.eq.n_terms), np.float32)  # always the same shape, so that it is compiled once
@@ -197,6 +197,29 @@ def summary(ret, info, first, marks, members):
                 **{k: round(float(info[k].mean()), 3) for k in READ if k in info})
 
 
+def shaped(pb, a, run):
+    """``run`` with a reward whose third part, the structures that die and are born, is half how much of them there is (``r_change``, which the
+    forecast shows) and half what they look like when they are born (``generate.born_alike``)."""
+    eq, b = pb.eq, pb.births
+    now = jax.vmap(lambda i: generate._params(pb.p, pb.att, i))(jnp.asarray(b.rows))
+    starts = jax.vmap(lambda x: Q.Pair(x, x))(b.states)
+    keys = jax.random.split(jax.random.key(17), (len(b.rows), a.born_draws))
+
+    @jax.jit
+    def look(c):
+        return jax.lax.map(lambda q: jax.vmap(lambda k: eq.ops.shape(eq.newborn(q[0], q[1], c, k)))(q[2]), (starts, now, keys), batch_size=8)
+
+    def f(c, keys, starts):
+        ret, info = run(c, keys, starts)
+        c = np.asarray(c)
+        kinds = [generate.born_alike(b, look(jnp.asarray(q, jnp.float32))) if np.any(q[eq.random]) else dict.fromkeys(b.shape, 0.0) for q in (c if c.ndim == 2 else c.mean(1))]
+        r = np.array([np.mean(list(q.values())) for q in kinds])[:, None, None]
+        half = 0.5 * (r - info["r_change"]) * info["alive"]  # [B, E, H]
+        return ret + half.sum(-1) / 3.0, {**info, "r_change": info["r_change"] + half, "reward": info["reward"] + half / 3.0, "kinds": kinds}
+
+    return f
+
+
 def table(run, laws, starts, a, members, seed=7, first=None):
     """Every equation on the same starts with the same noise: return, its gain over the first (or over the returns ``first``), scores by
     scale, parts."""
@@ -261,8 +284,8 @@ def box(a, say):
         dens = generate.Density(*(jnp.asarray(d[k]) for k in generate.Density._fields))
         feats = {k[2:]: d[k] for k in d.files if k.startswith("f_")}
     else:
-        dens = generate.density(gen, p, truth, starts, a.draws, a.horizon, jax.random.key(2))
-        feats, _ = generate.wander(gen, p, truth, far, a.wander, jax.random.key(3))
+        dens = generate.density(generate.Generator(gen), p, truth, starts, a.draws, a.horizon, jax.random.key(2))
+        feats, _ = generate.wander(generate.Generator(gen), p, truth, far, a.wander, jax.random.key(3))
         np.savez(made, **{k: np.asarray(v) for k, v in dens._asdict().items()}, **{"f_" + k: np.asarray(v) for k, v in feats.items()})
     say(f"the density of {len(starts)} starts, {a.draws} members, {a.horizon} steps; {a.wanderers} free runs of {a.wander} steps")
     states = jax.tree.map(lambda v: v[::a.stride], pairs)
@@ -279,7 +302,7 @@ def box(a, say):
 # the globe's vocabulary: what a run of a day per term and pair can pay for
 GLOBE = ("grad2", "visc.strain", "visc.fast[s]", "hyper.one", "adv[ff]", "adv[fs]", "adv[sf]", "fric[m]", "fric[e]", "fric[f]", "renew.0", "renew.2", "renew.4", "kick.strain")
 FOLLOW = ("renew.8", "birth.all", "birth.0", "birth.2", "birth.4", "birth.8", "die.2", "die.4", "die.8",
-          "born.memory", "born.thin", "born.loose", "born.lean", "born.hold")  # read from the renewal with the same or the next lower power (``Fit.with_power``)
+          "born.memory", "born.thin", "born.loose", "born.lean", "born.hold", "born.even")  # read from the renewal with the same or the next lower power (``Fit.with_power``)
 
 
 def globe(a, say):
@@ -327,19 +350,32 @@ def globe(a, say):
         starts = d["starts"]
         dens = generate.Density(jnp.asarray(d["track"]), jnp.asarray(d["half"]), jnp.full(n, -1, jnp.int32).at[starts].set(jnp.arange(len(starts))), jnp.asarray(starts))
     else:
-        dens = generate.density(gen, p, truth, starts, a.draws, a.horizon, jax.random.key(2), batch=2)
+        dens = generate.density(generate.Generator(gen), p, truth, starts, a.draws, a.horizon, jax.random.key(2), batch=2)
         np.savez(f, track=np.asarray(dens.track), half=np.asarray(dens.half), starts=starts)
     say(f"the density of {len(starts)} starts, {dens.track.shape[2]} members, {a.horizon} days")
     runs = pathlib.Path(a.wandered or pathlib.Path(a.out) / "free_runs.npz")
     if not runs.exists():  # the climate of the flow matching model: long runs from days of the learning years
         first = np.linspace(12, cut - a.wander - 2, a.wanderers).astype(int)
-        feats, _ = generate.wander(gen, p, truth, first, a.wander, jax.random.key(3))
+        feats, _ = generate.wander(generate.Generator(gen), p, truth, first, a.wander, jax.random.key(3))
         np.savez(runs, starts=first, **{f"f_{k}": np.swapaxes(v, 0, 1).astype(np.float32) for k, v in feats.items()})
         say(f"{a.wanderers} free runs of {a.wander} days")
     w = np.load(runs)  # features without the season's march, as ``generate.wander`` gives them
-    feats = {k[2:]: np.swapaxes(w[k], 0, 1) for k in w.files if k.startswith("f_")}
+    feats, first = {k[2:]: np.swapaxes(w[k], 0, 1) for k in w.files if k.startswith("f_")}, w["starts"]
+    made = None
+    if a.born:
+        f = pathlib.Path(a.births or pathlib.Path(a.out) / "births.npz")
+        shape = eq.ops.shape
+        if not f.exists():
+            made = generate.births(gen, p, truth, np.linspace(14, cut - 4, a.born).astype(int), a.born_of, jax.random.key(4), shape)
+            np.savez(f, rows=made.rows, **{f"s_{k}": v for k, v in made.shape.items()}, **{f"u_{k}": v for k, v in made.unit.items()}, **{f"h_{k}": v for k, v in made.half.items()},
+                     **{f"x_{i}": np.asarray(v) for i, v in enumerate(jax.tree.leaves(made.states))})
+        w = np.load(f)
+        of = lambda q: {k[2:]: w[k] for k in w.files if k.startswith(q)}  # noqa: E731
+        x = jax.tree.unflatten(jax.tree.structure(jax.tree.map(lambda v: v[0], truth.states)), [jnp.asarray(w[f"x_{i}"]) for i in range(len(of("x_")))])
+        made = generate.Births(x, w["rows"], of("s_"), of("u_"), {k: float(v) for k, v in of("h_").items()})
+        say(f"what the attractor gives birth to at {len(made.rows)} states, {a.born_of} draws")
     truth = truth._replace(states=pairs)
-    att = generate.generated(truth, dens, feats, w["starts"], skip=30)
+    att = generate.generated(truth, dens, feats, first, skip=30)
     known, book = {"nothing": []}, {}
     if a.stage1:  # what the box has found, for both fields of the globe: its terms with strengths read here, and as it stands
         found = json.load(open(a.stage1))
@@ -352,7 +388,7 @@ def globe(a, say):
     H = a.test_horizon or a.horizon
     first, last = a.test_span or (cut + 2, n - H - 2)
     pb = Problem(eq, p, att, starts, np.linspace(first, last, a.test_starts).astype(int), fit, bands, a)
-    pb.book = book
+    pb.book, pb.births = book, made
     return pb, truth, known, gen
 
 
@@ -391,6 +427,11 @@ def main():
     ap.add_argument("--march", type=int, default=4, help="generations for epsilon(t), the factor of the chaos terms in every interval")
     ap.add_argument("--structure", nargs="*", help="no search: these equations are the finalists (terms joined by +)")
     ap.add_argument("--begin", nargs="*", default=[], help="equations that are scored before the search, beside the known ones")
+    ap.add_argument("--born", type=int, default=0, help="globe: at so many states the reward also looks at the shape of what is born (generate.born_alike): fluxes, energies, layers")
+    ap.add_argument("--born-of", type=int, default=6, help="globe: draws of the flow matching model at every one of these states")
+    ap.add_argument("--born-draws", type=int, default=4, help="globe: draws of an equation at every one of these states")
+    ap.add_argument("--births", help="globe: what the attractor gives birth to (births.npz in --out if not given; made if it is not there)")
+    ap.add_argument("--critic", action="store_true", help="the policy learns from a critic of all the scored equations that knows pairs of terms (structure.Critic)")
     ap.add_argument("--any-of", nargs="*", default=[], help="begin with the equations of --begin and every combination of these terms added to them, and with none of the known ones "
                     "(--rounds 0: a complete table of what each of the terms is worth, alone and with the others)")
     ap.add_argument("--held", nargs="*", default=[], help="term=strength: terms whose strengths are known from an earlier search and are not asked of the fit")
@@ -429,7 +470,7 @@ def main():
     eq, names = pb.eq, pb.eq.term_names
     short = [n.split(":", 1)[1] if len(eq.fields) == 1 else n for n in names]
     index = {n: i for i, n in enumerate(short)}
-    if a.only_test:  # the equations of the literature and a few of ours, without a search
+    if a.only_test is not None:  # the equations of the literature and a few of ours, without a search
         laws = {k: (pb.fit.strengths([index[x] for x in v]) if v else np.zeros(eq.n_terms)) for k, v in known.items() if a.known is None or k in ("nothing", *a.known)}
         for q in a.only_test:
             laws[q] = law_of(q.split("@")[0], index, pb.fit)
@@ -448,6 +489,8 @@ def main():
             say(f"on the generated attractor  {k:28s} return {ret[i].mean():.3f}  gain {d.mean():+.3f} +- {d.std(ddof=1) / np.sqrt(len(d)):.3f}  track {info['r_track'][i].mean():.3f}")
         return
     run = pb.runner(pb.att, a.members, a.horizon, a.batch)
+    if a.born:
+        run = shaped(pb, a, run)
     rng = np.random.default_rng(a.seed)
     # the same episodes for every structure of a round would be learnt by heart: a fixed set for the search, large enough
     look = np.sort(rng.choice(pb.learn, a.episodes, replace=False))
@@ -463,7 +506,8 @@ def main():
         return np.where(smooth, np.maximum(c, 0.0), c)
 
     tries = np.array([[float(v) for v in q.split(":")] for q in a.tries])
-    tries = np.where(eq.random[None], tries[:, 1:], tries[:, :1])  # [F, K] the factors on the strengths of the fit
+    tries = np.where(eq.random[None], tries[:, 1:], tries[:, :1])  # [F, K] the factors on the strengths of the fit; those that are held stay as they are
+    tries[:, list(held)] = 1.0
 
     def score(masks, key):
         """A structure is worth what it is worth at the best of a few strengths. The strengths of the fit are right for one
@@ -491,7 +535,8 @@ def main():
             new = list(dict.fromkeys(new))
             for s, v, e in zip(new, *free(np.stack([archive[s].strengths for s in new]))):
                 stay[s] = (float(v), float(e))
-                out[s] = archive[s]._replace(score=archive[s].score + a.horizon * (stay[s][0] - stay[()][0]))
+                more = a.horizon * (stay[s][0] - stay[()][0])
+                out[s] = archive[s]._replace(score=archive[s].score + more, extra=more)
                 say(f"  free runs: on the attractor {v:.3f}, not lost {e:.2f}; score {archive[s].score:.3f} -> {out[s].score:.3f}  {[short[i] for i in s]}")
 
     asked = [q.split("+") + [x for x, on in zip(a.any_of, some) if on] for q in a.begin for some in itertools.product((False, True), repeat=len(a.any_of))]
@@ -504,8 +549,23 @@ def main():
         asked = [tuple(sorted(index[x] for x in q.split("+"))) for q in a.structure]
         begin = sorted(set(begin + asked))
     archive, flow, history = search(score, eq.n_terms, jax.random.key(a.seed), rounds=0 if a.structure else a.rounds, children=a.children, max_len=a.max_terms, names=short, log=say,
-                                    begin=begin, again=again if a.long else None)
-    top = asked if a.structure else sorted(archive, key=lambda s: -archive[s].score)[: a.finalists]
+                                    begin=begin, again=again if a.long else None, critic=a.critic)
+    if a.critic:  # what it has learnt about the terms of the best equations, and about their pairs
+        judge = Critic(archive, eq.n_terms)
+        _, one, two = judge.weights()
+        seen = np.array([sum(i in s for s in archive) for i in range(eq.n_terms)])
+        order = [i for i in np.argsort(-one) if seen[i] > 1]
+        say("the critic, terms:", {short[i]: (round(float(one[i]), 3), int(seen[i])) for i in order})
+        i, j = np.unravel_index(np.argsort(-np.abs(np.triu(two, 1)), axis=None)[:12], two.shape)
+        say("the critic, pairs:", {f"{short[u]} & {short[v]}": round(float(two[u, v]), 3) for u, v in zip(i, j)})
+    if a.structure:
+        top = asked
+    elif a.critic:  # the best of those that have run free, between their own noisy scores and what the critic foretells of them
+        worth = judge.worth()
+        top = sorted((s for s in archive if s in stay or not a.long), key=lambda s: -worth[s])[: a.finalists]
+        say(f"the critic (trusted {judge.trust:.2f}) chooses:", *[f"\n        {worth[s]:.3f} (scored {archive[s].score:.3f})  {[short[i] for i in s]}" for s in top])
+    else:
+        top = sorted(archive, key=lambda s: -archive[s].score)[: a.finalists]
     say("best structures:", *[f"\n        {archive[s].score:.3f} (return {archive[s].ret:.3f})  {[short[i] for i in s]}" for s in sorted(archive, key=lambda s: -archive[s].score)[:8]])
     found = {}
     for j, s in enumerate(top):
@@ -602,7 +662,7 @@ def judge_all(pb, truth, gen, laws, a, say):
     pb.eq = follows
     first = next(iter(laws))
     if not a.no_flow:
-        env = EnsembleEnv(Wrapped(gen), pb.p, EnvConfig(horizon=H, clip=5.0, centred=a.around == "analysis", **DENSITY), None, a.members)
+        env = EnsembleEnv(generate.Generator(gen), pb.p, EnvConfig(horizon=H, clip=5.0, centred=a.around == "analysis", **DENSITY), None, a.members)
         each = max(1, a.batch // parts())
         f = spread(lambda k, i: jax.lax.map(lambda q: (lambda tr, info, ret: (ret, info))(*env.rollout(lambda c, o: c, jnp.zeros(gen.n_terms), q[0], truth, q[1])), (k, i), batch_size=each))
         ret, info = f(jax.random.split(jax.random.key(7), len(pb.test)), jnp.asarray(pb.test, jnp.int32))
@@ -614,27 +674,6 @@ def judge_all(pb, truth, gen, laws, a, say):
         if k != first:
             say(f"{k:32s} score beside the given equations alone, per cent by scale {versus(res, k, first)}" + (f"  beside what was found {versus(res, k, 'found')}" if "found" in res and k != "found" else ""))
     return res
-
-
-class Wrapped:
-    """The flow matching model on the bank of the equation's pairs: it reads the state and carries the slow part along."""
-    stochastic = True
-
-    def __init__(self, model):
-        self.m, self.needs_prev = model, getattr(model, "needs_prev", False)
-        self.term_names, self.n_terms, self.term_scale = model.term_names, model.n_terms, model.term_scale
-
-    def step(self, s, p, a=None, key=None):
-        return s._replace(x=self.m.step(s.x, p, a, key))
-
-    def blocks(self, s, p, a=None, prev=None):
-        return self.m.blocks(s.x, p, None, prev.x) if self.needs_prev else self.m.blocks(s.x, p, None)
-
-    def track(self, s, p):
-        return self.m.track(s.x, p)
-
-    def perturb(self, key, s, size):
-        return s._replace(x=self.m.perturb(key, s.x, size))
 
 
 if __name__ == "__main__":

@@ -200,3 +200,39 @@ def test_a_second_look_changes_what_the_search_finds():
     assert 0 in best(search(first, 3, jax.random.key(0), **look)[0])
     archive = search(first, 3, jax.random.key(0), **look, again=again)[0]
     assert best(archive) in seen and 1 in best(archive) and 0 not in best(archive)
+
+
+def test_the_critic_finds_two_terms_that_help_only_together():
+    """Seven terms; one helps alone, two only together (each alone costs), under the noise of a reward. The critic reads both from the scored
+    structures, puts the two in at once, and the search that it teaches ends with all three."""
+    from ncore.chaos.structure import Critic, Scored, value
+    K, rng = 7, np.random.default_rng(0)
+    worth = lambda s: 1.0 * (1 in s) + 1.2 * (3 in s and 5 in s) - 0.2 * (3 in s) - 0.2 * (5 in s) - 0.03 * len(s)  # noqa: E731
+    seen = {tuple(np.nonzero(rng.random(K) < 0.4)[0].tolist()): None for _ in range(60)}
+    archive = {s: Scored(worth(s) + 0.1 * rng.standard_normal(), 0.0, np.zeros(3), np.zeros(K)) for s in seen}
+    critic = Critic(archive, K)
+    a, b, c = critic.weights()
+    assert b[1] > 0.7 and b[3] < 0.1 and c[3, 5] > 0.6 and np.abs(c[0]).max() < 0.4 and np.allclose(c, c.T)
+    s, q = critic.masks([(1, 3, 5)])[0], critic.of[0]  # the weights give what the covariance of the scores gives
+    i = int(np.argmax(q.belief))
+    one, two, _ = q.priors[i]
+    k = 9.0 + one**2 * q.S @ s + two**2 * (q.S @ s) * (q.S @ s - 1.0) / 2.0
+    assert value(q._weights(i, q.y), s) == pytest.approx(k @ q.known[i] @ q.y)
+    assert critic.climb((1,), (a, b, c), 5) == (1, 3, 5) and critic.climb((1,), (a, b, c), 1) == (1,)
+    draws = np.array([value(critic.draw(rng), s) for _ in range(400)])  # they scatter about what is expected
+    assert abs(draws.mean() - value((a, b, c), s)) < 0.1 * q.size + 0.05
+    alone = Critic({(j,): Scored(worth((j,)), 0.0, np.zeros(3), np.zeros(K)) for j in range(K)}, K)
+    pairs = np.array([alone.draw(rng)[2][3, 5] for _ in range(200)]) / alone.of[0].size
+    assert pairs.std() > 0.3  # nothing is known about pairs yet: the draws try them
+    # a second look at the best takes a little from all of them: to have been looked at twice is no merit
+    best = sorted(archive, key=lambda s: -archive[s].score)[:8]
+    twice = Critic({s: v._replace(score=v.score + 5.0, extra=5.0) if s in best else v for s, v in archive.items()}, K)
+    np.testing.assert_allclose(twice.weights()[1], b, atol=0.05)
+    noise = np.random.default_rng(1)
+
+    def score(masks, key):
+        r = np.array([worth(tuple(np.nonzero(m)[0])) for m in np.asarray(masks)]) + 0.1 * noise.standard_normal(len(masks))
+        return r, r, np.zeros((len(r), 3)), np.zeros((len(r), K))
+
+    archive, flow, history = search(score, K, jax.random.key(0), rounds=4, children=8, max_len=5, train_steps=100, log=None, begin=[(i,) for i in range(K)], critic=True)
+    assert set((1, 3, 5)) <= set(max(archive, key=lambda s: archive[s].score))

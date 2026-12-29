@@ -495,15 +495,15 @@ class GlobeOps:
         return new
 
     # how whole waves are born beside the living ones, the ``FORMS`` of ncore.chaos.equation (numbers, or traced in the search)
-    thin = loose = lean = hold = place = 0.0
-    parts = leans = placing = False  # what the births can do at all: differ from layer to layer, lean the other way, choose their places
-    # what is known of the forms from ERA5's errors of one day (docs/chaos_loop.md, turns 10 and 15 to 19): where the search begins
-    measured = {"memory": 1.0, "thin": 1.0 / 0.55, "loose": 0.5, "lean": 0.6, "hold": 2.0 / 3.0, "place": 0.3}
+    thin = loose = lean = hold = even = place = 0.0
+    parts = leans = evens = placing = False  # what the births can do at all: differ from layer to layer, lean the other way, spread, choose their places
+    # what is known of the forms from ERA5's errors of one day (docs/chaos_loop.md, turns 10, 15 to 19 and 22): where the search begins
+    measured = {"memory": 1.0, "thin": 1.0 / 0.55, "loose": 0.5, "lean": 0.6, "hold": 2.0 / 3.0, "even": 0.3, "place": 0.3}
 
     def able(self, forms):
         """These operators with births that can have the ``forms``."""
         new = copy.copy(self)
-        new.parts, new.leans, new.placing = "thin" in forms or "loose" in forms, "lean" in forms, "place" in forms
+        new.parts, new.leans, new.evens, new.placing = "thin" in forms or "loose" in forms, "lean" in forms, "even" in forms, "place" in forms
         return new
 
     def made(self, **how):
@@ -535,6 +535,31 @@ class GlobeOps:
         g = jnp.einsum("kq,vqcml->vkcml", jnp.linalg.cholesky(like), g)
         return jnp.stack([g[0], root(1.0 - self.loose) * g[0] + root(self.loose) * g[1]])
 
+    def shape(self, d):
+        """What a change ``d`` of the state looks like as eddies: numbers that are quadratic in it, averaged along the circles of latitude, for the
+        planetary, the cyclone and the small waves in five belts of latitude. ``heat`` and ``momentum`` are the two parts of the Eliassen-Palm flux that the
+        new eddies bring with them (v'T' and u'v' in the upper, the middle and the lower layers), ``wind`` and ``warmth`` their energies there, ``layers`` how much
+        neighbouring layers have in common. A score of the state's numbers one by one, or of their distances, hardly sees any of this but the energies: it
+        lies in how the variables, the latitudes and the layers go together."""
+        m, hz, lat, K = self.m, self.hz, np.degrees(np.arcsin(np.asarray(self.m.sin_lat, np.float64))), np.size(self.m.sigma)
+        edges = np.array([-90.0, -50.0, -20.0, 20.0, 50.0, 90.0])
+        belts = np.stack([((lat > a) & (lat <= b)) * np.asarray(m.w_lat, np.float64) for a, b in zip(edges[:-1], edges[1:])])
+        third = np.minimum(np.arange(K) * 3 // K, 2) == np.arange(3)[:, None]
+        height = third * np.asarray(m.dsig, np.float64)
+        belts, height = (jnp.asarray(v / v.sum(1, keepdims=True), jnp.float32) for v in (belts, height))
+        l, out = np.asarray(m.l_axis), []
+        for lo, hi in self.kinds:
+            keep = m.eddies * ((l >= lo) & (l <= hi))
+            u, v = spherical_harmonic.vor_div_to_uv_nodal(hz, d.vorticity * keep, d.divergence * keep)
+            T = hz.to_nodal(d.temperature_variation * keep)
+            u, v, T = (q - q.mean(-2, keepdims=True) for q in (u / m.ms, v / m.ms, T / m.K))
+            by = lambda a, b: jnp.einsum("bl,hk,kl->hb", belts, height, (a * b).mean(-2)).ravel()  # noqa: E731
+            near = lambda a: jnp.einsum("bl,kl->b", belts, (a[1:] * a[:-1]).mean(-2)) / (K - 1)  # noqa: E731
+            out.append({"heat": by(v, T), "momentum": by(u, v), "wind": 0.5 * (by(u, u) + by(v, v)), "warmth": by(T, T), "layers": jnp.concatenate([near(u) + near(v), near(T)])})
+        return {k: jnp.concatenate([o[k] for o in out]) for k in out[0]}
+
+    kinds = ((1, 4), (5, 10), (11, 17))  # the total wavenumbers of the planetary, the cyclone and the small waves
+
     def mirror(self, x):
         """The eddies of ``x`` leaning the other way over the latitudes. Every zonal wavenumber is a sum of waves that each have one shape over the
         latitudes and one over the layers, uncorrelated with each other (the eigenvectors of the covariance of the layers' streamfunction). The
@@ -562,6 +587,27 @@ class GlobeOps:
             x.temperature_variation - held * old.temperature_variation) + held * its.temperature_variation,
             log_surface_pressure=field(jnp.conj(waves(p)), p) + held * its.log_surface_pressure)
 
+    def spread_out(self, x):
+        """By how much the newborn waves are stronger than the living ones ``x`` at every height and latitude ``[layer, 1, lat]``, so that the energy that is
+        born there goes with the power 1 - ``even`` of the energy that lives there, the wind's with the wind's and the temperature's with the
+        temperature's. The energy that is born in the whole atmosphere stays what it is."""
+        m, hz, lat = self.m, self.hz, np.arcsin(np.asarray(self.m.sin_lat, np.float64))
+        u, v = spherical_harmonic.vor_div_to_uv_nodal(hz, x.vorticity * m.eddies, x.divergence * m.eddies)
+        near = np.exp(-0.5 * ((lat[:, None] - lat) / self.near) ** 2) * np.asarray(m.w_lat, np.float64)
+        near = jnp.asarray(near / near.sum(1, keepdims=True), jnp.float32)
+        air = jnp.asarray(np.asarray(m.dsig, np.float64)[:, None] * np.asarray(m.w_lat, np.float64), jnp.float32)
+
+        def by(e):  # e: twice the energy at every place
+            e = e.mean(-2)
+            smooth = e @ near.T
+            a = (smooth / smooth.mean() + 0.02) ** -self.even
+            w = air if e.shape[0] > 1 else air[-1:]
+            return root(a * (w * e).sum() / ((w * e * a).sum() + 1e-30))[:, None, :]
+
+        wind = by(u**2 + v**2)
+        return {"vorticity": wind, "divergence": wind, "temperature_variation": by(hz.to_nodal(x.temperature_variation * m.eddies) ** 2),
+                "log_surface_pressure": by(hz.to_nodal(x.log_surface_pressure * m.eddies) ** 2)}
+
     def rephased(self, key, x, chance=None):
         """The eddies of ``x`` as the same waves with new phases: every zonal wavenumber is multiplied by a random complex number of
         variance 1, the same one in all layers and for all variables, and alike at latitudes closer than ``waves`` degrees. What is
@@ -579,10 +625,11 @@ class GlobeOps:
         g = jnp.moveaxis(g[..., 0::2, :, :] + 1j * g[..., 1::2, :, :], -3, 0)  # [the living waves, those that lean the other way]
         to = lambda v: jnp.fft.rfft(hz.to_nodal(v * m.eddies), axis=-2)  # noqa: E731
         shares = ((x, 1.0),) if not self.leans else ((x, 1.0 - self.lean), (self.mirror(x), self.lean))
+        by = self.spread_out(x) if self.evens else dict.fromkeys(WAVE, 1.0)
 
         def one(k):
             own = lambda g: g if g.ndim == 2 else g[1] if k == "temperature_variation" else g[0, -1:] if k == "log_surface_pressure" else g[0]  # noqa: E731
-            return hz.to_modal(jnp.fft.irfft(sum(root(share) * to(getattr(y, k)) * own(g[i]) for i, (y, share) in enumerate(shares)), n=self.n, axis=-2)) * m.eddies
+            return hz.to_modal(by[k] * jnp.fft.irfft(sum(root(share) * to(getattr(y, k)) * own(g[i]) for i, (y, share) in enumerate(shares)), n=self.n, axis=-2)) * m.eddies
 
         return primitive_equations.State(**{k: one(k) for k in WAVE})
 

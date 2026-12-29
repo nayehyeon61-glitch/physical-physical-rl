@@ -670,7 +670,7 @@ flow가 배우는 것이 "어트랙터 위 상태의 밀도"에서 "주어진 �
 
 ```bash
 pip install -e . && pip install -e path/to/hydrogym[jax]      # hydrogym은 kolmogorov 과제에만 필요
-python -m pytest tests/test_chaos_*.py                        # 91개, CPU에서 십여 분 (dinosaur, hydrogym이 없으면 건너뜀)
+python -m pytest tests/test_chaos_*.py                        # 95개, CPU에서 십여 분 (dinosaur, hydrogym이 없으면 건너뜀)
 
 python scripts/chaos/train.py --task lorenz --generations 60
 python scripts/chaos/train.py --task kolmogorov --generations 40

@@ -295,6 +295,37 @@ def test_births_are_put_where_the_living_eddies_are_strong(earth):
     assert d1 < 1.5 * d0
 
 
+def test_births_can_be_spread_over_the_heights_and_the_latitudes(earth):
+    """With ``even`` the energy born at a height and a latitude goes with a lower power of the energy that lives there, for the wind and for the
+    temperature alike, and in the whole atmosphere as much is born as without it."""
+    from dinosaur import primitive_equations, spherical_harmonic
+
+    from ncore.chaos.models.earth import WAVE, EarthParams, GlobeOps
+    m, att, _ = earth
+    turn = jnp.linspace(0.0, 6.0, len(att.track))
+    context = jnp.stack([jnp.sin(turn), jnp.cos(turn)], -1)
+    ops = GlobeOps(m, 1)
+    ops.births(waves=40.0, learnt=lambda: (att.states, context))
+    ops, hz = ops.at(EarthParams()._replace(context=context[5])), m.coords.horizontal
+    x = jax.tree.map(lambda v: v[5], att.states)
+    rng, high = np.random.default_rng(0), np.linspace(2.0, 0.5, len(m.dsig))[:, None, None]  # eddies of many shapes, the stronger the higher: the made-up days have but one wave
+    x = x.replace(**{k: getattr(x, k) + (jnp.std(getattr(x, k)) * jnp.asarray((high if k != "log_surface_pressure" else 1.0) * rng.standard_normal(getattr(x, k).shape), jnp.float32) * m.eddies)
+                     for k in WAVE})
+    both = lambda b: jnp.stack([sum(q**2 for q in spherical_harmonic.vor_div_to_uv_nodal(hz, b.vorticity, b.divergence)).mean(-2), (hz.to_nodal(b.temperature_variation) ** 2).mean(-2)])  # noqa: E731
+    lives = both(primitive_equations.State(**{k: (getattr(x, k) - getattr(ops.now, k)) * m.eddies for k in WAVE}))
+    w = jnp.asarray(np.asarray(m.dsig)[:, None] * np.asarray(m.w_lat), jnp.float32)
+
+    def born(even):
+        put = ops.able({"even"}).made(even=even)
+        return jax.lax.map(lambda k: both(put.bear(k, x, [(0.1, None)], m.day)), jax.random.split(jax.random.key(4), 400), batch_size=50).mean(0)
+
+    plain, spread_out = born(0.0), born(0.5)
+    slope = lambda got, i: float(np.polyfit(np.log(lives[i]).ravel(), np.log(got[i]).ravel(), 1, w=np.sqrt(np.asarray(w)).ravel())[0])  # noqa: E731
+    for i in range(2):
+        assert 0.85 < slope(plain, i) < 1.1 and slope(spread_out, i) < slope(plain, i) - 0.25, (i, slope(plain, i), slope(spread_out, i))
+        np.testing.assert_allclose((spread_out[i] * w).sum(), (plain[i] * w).sum(), rtol=0.08)
+
+
 def test_births_over_a_depth_are_as_strong(earth):
     """Births that differ from layer to layer have in every layer the wind and the temperature that they have through the whole column; the winds of two
     layers are as much less alike as ``thin`` says, and they carry the more heat the less of the temperature is its own (``loose``)."""
@@ -400,3 +431,56 @@ def test_an_ensemble_with_noise_against_the_data(earth):
     assert info["spread_b"].shape == info["score_b"].shape == info["mean_err_b"].shape == (2, 3) and bool(quiet["alive"].all())
     assert bool((info["spread_b"][:, 1:] > 1.5 * quiet["spread_b"][:, 1:]).all())  # the cyclone waves and the smaller ones
     assert 0.0 <= float(ret) <= 2.0 and 0.0 < float(ret0) <= 2.0
+
+
+def test_the_shape_of_what_is_born_tells_what_distances_do_not(earth):
+    """``shape`` is quadratic and holds the fluxes: waves whose temperature is turned round carry the heat the other way with the same energies. Births of the same
+    law are alike in it, births that lean the other way or are too strong are not, though a leaning wave is as far from everything as one that does not lean."""
+    from ncore.chaos import equation as Q
+    from ncore.chaos import generate
+    from ncore.chaos.env import energy_score
+    from ncore.chaos.models.earth import EarthParams, GlobeOps
+    m, att, _ = earth
+    turn = jnp.linspace(0.0, 6.0, len(att.track))
+    context = jnp.stack([jnp.sin(turn), jnp.cos(turn)], -1)
+    terms = [t for t in Q.vocabulary(("z", "T"), second=False, births=True) if t.name in ("z:birth.all", "z:renew.0", "z:born.lean")]
+    eq = Q.WithEquation(m, GlobeOps(m, 1), terms, 5 * m.day, 1)
+    eq.ops.births(waves=40.0, learnt=lambda: (att.states, context))
+    pairs, rows = eq.pairs(att.states, m.day), jnp.arange(3, 9)
+    at = lambda i: jax.tree.map(lambda v: v[i], pairs)  # noqa: E731
+    p, x = EarthParams()._replace(context=context[4]), at(4)
+    law = lambda b=0.0, r=0.0, lean=0.0: jnp.asarray([{"z:birth.all": b, "z:renew.0": r, "z:born.lean": lean}[n] for n in eq.term_names])  # noqa: E731
+    d = eq.newborn(x, p, law(b=0.05), jax.random.key(1))
+    want = eq.at(p).ops.bear(jax.random.fold_in(jax.random.key(1), 10**6 + 1), x.x, [(0.05, None)], m.day)
+    np.testing.assert_allclose(d.vorticity, want.vorticity, rtol=0, atol=1e-5 * float(jnp.abs(want.vorticity).max()))
+    s, twice = eq.ops.shape(d), eq.ops.shape(jax.tree.map(lambda v: 2.0 * v, d))
+    cold = eq.ops.shape(d.replace(temperature_variation=-d.temperature_variation))
+    for k in s:
+        np.testing.assert_allclose(twice[k], 4.0 * s[k], rtol=1e-3, atol=1e-5 * float(jnp.abs(s[k]).max()))
+        np.testing.assert_allclose(cold[k], (-1.0 if k == "heat" else 1.0) * s[k], rtol=1e-3, atol=1e-5 * float(jnp.abs(s[k]).max()))
+    assert float(jnp.abs(s["heat"]).max()) > 0 and float(s["wind"].min()) >= 0
+    # what a renewal forgets is no birth: its births have no mean
+    many = jax.lax.map(lambda k: eq.newborn(x, p, law(r=0.6), k).vorticity, jax.random.split(jax.random.key(2), 200), batch_size=50)
+    assert float((many.mean(0) ** 2).sum() / (many**2).sum((1, 2, 3)).mean()) < 0.02
+
+    @jax.jit
+    def look(c, key):
+        def one(q):
+            i, k = q
+            new = lambda kk: eq.newborn(at(i), p._replace(context=context[i]), c, kk)  # noqa: E731
+            made = jax.lax.map(new, jax.random.split(k, 16))
+            return jax.vmap(eq.ops.shape)(made), jax.vmap(m.flat)(made)
+        return jax.lax.map(one, (rows, jax.random.split(key, len(rows))))
+
+    ref, there = look(law(b=0.05), jax.random.key(3))
+    unit = {k: np.asarray(v).std((0, 1)) + 1e-30 for k, v in ref.items()}
+    ref = {k: np.asarray(v, np.float64) / unit[k] for k, v in ref.items()}
+    b = generate.Births(None, rows, ref, unit, {k: 0.5 * float(generate._apart(v, v).mean()) * 16 / 15 for k, v in ref.items()})
+    same, far = look(law(b=0.05), jax.random.key(4))
+    lean, off = look(law(b=0.05, lean=1.0), jax.random.key(4))
+    r0, r1, r2 = (generate.born_alike(b, v, whole=True) for v in (same, lean, look(law(b=0.1), jax.random.key(4))[0]))
+    assert min(u for u, _ in r0.values()) > 0.85 and min(v for _, v in r0.values()) > 0.6, r0  # state by state, and in the mean
+    assert max(r1["momentum"]) < 0.7 and max(max(r2[k]) for k in ("wind", "warmth")) < 0.6, (r1, r2)
+    assert generate.born_alike(b, same)["heat"] == pytest.approx(0.5 * sum(r0["heat"]))
+    e = [np.mean([float(energy_score(u[i] * m.weight, v * m.weight)[0][0]) for i in range(len(rows)) for v in there[i]]) for u in (far, off)]
+    assert abs(e[1] / e[0] - 1.0) < 0.12, e  # the energy score of the state itself hardly sees it

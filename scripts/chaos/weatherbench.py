@@ -138,6 +138,7 @@ def ours(a, out, say):
 
     from ncore.chaos import equation as Q
     from ncore.chaos.era5 import day_of_year
+    from ncore.chaos.generate import Generator
     from ncore.chaos.models.earth import Earth, EarthParams, GlobeOps, load
     from ncore.chaos.residual import Residual
     from ncore.chaos.spread import parts, spread
@@ -222,8 +223,8 @@ def ours(a, out, say):
         np.savez(kept(name), **record([[bench.measures(y[e, :, h], truth[e, h + 1], climate[e, h + 1], w) for h in range(H)] for e in range(len(D))]))
         say(f"{name}: {len(D)} dates x {M} members x {H} days in {time.time() - t:.0f}s")
 
-    def forecasts(model, step):
-        """``step(pair, params, key, c)``: all the members from all the dates."""
+    def forecasts(model, step, wake=None):
+        """``step(pair, params, key, c)``: all the members from all the dates. ``wake``: gives the pairs what the draws of the step remember."""
         of = (found or {}).get("args", {})
         eq = Q.WithEquation(model, GlobeOps(model, a.steps), terms, a.tau * model.day, a.steps)
         eq.ops.births(a.depth or of.get("depth", (0.0, 0.0)), a.balanced or bool(of.get("balanced")), a.kin or bool(of.get("kin")), of.get("waves") if a.waves is None else a.waves, learnt)
@@ -236,6 +237,8 @@ def ours(a, out, say):
         def one(q, c):
             e, k = q
             pair = eq.perturb(jax.random.fold_in(k, 0), jax.tree.map(lambda v: v[e], slow), eps)
+            if wake is not None:
+                pair = wake(jax.random.fold_in(k, 10**7), pair)
 
             def go(s, h):
                 s = step(eq, s, P0._replace(context=jnp.asarray(year)[e, h]), jax.random.fold_in(k, h + 1), c)
@@ -257,7 +260,8 @@ def ours(a, out, say):
         for name, c in laws.items():
             score(name.replace("the season's errors", "N(x)").replace("P + eps", "P + N(x) + eps"), run, c)
     if "flow" in a.what:
-        score("flow matching model", forecasts(gen, lambda eq, s, p, k, c: s._replace(x=gen.step(s.x, p, jnp.zeros(gen.n_terms), k))), np.zeros(len(terms)))
+        flow = Generator(gen)
+        score("flow matching model", forecasts(gen, lambda eq, s, p, k, c: flow.step(s, p, jnp.zeros(gen.n_terms), k), flow.wake), np.zeros(len(terms)))
     if "bare" in a.what:
         score("P alone (dry core)", forecasts(bare, lambda eq, s, p, k, c: eq.step(s, p, c, k)), np.zeros(len(terms)))
 
