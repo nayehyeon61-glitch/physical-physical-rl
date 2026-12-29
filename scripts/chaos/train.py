@@ -45,6 +45,8 @@ def main():
     ap.add_argument("--cem-only", action="store_true")
     ap.add_argument("--eval-episodes", type=int, default=32)
     ap.add_argument("--grid", type=int, default=0)
+    ap.add_argument("--tolerance", type=float, default=1.0, help="widen the reward's regions and tube by this factor at first")
+    ap.add_argument("--tolerance-gens", type=int, default=0, help="generations over which the tolerance falls to 1")
     a = ap.parse_args()
     out = pathlib.Path(a.out or f"runs/chaos/{a.task}")
     out.mkdir(parents=True, exist_ok=True)
@@ -62,8 +64,9 @@ def main():
     agent = CEMRL(env, att, CEMRLConfig(episodes=a.episodes, actor_steps=a.actor_steps, use_grad=not a.cem_only), jax.random.key(a.seed))
     log = open(out / "log.jsonl", "w")
     t0 = time.time()
+    tol = (lambda g: max(1.0, a.tolerance ** (1.0 - g / max(1, a.tolerance_gens)))) if a.tolerance > 1.0 else None
     for g in range(a.generations):
-        h = agent.run(1, every=max(1, a.generations // 20))[-1]
+        h = agent.run(1, every=max(1, a.generations // 20), tolerance=tol)[-1]
         log.write(json.dumps({k: (v.tolist() if isinstance(v, np.ndarray) else v) for k, v in h.items()}) + "\n")
         log.flush()
     result["policy"] = evaluate(env, att, agent.policy, agent.state.mu, keys)

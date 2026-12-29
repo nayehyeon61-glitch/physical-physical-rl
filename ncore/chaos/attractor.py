@@ -135,6 +135,12 @@ def build(model, p, key, n: int = 4096, spinup: int = 500, horizon: int = 64, tw
     return Attractor(states, track, ema, obs_mu, obs_sd, mu, white, ref, d0, growth, e_inf, size, sigma)
 
 
+def loosen(att: Attractor, factor: float) -> Attractor:
+    """The same attractor with a tolerance ``factor`` times as wide (the regions' inside-distance and the tube). A
+    curriculum starts loose, where a model that is far off still feels which way is better, and tightens to 1."""
+    return att._replace(d0={b: v * factor for b, v in att.d0.items()}, growth=att.growth * factor)
+
+
 def with_cloud(att: Attractor, samples: dict, k: int = 5, quantile: float = 0.9) -> Attractor:
     """Put a generative model's samples (block -> [M, d], whitened as ``att``) in the place of the truth's cloud. The
     inside-distance is set again with the truth's own running-mean features, so the truth stays inside the region."""

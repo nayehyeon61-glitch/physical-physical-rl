@@ -192,11 +192,15 @@ class CEMRL:
         s = s._replace(mu=mu, var=var, eps=eps, buf=buf, ptr=(s.ptr + n) % cfg.buffer, size=jnp.minimum(s.size + n, cfg.buffer), gen=s.gen + 1, key=key)
         return s, log
 
-    def run(self, generations: int, log=print, every: int = 1):
+    def run(self, generations: int, log=print, every: int = 1, tolerance=None):
+        """``tolerance``: a function generation -> factor (>= 1) by which the attractor's regions and tube are widened in
+        that generation (``attractor.loosen``), for a curriculum from a loose to the true reward."""
+        from ncore.chaos.attractor import loosen
         for _ in range(generations):
-            self.state, out = self._generation(self.state, self.att)
+            tol = float(tolerance(int(self.state.gen))) if tolerance is not None else 1.0
+            self.state, out = self._generation(self.state, loosen(self.att, tol) if tol != 1.0 else self.att)
             out = {k: np.asarray(v) for k, v in out.items()}
-            out["gen"] = int(self.state.gen)
+            out["gen"], out["tolerance"] = int(self.state.gen), tol
             self.history.append(out)
             if log is not None and out["gen"] % every == 0:
                 log(f"gen {out['gen']:4d}  fitness mean {out['fit_mean']:7.2f} max {out['fit_max']:7.2f} mu {out['fit_mu']:7.2f}  "

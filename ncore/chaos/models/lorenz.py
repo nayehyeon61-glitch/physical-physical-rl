@@ -23,8 +23,10 @@ class L63Params(NamedTuple):
     beta: float = 8.0 / 3.0
 
 
-# name, scale of a unit action: corrections to sigma, rho, beta and to the damping of y
-TERMS = (("sigma", 2.0), ("rho", 4.0), ("beta", 0.5), ("damp", 0.5))
+# name, scale of a unit action. The first four are corrections to sigma, rho, beta and to the damping of y; the rest
+# are other terms an equation could have (x.y: a term y in dx/dt, z.x2: a term x^2 in dz/dt, ..), for the structure search.
+TERMS = (("sigma", 2.0), ("rho", 4.0), ("beta", 0.5), ("damp", 0.5), ("x.y", 2.0), ("x.1", 2.0), ("y.xz", 0.1), ("y.1", 2.0),
+         ("z.xy", 0.1), ("z.1", 2.0), ("x.yz", 0.05), ("z.x2", 0.05))
 
 
 class Lorenz63:
@@ -35,11 +37,14 @@ class Lorenz63:
 
     def _coef(self, p, a):
         s = jnp.zeros(self.n_terms) if a is None else jnp.asarray(a) * self.term_scale
-        return p.sigma + s[0], p.rho + s[1], p.beta + s[2], 1.0 + s[3]
+        return (p.sigma + s[0], p.rho + s[1], p.beta + s[2], 1.0 + s[3]), s
 
     def rhs(self, x, p, a=None):
-        sig, rho, beta, damp = self._coef(p, a)
-        return jnp.stack([sig * (x[1] - x[0]), x[0] * (rho - x[2]) - damp * x[1], x[0] * x[1] - beta * x[2]])
+        (sig, rho, beta, damp), s = self._coef(p, a)
+        X, Y, Z = x[0], x[1], x[2]
+        return jnp.stack([sig * (Y - X) + s[4] * Y + s[5] + s[10] * Y * Z,
+                          X * (rho - Z) - damp * Y - s[6] * X * Z + s[7],
+                          X * Y - beta * Z + s[8] * X * Y + s[9] + s[11] * X**2])
 
     def step(self, x, p, a=None):
         def rk4(u, _):
@@ -51,7 +56,7 @@ class Lorenz63:
         return jax.lax.scan(rk4, x, None, length=self.substeps)[0]
 
     def blocks(self, x, p, a=None):
-        sig, _, beta, damp = self._coef(p, a)
+        (sig, _, beta, damp), _ = self._coef(p, a)
         d = self.rhs(x, p, a)
         X, Y, Z = x[0], x[1], x[2]
         return {"energy": jnp.stack([0.5 * X**2, 0.5 * Y**2, Z, X * Y]),
