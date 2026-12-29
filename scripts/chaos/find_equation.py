@@ -407,6 +407,7 @@ def main():
     ap.add_argument("--pairs", type=int, default=112, help="globe: days whose error is read by every term")
     ap.add_argument("--stop-after-fit", action="store_true")
     ap.add_argument("--only-test", nargs="*", help="no search: test the known equations and these (terms joined by +; hyper.one=0.015+renew.8=0.5 for strengths other than those of the fit)")
+    ap.add_argument("--brief", action="store_true", help="test only the given equations and what was found")
     ap.add_argument("--no-flow", action="store_true", help="do not test the flow matching model once more")
     ap.add_argument("--known", nargs="*", help="with --only-test: which of the known equations beside the given one alone (all if not given)")
     a = ap.parse_args()
@@ -526,6 +527,8 @@ def main():
     for k, v in pb.book.items():
         laws[k] = np.zeros(eq.n_terms)
         laws[k][[index[x if x in index else x.split(":", 1)[-1]] for x in v]] = list(v.values())
+    if a.brief:
+        laws = {k: laws[k] for k in ("nothing", "found")}
     res = judge_all(pb, truth, gen, laws, a, say)
     json.dump(dict(args=vars(a), terms=names, structure=[short[i] for i in best], strengths=coeff.tolist(), text=text, test=res, offline=[short[i] for i in offline],
                    epsilon={("by interval" if k else "by the return"): dict(marks=[m for m in a.marks if m < a.horizon], factor={short[i]: (v[:, i] / coeff[i]).tolist() for i in np.nonzero(chaos)[0]},

@@ -1,11 +1,12 @@
 """Learn what the model gets wrong in a day from the reanalysis (``ncore.chaos.residual``): the offline part of stage 2.
 
-    python scripts/chaos/learn_errors.py --data data/era5 --out runs/chaos/earth_errors
+    python scripts/chaos/learn_errors.py --data data/era5 --more data/era5_1980 data/era5_1990 data/era5_2000 --out runs/chaos/earth_errors
 
 The model is run for one day from every ``--every``-th analysed state of the first ``--share`` of the years and
 compared with the next analysis. From these pairs come the season's part of the error, the part that the forecast
 foretells (in patterns of the globe and in the column above every point) and the density of the rest (a Gaussian of
-the globe, given its shape in the columns by flow matching). The report gives the errors of the years after the share, which
+the globe, given its shape in the columns by flow matching). At last the deaths are read (``Residual.let_die``): the share of the
+forecast's eddies that the truth turns out not to have. ``--more``: earlier years to learn from as well. The report gives the errors of the years after the share, which
 are not learnt from. Writes ``errors.npz`` (what ``--errors`` of train.py reads) and ``report.json``.
 """
 import argparse
@@ -77,12 +78,18 @@ def density_test(m, res, X, left, context, draws: int = 8):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", required=True)
+    ap.add_argument("--more", nargs="*", default=[], help="directories with earlier years, in order of time, all of them learnt from")
     ap.add_argument("--out", required=True)
     ap.add_argument("--share", type=float, default=0.8, help="the share of the years that is learnt from")
     ap.add_argument("--every", type=int, default=2, help="days between two pairs")
     ap.add_argument("--steps", type=int, default=4000, help="of the nets")
     ap.add_argument("--whole", action="store_true", help="one flow of the global patterns instead of the columns' mean and flow")
-    ap.add_argument("--state-patterns", type=int, default=256)
+    ap.add_argument("--patterns", type=int, default=512, help="of the errors, that the Gaussian's draws are made of; more need more years")
+    ap.add_argument("--state-patterns", type=int, default=256, help="of the forecast, that the global regression reads")
+    ap.add_argument("--lam", type=float, default=0.3, help="the penalty of the regression on the state's patterns; less with more pairs")
+    ap.add_argument("--recent", type=int, default=0, help="the columns' nets learn from the last so many pairs (0: all)")
+    ap.add_argument("--hold", type=float, default=0.15, help="the last share of the pairs that is looked at and not learnt")
+    ap.add_argument("--immortal", action="store_true", help="leave out the deaths")
     ap.add_argument("--pairs", default="", help="a file for the pairs (X, R, idx): read if it is there, written if not")
     a = ap.parse_args()
     out, t0 = pathlib.Path(a.out), time.time()
@@ -101,23 +108,36 @@ def main():
         idx = np.concatenate([np.arange(2, cut - 2, a.every), np.arange(cut + 2, n - 2, 3)])
         X, R = pairs(m, att, task.p_model, idx)
         context = np.asarray(att.context)[idx]
+        before = []
+        for d in a.more:  # the bank of ten years at a time
+            far = tasks.make("earth", data=d)
+            i = np.arange(2, far.attractor.track.shape[0] - 2, a.every)
+            before.append((*pairs(m, far.attractor, far.p_model, i), np.asarray(far.attractor.context)[i], i - 10**6))
+            say(d, len(i), "pairs")
+        X, R, context, idx = (np.concatenate(v) for v in zip(*before, (X, R, context, idx)))
         if a.pairs:
             np.savez(a.pairs, X=X, R=R, idx=idx, context=context, days=n)
-    learn = idx < cut - 1
-    say(int(learn.sum()), "pairs to learn from,", int((~learn).sum()), "of the unseen years")
+    m_learn = int((idx < cut - 1).sum())  # the pairs are in order of time: these first, then the unseen years
+    learn, unseen = slice(0, m_learn), slice(m_learn, None)
+    say(m_learn, "pairs to learn from,", len(idx) - m_learn, "of the unseen years")
     res = Residual(m, TRACK_BANDS)
-    report = res.fit(X[learn], R[learn], context[learn], jax.random.key(0), None if a.whole else m, state_patterns=a.state_patterns, steps=a.steps,
+    report = res.fit(X[learn], R[learn], context[learn], jax.random.key(0), None if a.whole else m, patterns=a.patterns, state_patterns=a.state_patterns, lam=a.lam, hold=a.hold,
+                     recent=a.recent or None, steps=a.steps,
                      columns=dict(steps=a.steps), log=say)
+    if not a.immortal:
+        K, held = len(m.sigma), slice(report["learnt"], m_learn)  # the pairs that were only looked at
+        kind = np.where(m.part < K, 0, np.where(m.part < 2 * K, 1, np.where(m.part < 3 * K, 2, 3)))  # vorticity, divergence, temperature, surface pressure
+        report["deaths"] = res.let_die(X[held], R[held], context[held], m, np.tile(m.mode_of, 3 * K + 1) > 0, kind)
     # the years that were not learnt: the energy of a day's error by scale (m2/s2), and the share each part takes off
-    r, w = R[~learn], res.weight
-    season, mean, y, _ = res.parts(X[~learn], r, context[~learn], m)
+    r, w = R[unseen], res.weight
+    season, mean, y, _ = res.parts(X[unseen], r, context[unseen], m)
     left = r - season - mean
     tot = lambda v: np.bincount(res.scale, ((v * w) ** 2).mean(0), minlength=res.n_scales).round(3).tolist()  # noqa: E731
     share = lambda v: (1.0 - np.array(tot(v)) / np.array(tot(r))).round(3).tolist()  # noqa: E731
-    report["unseen_years"] = dict(pairs=int((~learn).sum()), error_energy=tot(r), left_energy=tot(left), taken_off_by_season=share(r - season),
+    report["unseen_years"] = dict(pairs=len(X) - m_learn, error_energy=tot(r), left_energy=tot(left), taken_off_by_season=share(r - season),
                                   taken_off_by_season_and_state=share(left), size_of_the_rest_foretold_over_seen=round(float(np.sqrt(1.0 / (y**2).mean())), 3))
     if res.local is not None:  # the density of the column's error, against the Gaussian it starts from
-        report["unseen_years"].update(density_test(m, res, X[~learn], left, context[~learn]))
+        report["unseen_years"].update(density_test(m, res, X[unseen], left, context[unseen]))
     report["relative_error_by_wavenumber"] = np.asarray(res.relative).round(3).tolist()
     say(json.dumps(report["unseen_years"]))
     say("relative error by wavenumber", report["relative_error_by_wavenumber"])

@@ -135,14 +135,15 @@ class Line:
 def test_columns_find_what_patterns_of_the_whole_cannot(tmp_path):
     """The error's second number at a place is the square of the state's first number there, and the noise is three
     times as large where that number is positive, and alike in neighbouring places. No linear pattern of the whole
-    line sees either; the columns do, and the draws keep the likeness of neighbours."""
+    line sees either; the columns do, and the draws keep the likeness of neighbours. The columns learn from the last 700 pairs only, the
+    patterns from all of them."""
     rng, n = np.random.default_rng(0), 1200
     x = rng.normal(size=(n, 2, 64))
     smooth = lambda e: sum(np.roll(e, k, -1) for k in range(-2, 3)) / np.sqrt(5.0)  # noqa: E731
     noise = smooth(rng.normal(size=(n, 2, 64))) * np.where(x[:, :1] > 0, 0.6, 0.2)
     r = noise + np.stack([np.zeros((n, 64)), 0.5 * (x[:, 0] ** 2 - 1.0)], 1)
     res = Residual(Line, ((1, 1), (2, 2)))
-    report = res.fit(x.reshape(n, -1), r.reshape(n, -1), None, jax.random.key(0), Line, patterns=100, state_patterns=32,
+    report = res.fit(x.reshape(n, -1), r.reshape(n, -1), None, jax.random.key(0), Line, patterns=100, state_patterns=32, recent=700,
                      columns=dict(steps=1000, batch=1024, hidden=(48, 48), check=250, lr=3e-3))
     assert report["column_mean"]["looked_at"] < 0.75 * report["column_mean"]["without"]
     assert report["column_flow"]["looked_at"] < report["column_flow"]["without"] - 0.02

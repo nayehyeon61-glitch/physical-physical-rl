@@ -1,0 +1,32 @@
+    49s ERA5: 3651 days, 2920 of them to learn from
+    51s errors of one step read by every term
+    52s the density of 20 starts, 8 members, 6 days
+    54s the box's equation on the globe: {"the box's equation as it is": {'z:hyper.one': 0.0151, 'z:renew.8': 0.8, 'T:hyper.one': 0.0151, 'T:renew.8': 0.8}}
+    60s asked for by the errors of one step: 
+        ['z:hyper.one'] likelihood 0.004 
+        ['z:grad2', 'z:hyper.one'] likelihood 0.007
+  1542s   free runs: on the attractor 0.747, not lost 1.00; score 4.887 -> 4.887  []
+  1542s   free runs: on the attractor 0.932, not lost 1.00; score 5.787 -> 6.894  ['z:birth.4']
+  1542s   free runs: on the attractor 0.900, not lost 1.00; score 5.732 -> 6.650  ['z:birth.2']
+  1542s   free runs: on the attractor 0.079, not lost 0.00; score 5.717 -> 1.709  ['z:kick.strain']
+  1542s   free runs: on the attractor 0.764, not lost 1.00; score 5.698 -> 5.797  ['z:renew.0']
+  1721s   free runs: on the attractor 0.858, not lost 1.00; score 5.665 -> 6.331  ['z:birth.0']
+  2086s round 1: best {z:birth.4} score 6.89 (return 5.82); 20 structures scored; children better than their parent: flow nan, random edits 0.00
+  2609s round 2: best {z:birth.4} score 6.89 (return 5.82); 28 structures scored; children better than their parent: flow 0.33, random edits 0.00
+  3057s round 3: best {z:birth.4} score 6.89 (return 5.82); 36 structures scored; children better than their parent: flow 0.83, random edits 0.00
+  3057s best structures: 
+        6.894 (return 5.817)  ['z:birth.4'] 
+        6.650 (return 5.762)  ['z:birth.2'] 
+        6.331 (return 5.695)  ['z:birth.0'] 
+        5.797 (return 5.728)  ['z:renew.0'] 
+        5.757 (return 5.817)  ['z:adv[ff]', 'z:birth.4'] 
+        5.742 (return 5.802)  ['z:renew.0', 'z:birth.4'] 
+        5.672 (return 5.732)  ['T:visc.fast[s]', 'z:birth.4'] 
+        5.667 (return 5.727)  ['z:renew.8', 'z:birth.2']
+  3359s   tune 0: at the mean 5.950 best 5.982 factors [1.13]
+  3607s   tune 1: at the mean 5.828 best 5.834 factors [1.04]
+  3877s   tune 2: at the mean 5.776 best 5.803 factors [1.09]
+  4710s   as fitted ['z:birth.4']: forecast 5.873, free runs 0.948, not lost 1.00
+  4710s   tuned ['z:birth.4']: forecast 5.898, free runs 0.953, not lost 1.00
+  4710s the equation: {'z:birth.4': 1.1428}
+  4710s dx/dt = P(x) + 1.14 √(2R̄ₖ (k/k_c)^4) (Eₖ/Ēₖ)^((β−1)/2) ζ̃*

@@ -110,7 +110,7 @@ class Residual:
 
     # ---- learning
     def fit(self, x, r, context, key, model=None, patterns: int = 512, state_patterns: int = 256, lam: float = 0.3, hold: float = 0.15, folds: int = 5,
-            flow_patterns: int = 48, flow_state: int = 4, steps: int = 3000, check: int = 250, hidden: tuple = (128, 128), weight_decay: float = 1e-2,
+            recent: int | None = None, flow_patterns: int = 48, flow_state: int = 4, steps: int = 3000, check: int = 250, hidden: tuple = (128, 128), weight_decay: float = 1e-2,
             columns: dict | None = None, log=None):
         """``x [n, D]`` the model's forecasts of a step, ``r [n, D]`` = what came less the forecast, ``context [n, 2]``
         (or None), in order of time. The last share ``hold`` of the pairs is not learnt but looked at. It sets the size
@@ -119,18 +119,21 @@ class Residual:
         itself. For the same reason what is left of a learnt pair is foretold by a regression on the other ``folds``.
 
         With a ``model`` that has columns (``ncore.chaos.local``) the column's mean and the column's flow are learnt
-        (``columns``: the settings of ``Local.fit_mean`` and ``Local.fit_flow``).
+        (``columns``: the settings of ``Local.fit_mean`` and ``Local.fit_flow``). They see two thousand columns a day and have enough of the
+        last ``recent`` pairs (None: of all); it is the patterns of the globe, of which a day is one example, that need many years.
         Without, the flow is one of the leading ``flow_patterns`` of the error, told the first ``flow_state`` patterns
         of the forecast and the season: every number of a condition is one more by which a small bank can be learnt by
         heart (with 14 of them and 2,500 pairs the flow of the test problem was worse than a Gaussian after 700 steps,
         with 4 it was better and went on improving). Returns a report."""
         n, w = x.shape[0], self.weight
         last = int(n * (1.0 - hold))
+        first = 0 if recent is None else max(0, n - int(recent))
         H = np.broadcast_to(np.asarray(harmonics(context), np.float64), (n, 1 if context is None else 3))
-        x, r = np.asarray(x, np.float64) * w, np.asarray(r, np.float64) * w
         solve = lambda y: np.linalg.lstsq(H[:last], y[:last], rcond=None)[0]  # noqa: E731
-        season, clim = solve(r), solve(x)
-        rest, anom = r - H @ season, x - H @ clim
+        rest, anom = np.asarray(r, np.float64) * w, np.asarray(x, np.float64) * w  # changed in place: with forty years each takes most of a gigabyte
+        season, clim = solve(rest), solve(anom)
+        rest -= H @ season
+        anom -= H @ clim
 
         def axes(y, k):  # principal axes in the model's coordinates and the spread along them
             y = y[:last]
@@ -148,14 +151,15 @@ class Residual:
         told[last:], fold = z[last:] @ W, np.minimum(np.arange(last) * folds // last, folds - 1)
         for f in range(folds):  # a learnt pair is foretold without its neighbours in time
             told[:last][fold == f] = z[:last][fold == f] @ ridge(z[:last][fold != f], a[:last][fold != f], lam)
-        left = rest - (told * s) @ V
+        alive, anom = anom[last:] + rest[last:], None
+        rest -= (told * s) @ V
+        left = rest
         self.season, self.clim, self.to_z, self.mean = f32(season / w), f32(clim / w), f32((Vx * w).T / sx), f32((W * s) @ V / w)
         report = dict(pairs=int(n), learnt=int(last), patterns=int(patterns))
         cols, net = None, dict(columns or {}, log=log)
         if model is not None and hasattr(model, "column"):
             k0, key = jax.random.split(key)
-            cols, left = self._fit_columns(model, x / w, left / w, context, last, k0, report, net)
-            left = left * w
+            cols = self._fit_columns(model, x, left, context, first, last, k0, report, net)
         # the density of what is left: a Gaussian in its patterns and, for what they do not hold, in every wavenumber
         V, s = axes(left, patterns)
         a = left @ V.T / s
@@ -164,15 +168,16 @@ class Residual:
         out = left[last:] - (a[last:] * s) @ V
         var = np.bincount(group, (out**2).mean(0), minlength=group.max() + 1) / np.maximum(np.bincount(group, minlength=group.max() + 1), 1)
         self.draws, self.read, self.rough = f32((size * s)[:, None] * V / w), f32((V * w).T / (size * s)), f32(np.sqrt(var)[group] / w)
-        self.relative = f32(self._relative(anom[last:] + rest[last:], left[last:]))
+        self.relative = f32(self._relative(alive, left[last:]))
         report["share_in_patterns_looked_at"] = round(1.0 - float((out**2).mean() / (left[last:] ** 2).mean()), 4)
         k0, k1 = jax.random.split(key)
         if cols is not None:
-            gauss = jax.jit(lambda k: jax.lax.map(lambda q: model.to_grid(self._gauss(q)).T, jax.random.split(k, n), batch_size=64))(k0)
-            field = jax.jit(lambda v: jax.lax.map(lambda q: model.to_grid(q).T, v, batch_size=64))(f32(left / w))
-            report["column_flow"] = self.local.fit_flow(cols[:last], field[:last], gauss[:last], (cols[last:], field[last:], gauss[last:]), k1, **net)
+            q = last - first
+            gauss = jax.jit(lambda k: jax.lax.map(lambda i: model.to_grid(self._gauss(i)).T, jax.random.split(k, n - first), batch_size=64))(k0)
+            field = jax.jit(lambda v: jax.lax.map(lambda i: model.to_grid(i).T, v, batch_size=64))(f32(left[first:] / w))
+            report["column_flow"] = self.local.fit_flow(cols[:q], field[:q], gauss[:q], (cols[q:], field[q:], gauss[q:]), k1, **net)
             # and its draws get the energy that the error has at every wavenumber
-            draw = jax.jit(lambda g, c: jax.lax.map(lambda q: model.from_grid(self.local.draw(q[0].T, q[1])), (g, c), batch_size=16))(gauss[last:], cols[last:])
+            draw = jax.jit(lambda g, c: jax.lax.map(lambda i: model.from_grid(self.local.draw(i[0].T, i[1])), (g, c), batch_size=16))(gauss[q:], cols[q:])
             seen, drawn = (np.bincount(self.wavenumber, (np.asarray(v, np.float64) ** 2).mean(0)) for v in (left[last:], np.asarray(draw) * w))
             self.level = f32(np.sqrt(seen / np.maximum(drawn, 1e-30)))
             report["level"] = np.asarray(self.level).round(3).tolist()
@@ -181,28 +186,29 @@ class Residual:
             self.k_flow, self.k_state = y.shape[1], min(flow_state, z.shape[1])
             cond = z[:, :self.k_state] if context is None else np.concatenate([z[:, :self.k_state], np.asarray(context)], -1)
             report.update(self._fit_flow(f32(y), f32(cond), last, k0, k1, steps, check, hidden, weight_decay, log))
-        report.update(self.explained(x[last:] / w, r[last:] / w, None if context is None else np.asarray(context)[last:], model))
+        report.update(self.explained(x[last:], r[last:], None if context is None else np.asarray(context)[last:], model))
         return report
 
-    def _fit_columns(self, model, x, left, context, last, key, report, net):
-        """The columns' numbers of every pair, and what is left of the errors when the columns' mean is taken off."""
-        f32 = lambda q: jnp.asarray(q, jnp.float32)  # noqa: E731
+    def _fit_columns(self, model, x, left, context, first, last, key, report, net):
+        """The numbers of the columns of the pairs from ``first`` on, which the columns' mean is learnt from. What that mean foretells
+        is taken off ``left`` (in units of energy), of all the pairs."""
+        f32, w, q = lambda v: jnp.asarray(v, jnp.float32), self.weight, last - first  # noqa: E731
         ctx = jnp.zeros((x.shape[0], 0)) if context is None else f32(context)
-        cols = jax.jit(lambda v, c: jax.lax.map(lambda q: model.column(model.unflat(q[0]), None if context is None else q[1]), (v, c), batch_size=64))(f32(x), ctx)
-        grid = jax.jit(lambda v: jax.lax.map(lambda q: model.to_grid(q).T, v, batch_size=64))
-        field = grid(f32(left))  # [n, P, C]
-        size = jnp.sqrt((field[:last] ** 2).mean(0)).T  # [C, P]
-        mu, sd = cols[:last:7].mean((0, 1)), cols[:last:7].std((0, 1)) + 1e-6
+        column = lambda v: model.column(model.unflat(v[0]), None if context is None else v[1])  # noqa: E731
+        cols = jax.jit(lambda v, c: jax.lax.map(column, (v, c), batch_size=64))(f32(x[first:]), ctx[first:])
+        field = jax.jit(lambda v: jax.lax.map(lambda i: model.to_grid(i).T, v, batch_size=64))(f32(left[first:] / w))  # [n - first, P, C]
+        size = jnp.sqrt((field[:q] ** 2).mean(0)).T  # [C, P]
+        mu, sd = cols[:q:7].mean((0, 1)), cols[:q:7].std((0, 1)) + 1e-6
         self.local = Local(jnp.maximum(size, 1e-3 * size.max(1, keepdims=True)), mu, sd, model.channel_weight, model.area)
-        report["column_mean"] = self.local.fit_mean(cols[:last], field[:last], (cols[last:], field[last:]), key, **net)
-        off = np.asarray(jax.jit(lambda c: jax.lax.map(lambda q: model.from_grid(self.local.mean(q)), c, batch_size=64))(cols), np.float64)
+        report["column_mean"] = self.local.fit_mean(cols[:q], field[:q], (cols[q:], field[q:]), key, **net)
+        off = np.asarray(jax.jit(lambda v, c: jax.lax.map(lambda i: model.from_grid(self.local.mean(column(i))), (v, c), batch_size=64))(f32(x), ctx), np.float64) * w
         # A column sees nothing of the size of the largest waves. What the net says there is the sum of its small mistakes
         # everywhere, so it is believed wavenumber by wavenumber: as far as it was right about the pairs it had not learnt.
-        w2, l = self.weight**2, self.wavenumber
-        both, own = (np.bincount(l, (off[last:] * v[last:]).mean(0) * w2) for v in (left, off))
+        both, own = (np.bincount(self.wavenumber, (off[last:] * v[last:]).mean(0)) for v in (left, off))
         self.trust = f32(np.clip(both / np.maximum(own, 1e-30), 0.0, 1.5))
         report["trust"] = np.asarray(self.trust).round(3).tolist()
-        return cols, left - off * np.asarray(self.trust)[l]
+        left -= off * np.asarray(self.trust)[self.wavenumber]
+        return cols
 
     def _fit_flow(self, y, cond, last, k0, k1, steps, check, hidden, weight_decay, log):
         """The flow of the leading amplitudes given the state, on top of the Gaussian."""
