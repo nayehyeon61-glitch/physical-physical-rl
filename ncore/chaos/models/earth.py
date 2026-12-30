@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import copy
 import datetime as dt
+import os
 from typing import Any, NamedTuple
 
 import jax
@@ -48,6 +49,7 @@ import numpy as np
 from dinosaur import filtering, primitive_equations, scales, spherical_harmonic, vertical_interpolation
 
 from ncore.chaos import era5
+from ncore.chaos import rain as raining
 from ncore.chaos.attractor import root
 from ncore.chaos.era5 import GRAVITY, R_DRY, Globe
 from ncore.chaos.models.sphere import Sphere
@@ -81,6 +83,7 @@ class Earth(Corrected, Sphere):
     stochastic = True  # ``step`` takes a key
     alike = True  # the bank's days are read as the model's states are; False: with the analysed omega (the first runs)
     given = None  # a ``Residual`` whose season's part belongs to the given equations (``GlobeOps.finish``)
+    rain = None  # the law of the rain that the grid does not see (``ncore.chaos.rain``), if it is known: birth.heat needs it
     physics = False  # and with it the part that the state foretells: the given equations are then P(x) + N(x), as NeuralGCM's are
 
     def __init__(self, level, lat, zs, grid: str = "T21", layers: int = 8, dt_minutes: float = 30.0, step_hours: float = 24.0, by_scale: bool = True):
@@ -263,6 +266,12 @@ class Earth(Corrected, Sphere):
         conv = aux.divergence + aux.u_dot_grad_log_sp
         down = -jnp.cumsum((conv - (conv * ds).sum(0)) * ds, 0)  # d(sigma)/dt at the lower boundary of every layer
         return self.sigma[:, None, None] * aux.u_dot_grad_log_sp + 0.5 * (down + jnp.concatenate([jnp.zeros_like(down[:1]), down[:-1]]))
+
+    def condensing(self, x):
+        """``[lon, lat]`` mm a day that would condense in the rising air of the state ``x`` if all of it were saturated."""
+        aux, _, _, T, ps = self._nodal(x)
+        ps = ps[0] / self.Pa
+        return raining.condensed(T / self.K, self.rising(aux) * (self.day / 86400.0) * ps, self.sigma[:, None, None] * ps, self.dsig[:, None, None] * ps)
 
     def read(self, x) -> dict:
         """The state as the reanalysis is read: u, v (m/s), T (K), w = omega (Pa/s) ``[level, lon, lat]``, ps (Pa)."""
@@ -477,6 +486,7 @@ class GlobeOps:
     waves = None  # in degrees of latitude: the newborn eddies are the living waves with new phases, alike over this distance
     wide = 40.0  # the same distance for births without a death
 
+    year = np.array([1.0, 0.0, 0.0], np.float32)  # (1, sin, cos) of the time of the year, once ``at`` is told the day
     still = now = None  # ``season``: the waves that stand still, for the times of the year and for the day at hand
 
     def births(self, depth=(0.0, 0.0), balanced=False, kin=False, waves=None, learnt=None):
@@ -510,13 +520,14 @@ class GlobeOps:
             return self
         new, h = copy.copy(self), harmonics(p.context)
         new.now = jax.tree.map(lambda v: jnp.tensordot(h, v[:h.shape[0]], 1), self.still)
+        new.year = jnp.concatenate([h, jnp.zeros(3 - h.shape[0])])
         return new
 
     # how whole waves are born beside the living ones, the ``FORMS`` of ncore.chaos.equation (numbers, or traced in the search)
     thin = loose = lean = hold = pace = even = place = 0.0
     parts = leans = evens = placing = False  # what the births can do at all: differ from layer to layer, lean the other way, spread, choose their places
     # what is known of the forms from ERA5's errors of one day (docs/chaos_loop.md, turns 15 to 19, 22 and 25): where the search begins
-    measured = {"memory": 1.0, "thin": 1.0 / 0.55, "loose": 0.5, "lean": 0.6, "hold": 1.0, "pace": 1.0, "even": 0.3, "place": 0.3, "physics": 0.5, "chaos": 0.2, "mean": 0.27}
+    measured = {"memory": 1.0, "thin": 1.0 / 0.55, "loose": 0.5, "lean": 0.6, "hold": 1.0, "pace": 1.0, "even": 0.3, "place": 0.3, "physics": 0.5, "chaos": 0.2, "mean": 0.27, "heat": 0.7}
 
     def able(self, forms):
         """These operators with births that can have the ``forms``."""
@@ -534,14 +545,34 @@ class GlobeOps:
         """The random numbers of a birth: two for every zonal wavenumber and latitude, and two more for the waves that lean the other way."""
         return jax.random.normal(key, (4 if self.leans else 2, self.n // 2 + 1, np.size(self.m.sin_lat)))
 
+    heats = False  # what the births can do besides: warm the air by a rain that the grid does not see
+
+    def heated(self):
+        """These operators with births of heat (birth.heat): the random numbers of the births then have a second part, for the rain."""
+        if self.m.rain is None:
+            raise ValueError("birth.heat needs the law of the rain that the grid does not see: scripts/chaos/rain.py writes it beside the data")
+        new = copy.copy(self)
+        new.heats = True
+        return new
+
+    def goes_on(self, memory):
+        """How many steps of the environment the parts of ``chance`` go on: the births as long as born.memory says, the rain's chance as long as in ERA5."""
+        return (memory, self.m.rain.lasts / self.m.step_days) if self.heats else memory
+
     def chance(self, key):
         """The random numbers of the births that are alike at all scales: ``numbers``, or if these births differ from layer to layer some for the wind and
-        others for the temperature of every layer ``[2, layers, ..]``, which ``tied`` ties to each other."""
+        others for the temperature of every layer ``[2, layers, ..]``, which ``tied`` ties to each other. With births of heat a pair: these and the rain's."""
         if not self.parts:
-            return self.numbers(key)
-        K = np.size(self.m.sigma)
-        g = jax.vmap(self.numbers)(jax.random.split(key, 2 * K))
-        return g.reshape((2, K) + g.shape[1:])
+            g = self.numbers(key)
+        else:
+            K = np.size(self.m.sigma)
+            g = jax.vmap(self.numbers)(jax.random.split(key, 2 * K))
+            g = g.reshape((2, K) + g.shape[1:])
+        return (g, self.wet(jax.random.fold_in(key, 1))) if self.heats else g
+
+    def wet(self, key):
+        """The random numbers of the rain: two for every zonal wavenumber and latitude."""
+        return jax.random.normal(key, (2, self.n // 2 + 1, np.size(self.m.sin_lat)))
 
     def tied(self, g):
         """The numbers of ``chance`` as the births take them: those of two layers are as like as exp(-thin |d ln sigma|), and the share ``loose`` of the
@@ -675,9 +706,11 @@ class GlobeOps:
         leave the attractor for good. (About: a wave whose phase is new at every latitude has a part of its energy at the neighbouring l.)
         The power ``None`` is the same share at all wavenumbers, with the rate of the fastest eddies in the place of R (l / l_c)^p: the
         largest waves turn over in weeks, and yet a twentieth of their energy is new every day. The power "mean" is for what new waves do to
-        the zonal mean (``on_the_mean``), as much in a step of the environment as their flux does in c steps. ``chance``: the births at all wavenumbers and
-        those of the mean take the random numbers given here, which remember those of the step before (born.memory)."""
-        means, terms = [c for c, p in terms if p == "mean"], [q for q in terms if q[1] != "mean"]
+        the zonal mean (``on_the_mean``), as much in a step of the environment as their flux does in c steps, the power "heat" for the latent heat of c times
+        ERA5's chance of rain (``latent``). ``chance``: the births at all wavenumbers, those of the mean and those of the heat take the random numbers given
+        here (``chance``), which remember those of the step before (``goes_on``)."""
+        means, heats, terms = [c for c, p in terms if p == "mean"], [c for c, p in terms if p == "heat"], [q for q in terms if q[1] not in ("mean", "heat")]
+        whole = x
         l = self.m.l_axis / self.k_c
         x = primitive_equations.State(**{k: getattr(x, k) - (0.0 if self.now is None else getattr(self.now, k)) for k in WAVE})
         E, R, usually = self.usual
@@ -685,14 +718,17 @@ class GlobeOps:
         epsilon = (self.pace_of(e) / usually) ** self.pace
         x = primitive_equations.State(**{k: getattr(x, k) * (e[k] / jnp.maximum(E[k], 1e-30) + 1e-3) ** (-0.5 * self.hold) for k in WAVE})
         size = lambda those: root(2.0 * h * epsilon * sum(jax.nn.relu(c) ** 2 * (R.max() if p is None else R * l**p) for c, p in those))  # noqa: E731
-        if chance is None and self.parts:
+        if chance is None and (self.parts or self.heats):
             chance = self.chance(jax.random.fold_in(key, 1))
+        chance, wet = chance if self.heats else (chance, None)
         kinds = [(terms, None)] if chance is None else [([q for q in terms if q[1] is None], self.tied(chance)), ([q for q in terms if q[1] is not None], None)]
         new = [jax.tree.map(lambda v: size(those) * v, self.rephased(key, x, nu)) for those, nu in kinds if those]  # noqa: B023
         new = [self.placed(jax.tree.map(lambda *v: sum(v), *new), x)] if new and self.placing else new
         if means:
             push = sum(jax.nn.relu(c) for c in means) * root(h * self.m.step_time * epsilon)
             new.append(jax.tree.map(lambda v: push * v, self.on_the_mean(jax.random.fold_in(key, 2), x, chance)))
+        if heats:
+            new.append(self._state(T=sum(jax.nn.relu(c) for c in heats) * root(h * self.m.step_time) * self.latent(whole, wet)))
         return jax.tree.map(lambda *v: sum(v), *new)
 
     def on_the_mean(self, key, x, chance=None):
@@ -712,6 +748,15 @@ class GlobeOps:
         flux = lambda k: v * hz.to_nodal(getattr(y, k) * m.eddies) + w * hz.to_nodal(getattr(x, k) * m.eddies)  # noqa: E731
         div = lambda f: hz.div_cos_lat((jnp.zeros_like(x.vorticity), hz.to_modal(self.sec * f)))  # noqa: E731
         return self._state(z=-div(flux("vorticity")) * self.means, T=-div(flux("temperature_variation")) * self.means)
+
+    def latent(self, x, wet):
+        """The heating (the change of the temperature per unit of time) by the rain that falls beside what the state ``x`` lets one expect: a draw. How much that
+        is grows with the expected rain, and this with the ascent of the grid's mean and with the season (``ncore.chaos.rain``). The primitive equations do the
+        rest: air that is heated rises, air converges below and parts above it, and the earth's rotation makes vorticity of both. ``wet``: the random numbers."""
+        m, r = self.m, self.m.rain
+        mm = raining.chance(r, self.hz, raining.expected(r, self.year, m.condensing(x)), wet)  # a day
+        heat = self.hz.to_modal(jnp.asarray(r.profile)[:, None, None] * mm * (raining.K_PER_MM * m.K / m.day))
+        return self.hz.clip_wavenumbers(heat) * (m.l_axis > 0)  # the globe as a whole is not warmed by chance
 
     near = 0.1256  # what counts as one place: a Gaussian of this width, in radii of the earth (800 km)
 
@@ -825,7 +870,6 @@ def load(data: str, every_hours: int | None = 24):
     the task and an attractor take one state a day, so data with another interval are refused, unless ``every_hours`` is
     that interval or None (any)."""
     import json
-    import os
     meta = json.load(open(os.path.join(data, "meta.json")))
     if every_hours is not None and meta.get("every_hours", 24) != every_hours:
         raise ValueError(f"{data} holds one state every {meta['every_hours']} hours, and one every {every_hours} is needed "
@@ -847,6 +891,8 @@ def make_task(data: str, grid: str = "T21", layers: int = 8, horizon: int = 16, 
     m = Earth(np.asarray(meta["level"]), np.asarray(meta["lat"]), fields["zs"], grid, layers, by_scale=by_scale)
     m.alike = alike
     att, report = bank(m, fields, dt.date.fromisoformat(meta["start"]), horizon, **kw)
+    if os.path.exists(os.path.join(data, "rain_law.npz")):
+        m.rain = raining.load(os.path.join(data, "rain_law.npz"))
     if residual:
         from ncore.chaos.residual import Residual
         m.residual = Residual.load(residual)

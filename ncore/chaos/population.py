@@ -7,7 +7,8 @@ epsilon_i of its own (own.* in ``equation.OWN``). Three things are other than in
     answer   there it is the mean actor, and the spread of the actors is there to explore. Of a chaotic system the density is the answer: how wide the members'
              physics and epsilons are spread (own.*) is learnt with the other strengths, and what is there only to explore is small and shrinks;
     reward   an ensemble is right or wrong as a whole. An actor gets what it brings to the score of its ensemble (``env.credits``): much if it is near to what
-             came and the others are not there already;
+             came and the others are not there already. It has three parts, those of the environment's reward, and every part has a vote of its own
+             (``runner``): the balances of the given equations, being inside the attractor, and what dies and is born in every interval;
     critic   the attractor that flow matching has learnt from the truth, as in DeepMimic (Peng et al. 2018) the motion that is to be imitated. ``Guide`` begins
              anywhere on the attractor's own paths, asks for one day only and knows the direction in which the strengths are wrong. The reward then
              decides whether an actor that has followed it is a better one.
@@ -160,9 +161,12 @@ class Guide:
 
 # ---- the population
 def runner(eq, p, att, members: int, horizon: int, marks, imitation: float = 0.7, batch: int = 24):
-    """``run(coeffs [A, E, M, K], keys [E], starts [E])`` -> the reward of every actor ``[A, E, M]`` (``env.credits``: only its change means something), the return
-    of its ensemble ``[A, E]`` and the ensemble's score ``[A, E]``: 0 if it is as good as one of the attractor's own members would be, and 1 less for every
-    half distance of two of these."""
+    """``run(coeffs [A, E, M, K], keys [E], starts [E])`` -> the reward of every actor in three parts ``[A, E, M, 3]``, the return of its ensemble ``[A, E]`` and the
+    ensemble's score ``[A, E]``: 0 if it is as good as one of the attractor's own members would be, and 1 less for every half distance of two of these.
+
+    The parts are those of the environment's reward, for one member: its own balances (the energy cycle, the cascade through the scales, the EP flux and the
+    waves' geometry inside the attractor's regions), what it brings to the density at every lead (and to the path that the truth took), and what it brings to the
+    density of what has changed since the interval began. Of the last two only the change means something (``env.credits``)."""
     env = EnsembleEnv(eq, p, EnvConfig(horizon=horizon, clip=5.0, marks=tuple(marks), **DENSITY), None, members)
     env.each = True
     size = att.e_inf[None] if att.band is None else att.e_inf_b
@@ -173,7 +177,10 @@ def runner(eq, p, att, members: int, horizon: int, marks, imitation: float = 0.7
         half = (att.density.half[att.density.row[i], 1:horizon + 1] / size)[:, None]  # [H, 1, B]
         part = lambda v: jnp.clip(jnp.nan_to_num(v.reshape(horizon, -1, half.shape[-1]) / half, nan=1e3), -20.0, 20.0).mean((0, 2))  # [M] or [1]  # noqa: E731
         both = lambda name: imitation * part(info[f"{name}_density"]) + (1.0 - imitation) * part(info[name])  # noqa: E731
-        return -both("credit"), ret, 1.0 - both("team")[0]
+        worth = [jnp.nan_to_num(info["own_given"]).mean(0), -both("credit")]
+        if "credit_change" in info:
+            worth.append(-jnp.clip(jnp.nan_to_num(info["credit_change"], nan=1e3), -20.0, 20.0).mean((0, 2)))
+        return jnp.stack(worth, -1), ret, 1.0 - both("team")[0]
 
     f = spread(lambda c, k, i: jax.lax.map(one, (c, k, i), batch_size=max(1, batch // parts())))
 
@@ -181,7 +188,7 @@ def runner(eq, p, att, members: int, horizon: int, marks, imitation: float = 0.7
         A, E = coeffs.shape[:2]
         again = jnp.tile(jnp.arange(E), A)
         worth, ret, team = f(jnp.asarray(coeffs, jnp.float32).reshape((A * E,) + coeffs.shape[2:]), keys[again], jnp.asarray(starts, jnp.int32)[again])
-        return np.asarray(worth, np.float64).reshape(A, E, -1), np.asarray(ret).reshape(A, E), np.asarray(team, np.float64).reshape(A, E)
+        return np.asarray(worth, np.float64).reshape((A, E) + worth.shape[1:]), np.asarray(ret).reshape(A, E), np.asarray(team, np.float64).reshape(A, E)
 
     return run
 
@@ -192,7 +199,8 @@ def learn(run, coeffs, on, starts, rng, generations: int, episodes: int = 12, me
 
     Every actor has a twin on the other side of the mean, with the same start and the same random numbers in the same place of an ensemble of twins: what differs
     between the two is what the strengths have done and not the weather. The better one of every pair stays (the best half of the population), and the new mean is the mean of
-    those that stay. With a ``guide`` half of the actors are first led by it, from the mean to where the attractor's own days point, at most by ``reach``;
+    those that stay. A reward in parts ``[.., P]`` is a vote of every part on every pair: which of two is the better one is asked part by part, so that no part's
+    units or noise can outweigh another's, and the mean goes where most of them point. With a ``guide`` half of the actors are first led by it, from the mean to where the attractor's own days point, at most by ``reach``;
     if their ensembles score better than the others on the same starts the population moves there, and if not the guide's reach is halved. (The ensembles are
     compared by their scores and not by what their members bring, which is more in the wider one.) Both ways take the same number of days."""
     on, K = np.asarray(on), len(coeffs)
@@ -205,7 +213,9 @@ def learn(run, coeffs, on, starts, rng, generations: int, episodes: int = 12, me
         z[:] = z[0]  # the led and the others explore in the same directions
         arms = np.stack([c + side * sigma * z[i] for i, c in enumerate(centres) for side in (1.0, -1.0)])
         worth, ret, team = run(full(arms), jax.random.split(jax.random.fold_in(key, g), len(some)), some)
-        better = np.sign(worth[0::2] - worth[1::2])[..., None] * z  # [C, E, M, K]
+        worth = worth if worth.ndim == 4 else worth[..., None]
+        votes = np.sign(worth[0::2] - worth[1::2])[..., None, :] * z[..., None]  # [C, E, M, K, P]
+        better = votes.mean(-1)
         step, led = sigma * better.mean((0, 1, 2)), None
         if guide is not None:
             d = (team[2:] - team[:2]).mean(0)
@@ -213,7 +223,7 @@ def learn(run, coeffs, on, starts, rng, generations: int, episodes: int = 12, me
             mu, reach = (centres[1], min(1.0, 2.0 * reach)) if led[2] else (mu, 0.5 * reach)
         mu = mu + step
         record.append(dict(strengths=np.exp(mu).round(4).tolist(), score=round(float(team[:2].mean()), 4), ret=round(float(ret[:2].mean()), 3), sigma=round(sigma, 3), led=led,
-                           sure=(better.mean((0, 1, 2)) * np.sqrt(better[..., 0].size)).round(2).tolist()))
+                           sure=(votes.mean((0, 1, 2)) * np.sqrt(better[..., 0].size)).T.round(2).tolist()))  # [P, K] in standard errors of no vote at all
         if say is not None:
             say(f"generation {g}: score {team[:2].mean():+.4f}, return {ret[:2].mean():.3f}, strengths {np.exp(mu).round(3).tolist()}"
                 + (f", the led {led[0]:+.4f} +- {led[1]:.4f} beside the others, {'followed' if led[2] else 'not followed'} ({led[3]:.2f})" if led else ""))

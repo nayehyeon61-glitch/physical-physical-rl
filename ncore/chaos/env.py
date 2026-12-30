@@ -406,9 +406,15 @@ class EnsembleEnv(CorrectionEnv):
         if self.each:
             both = lambda far, near: ((far - near) / size, (far - 0.5 * near).mean(0) / size)  # what the members bring, and the ensemble's score  # noqa: E731
             info["credit"], info["team"] = both(*shares(m["track"], truth, att.band))
+            info["own_given"] = 0.5 * (jnp.stack([m["r"][b] for b in ENERGY_PARTS if b in r]).mean(0) + m["r"]["geometry"])  # [M] every member's own balance
             if att.density is not None:
-                far, near = jax.vmap(lambda y: shares(m["track"], y, att.band))(att.density.track[att.density.row[state.i0], t])
+                d = att.density.track[att.density.row[state.i0]]
+                far, near = jax.vmap(lambda y: shares(m["track"], y, att.band))(d[t])
                 info["credit_density"], info["team_density"] = both(far.mean(0), near.mean(0))
+                if cfg.marks:  # the same of what has changed since the interval began, in units of half the distance of two of the attractor's changes
+                    new_ = d[t] - d[jnp.asarray(self._begins())[t]]
+                    far, near = jax.vmap(lambda y: shares(m["track"] - state.mark[1], y, att.band))(new_)
+                    info["credit_change"] = (far - near).mean(0) / (0.5 * energy_score(new_, new_[0], att.band)[2])
         obs = jax.vmap(lambda b: self._obs(att, b, t, state.i0 + t))(m["blocks"])
         return new, obs, reward, ~alive, info
 

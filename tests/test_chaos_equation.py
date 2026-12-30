@@ -258,7 +258,7 @@ def test_a_member_has_an_epsilon_of_its_own(box):
     np.testing.assert_allclose(after.own, one.own)
     same = eq.step(one, P, jnp.asarray(mine[0]).at[eq.owns["chaos"]].set(0.0), jax.random.key(6))
     np.testing.assert_allclose(after.x, same.x)
-    assert "own" not in {t.kind for t in Q.vocabulary(("z",))} and Q.vocabulary(("z",), births=True)[-2].kind == "own"
+    assert "own" not in {t.kind for t in Q.vocabulary(("z",))} and Q.vocabulary(("z",), births=True)[-3].kind == "own"
 
 
 def test_an_actor_is_worth_what_it_brings_to_its_ensemble(box):
@@ -280,10 +280,15 @@ def test_actors_that_are_alike_are_an_ensemble_of_one_equation(box):
     noisy, starts, keys = law(eq, renew_0=0.4, hyper_one=0.01), np.array([20, 60, 100, 140]), jax.random.split(jax.random.key(6), 4)
     gen = generate.generated(att, generate.density(eq, P, att, starts, 12, 6, jax.random.key(5), a=noisy))
     run = population.runner(eq, P, gen, 4, 6, (0, 3))
-    loud = law(eq, renew_0=1.6, hyper_one=0.01)
-    worth, ret, team = run(np.stack([np.tile(c, (4, 4, 1)) for c in (noisy, np.zeros(eq.n_terms), loud)]), keys, starts)
+    loud, damped = law(eq, renew_0=1.6, hyper_one=0.01), law(eq, renew_0=0.4, hyper_one=0.3)
+    arms = np.stack([np.tile(c, (4, 4, 1)) for c in (noisy, np.zeros(eq.n_terms), loud, damped, damped)])
+    arms[4, :, 0] = noisy
+    worth, ret, team = run(arms, keys, starts)
     env = EnsembleEnv(eq, P, EnvConfig(horizon=6, clip=5.0, marks=(0, 3), **DENSITY), None, 4)
     same = jax.jit(jax.vmap(lambda k, i: env.rollout(lambda q, o: q, noisy, k, gen, i)[2]))(keys, jnp.asarray(starts))
     np.testing.assert_allclose(ret[0], same, rtol=1e-4)
-    assert worth.shape == (3, 4, 4) and worth[0].mean() > worth[1].mean() + 0.1  # members that make no noise are all in one place
-    assert team[0].mean() > team[1:].mean(1).max() + 0.1  # the ensemble that is like the attractor's has the best score, one with less or more noise a lower one
+    assert worth.shape == (5, 4, 4, 3) and worth[0, ..., 1].mean() > worth[1, ..., 1].mean() + 0.1  # members that make no noise are all in one place
+    assert team[0].mean() > team[1:3].mean(1).max() + 0.1  # the ensemble that is like the attractor's has the best score, one with less or more noise a lower one
+    # among members that damp their eddies too much the one that does not is the better one by its balances, by the density and by what changes in it
+    assert ((worth[4] - worth[3])[:, 0].mean(0) > 0.0).all()
+    np.testing.assert_allclose(worth[4][:, 1:, 0], worth[3][:, 1:, 0], atol=1e-5)  # the balances of the others are their own

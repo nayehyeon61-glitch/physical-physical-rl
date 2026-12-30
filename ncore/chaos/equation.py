@@ -23,6 +23,8 @@ and times with the rate S at which the flow strains itself. So an equation found
                  whole waves are born and none dies for it, and how much is born hardly grows with what is alive (``GlobeOps.bear``);
                  birth.all: the same share at every wavenumber, at the rate of the fastest eddies
                  birth.mean: what new waves do to the zonal mean, the flux [v* q~] + [v~ q*] that they make with the living ones, for c steps in a step
+                 birth.heat: the latent heat of the rain that falls beside what the state lets one expect (``ncore.chaos.rain``), c times ERA5's; the
+                 given equations make rising air and then eddies of it
     born.*       how the whole waves are made that ``birth`` puts into the flow (``FORMS``). They add nothing of their own; without them a
                  newborn wave is a living one with a new phase, the same in all layers, new at every step, as strong as the living ones
     own.*        what every member i of an ensemble has of its own and keeps for the whole of a run (``OWN``): a physics N_i(x) beside the given
@@ -66,6 +68,7 @@ FORMS = {"memory": "steps of the environment that the births alike at all scales
          "even": "the births' energy at a height and a latitude goes with the power 1 - c of the living waves' energy there",
          "place": "the births' energy along a circle of latitude goes with the power c of the living waves' energy there"}
 SHARES = ("loose", "lean", "even")  # those that cannot be more than 1
+APART = ("mean", "heat")  # births that are no waves: birth.mean, birth.heat
 # what the members of an ensemble have of their own: the coefficient of own.*, 0 for all alike
 OWN = {"physics": "the members' learnt physics differ by c times as much as those that separate parts of the years teach (``ncore.chaos.wide.Versions``)",
        "chaos": "the members' epsilon_i, one factor on the rate of all that dies and is born, are log-normal with the mean 1 and the spread c of the logarithm"}
@@ -73,7 +76,7 @@ OWN = {"physics": "the members' learnt physics differ by c times as much as thos
 
 class Term(NamedTuple):
     kind: str  # grad2, grad4, visc, hyper, adv, fric, die | renew, kick, birth | born, own
-    rate: str = ""  # one, strain, leith, fast, or the power of ``renew``, ``birth`` and ``die`` (or birth.all, birth.mean), or one of the ``FORMS`` or of ``OWN``
+    rate: str = ""  # one, strain, leith, fast, or the power of ``renew``, ``birth`` and ``die`` (or birth.all, birth.mean, birth.heat), or one of the ``FORMS`` or of ``OWN``
     part: str = "a"  # of the flow; two letters where a wind meets a gradient
     of: str = "z"  # the field whose equation it stands in: z vorticity, T temperature
 
@@ -98,6 +101,8 @@ class Term(NamedTuple):
                     "even": "| births as e(σ, φ)^(1−{c})", "place": "| births as e(λ, φ)^{c}"}[self.rate]
         if self.kind == "own":
             return {"physics": "+ {c} Nᵢ(x)", "chaos": "| εᵢ = exp({c} ηᵢ − {c}²/2)"}[self.rate]
+        if self.rate == "heat":
+            return "+ {c} (L/c_p) h(σ) √(k R(x)^1.6) ξ"
         if self.rate == "mean":
             return f"− {{c}} ∂ᵧ([v* {q}̃*] + [ṽ* {q}*])"
         return {"grad2": f"− {{c}} ∇·(Δ²/12 ∂ₖ{sub('u', a)} ∂ₖ{sub(q, b)})", "grad4": f"− {{c}} ∇·(Δ⁴/288 ∂ₖₗu ∂ₖₗ{q})",
@@ -122,7 +127,7 @@ def vocabulary(of=("z",), second: bool = True, births: bool = False) -> tuple:
         out += [t("fric", "", p) for p in ("m", "e", "s", "f")]
         out += [t("renew", p, "e") for p in ("0", "2", "4", "8")] + [t("kick", "one", "a"), t("kick", "strain", "a")]
     return tuple(out) + ((Term("birth", "all", "e"),) + tuple(Term(kind, p, "e") for kind in ("birth", "die") for p in ("0", "2", "4", "8")) + tuple(Term("born", f, "e") for f in FORMS) + tuple(Term("own", f, "a") for f in OWN)
-                         + (Term("birth", "mean", "e"),) if births else ())
+                         + (Term("birth", "mean", "e"), Term("birth", "heat", "a", of="T")) if births else ())
 
 
 def recorded(found: dict) -> dict:
@@ -173,6 +178,7 @@ class WithEquation:
         bear(key, x, [(coefficient, power)], h, chance), fade(x, [(coefficient, power)], h)    births without a death and deaths
                        without a birth, if the vocabulary has them; chance(key) the random numbers of a birth, which ``bear``
                        takes in the place of the key's for the births that have a memory
+        heated(), goes_on(memory)    the same operators for births of heat (birth.heat); how many steps every part of ``chance`` goes on
         able(forms), made(**{form: coefficient})    the same operators that can make births of these ``FORMS``, and that make them so;
                        ``measured`` {form: coefficient} what is known of the forms before the search
         advance(x, p)  the given equations over the time ``h``
@@ -204,6 +210,8 @@ class WithEquation:
         self.rates = np.array([t.kind == "die" for t in self.terms])  # the deterministic terms whose rate is that of the chaos
         if self.forms:
             self.ops = ops.able(self.forms)
+        if any(t.kind == "birth" and t.rate == "heat" for t in self.terms):
+            self.ops = self.ops.heated()
         self.needs_prev = getattr(model, "needs_prev", False)
         self.fields = tuple(dict.fromkeys(t.of for t in self.terms))
         self.sway = None if sway is None else (jnp.broadcast_to(jnp.asarray(sway[0], jnp.float32), (len(self.fields),)), float(sway[1]))
@@ -242,7 +250,10 @@ class WithEquation:
         if "memory" not in self.forms:
             return s
         known = s.last is not None and self.lasts is not None
-        return s._replace(born=self.ops.chance(jax.random.fold_in(key, 10**7 + 1)) * (unknown(self.ops.measured["memory"]) if known else 1.0))
+        born = self.ops.chance(jax.random.fold_in(key, 10**7 + 1))
+        if known:  # of the rain nothing is known
+            born = (unknown(self.ops.measured["memory"]) * born[0], *born[1:]) if isinstance(born, tuple) else unknown(self.ops.measured["memory"]) * born
+        return s._replace(born=born)
 
     def legal(self, c):
         """The coefficients ``c [.., K]`` within what they can mean: the forms of the births are not below 0, and a share is not above 1."""
@@ -340,7 +351,7 @@ class WithEquation:
             elif t.kind == "renew":
                 ren.setdefault(q, []).append((ci, float(t.rate)))
             elif t.kind in ("birth", "die"):
-                (new if t.kind == "birth" else old).append((ci, None if t.rate == "all" else t.rate if t.rate == "mean" else float(t.rate)))
+                (new if t.kind == "birth" else old).append((ci, None if t.rate == "all" else t.rate if t.rate in APART else float(t.rate)))
         dx = ops.push(F, H, G)
         dx = jax.tree.map(jnp.add, dx, ops.friction(x, slow, fric))
         if key is not None and ren:
@@ -378,20 +389,21 @@ class WithEquation:
         forget = float(np.exp(-self.h / self.tau))
         keys = jax.random.split(jax.random.key(0) if key is None else key, self.n_eq)
         if "memory" in how:
-            stays = jnp.exp(-1.0 / jnp.maximum(how["memory"] * self.n_eq, 1e-3))
+            lasts = self.ops.goes_on(how["memory"]) if hasattr(self.ops, "goes_on") else how["memory"]
+            stays = jax.tree.map(lambda v: jnp.exp(-1.0 / jnp.maximum(v * self.n_eq, 1e-3)), lasts)
             apart = np.abs(np.subtract.outer(np.arange(self.n_eq), np.arange(self.n_eq)))
-            even = root(self.n_eq / jnp.where(apart == 0, 1.0, stays**apart).sum())  # numbers that are alike add up: with this a step has as many births as without a memory
+            even = jax.tree.map(lambda v: root(self.n_eq / jnp.where(apart == 0, 1.0, v**apart).sum()), stays)  # numbers that are alike add up: with this a step has as many births as without a memory
 
         def one(s, k):
             x, slow, eta, nu = s[:4]
             ck = c
             if nu is not None and key is not None:
-                nu = stays * nu + root(1.0 - stays**2) * self.ops.chance(jax.random.fold_in(k, 10**7 + 1))
+                nu = jax.tree.map(lambda keep, u, v: keep * u + root(1.0 - keep**2) * v, stays, nu, self.ops.chance(jax.random.fold_in(k, 10**7 + 1)))
             if self.sway is not None and eta is not None and key is not None:
                 sigma, keep = self.sway[0], float(np.exp(-self.h / self.sway[1]))
                 eta = keep * eta + np.sqrt(1.0 - keep**2) * jax.random.normal(jax.random.fold_in(k, 10**7), eta.shape)
                 ck = jnp.where(jnp.asarray(self.random), c * jnp.exp(sigma * eta - sigma**2)[self.field_of], c)
-            dx = today.change(x, slow, ck, None if key is None else k, None if nu is None else even * nu)
+            dx = today.change(x, slow, ck, None if key is None else k, None if nu is None else jax.tree.map(jnp.multiply, even, nu))
             x = self.ops.advance(jax.tree.map(jnp.add, x, dx), p)
             return Pair(x, jax.tree.map(lambda u, v: forget * u + (1.0 - forget) * v, slow, x), eta, nu), None
 
@@ -529,7 +541,7 @@ class Fit:
             n = eq.term_names[k]
             if n not in old:
                 head, p = n.replace("birth", "renew").replace("die", "renew").rsplit(".", 1)
-                if p == "mean":  # it is not in the eddies that are read
+                if p in APART:  # it is not in the eddies that are read
                     take.append(nd)
                     times.append(np.zeros(self.G))
                     continue
@@ -585,9 +597,9 @@ class Fit:
         """The coefficients of all terms ``[K]`` for the terms in ``structure`` (their indices). ``transfer``: the weight of
         the energy that the errors give to every wavenumber next to the errors themselves (an equation that is right in
         the mean square can still move no energy between the scales, and is then unstable: Jakhar et al. 2025). The forms of the
-        births change nothing in the spectrum that is born and the births on the zonal mean are not in it, so nothing here tells them: they get what
+        births change nothing in the spectrum that is born, and the births on the zonal mean and of heat are not in it, so nothing here tells them: they get what
         their operators have ``measured``."""
-        rows, blind = {int(k): i for i, k in enumerate(self.order)}, [k for k in structure if self.eq.form[k] or self.eq.terms[k].rate == "mean"]
+        rows, blind = {int(k): i for i, k in enumerate(self.order)}, [k for k in structure if self.eq.form[k] or self.eq.terms[k].rate in APART]
         det = [rows[k] for k in structure if not self.eq.random[k] and k not in blind]
         ran = [rows[k] for k in structure if self.eq.random[k] and k not in blind]
         m, c, s = self.moments[0], np.zeros(len(self.order)), np.zeros(len(ran))

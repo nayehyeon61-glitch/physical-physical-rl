@@ -307,7 +307,7 @@ def box(a, say):
 # the globe's vocabulary: what a run of a day per term and pair can pay for
 GLOBE = ("grad2", "visc.strain", "visc.fast[s]", "hyper.one", "adv[ff]", "adv[fs]", "adv[sf]", "fric[m]", "fric[e]", "fric[f]", "renew.0", "renew.2", "renew.4", "kick.strain")
 FOLLOW = ("renew.8", "birth.all", "birth.0", "birth.2", "birth.4", "birth.8", "die.2", "die.4", "die.8",
-          "born.memory", "born.thin", "born.loose", "born.lean", "born.hold", "born.pace", "born.even", "own.physics", "own.chaos")  # read from the renewal with the same or the next lower power (``Fit.with_power``)
+          "born.memory", "born.thin", "born.loose", "born.lean", "born.hold", "born.pace", "born.even", "own.physics", "own.chaos", "birth.mean")  # read from the renewal with the same or the next lower power (``Fit.with_power``)
 
 
 def globe(a, say):
@@ -344,7 +344,7 @@ def globe(a, say):
     say("errors of one step read by every term")
     if a.stop_after_fit:
         sys.exit()
-    terms = pick(GLOBE + FOLLOW)
+    terms = pick(GLOBE + FOLLOW + (("birth.heat",) if core.rain is not None else ()))  # the heat of the rain needs its law (scripts/chaos/rain.py)
     eq = Q.WithEquation(core, GlobeOps(core, a.every), terms, a.tau * core.day, a.every)
     eq.ops.births(a.depth, a.balanced, a.kin, a.waves, learnt)
     fit = fit.with_power(eq, np.r_[np.arange(L), np.arange(L), 0], float(L - 1), None if eq.ops.usual is None else np.r_[np.tile(np.asarray(eq.ops.usual[1])[:L], 2), 1.0])

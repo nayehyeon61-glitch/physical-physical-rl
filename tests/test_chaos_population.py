@@ -67,3 +67,16 @@ def test_the_better_twins_find_the_strengths_and_a_good_guide_is_faster():
     assert led[2] < 0.35 < alone[2] and np.abs(np.log(c[on]) - best).max() < 0.3
     misled, c = off(guide=Leads(best + 3.0))  # a guide that leads away is not followed
     assert np.abs(np.log(c[on]) - best).max() < 0.35
+
+
+def test_every_part_of_the_reward_has_a_vote():
+    """Two parts that see one strength each, the one in units a thousand times those of the other: both strengths are found."""
+    best, on, coeffs, rng = np.log([0.5, 2.0]), [0, 1], np.array([0.2, 4.0]), np.random.default_rng(3)
+
+    def run(c, keys, starts):
+        w = (-((np.log(c[..., on]) - best) ** 2) + 0.1 * rng.normal(size=c.shape)) * np.array([1e3, 1.0])
+        return w, w.mean((-1, -2)), w.mean((-1, -2))
+
+    c, record = P.learn(run, coeffs, on, np.arange(50), np.random.default_rng(2), 14, 12, 4)
+    assert np.abs(np.log(c) - best).max() < 0.3
+    assert np.shape(record[0]["sure"]) == (2, 2)

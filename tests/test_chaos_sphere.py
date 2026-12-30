@@ -337,6 +337,56 @@ def test_new_waves_push_the_zonal_mean(earth):
     assert abs((d * own).sum((1, 2, 3)).mean()) < 0.15 * size(d) * size(own)
 
 
+def test_the_hidden_heat_makes_the_air_rise(earth):
+    """birth.heat changes the temperature alone, more where more rain is expected, c days' worth in a day; the given equations make rising air of it, and without
+    the law of the rain it says what is missing."""
+    import copy
+
+    from ncore.chaos import equation as Q
+    from ncore.chaos import rain
+    from ncore.chaos.models.earth import EarthParams, GlobeOps
+    m, att, _ = earth
+    turn = jnp.linspace(0.0, 6.0, len(att.track))
+    context = jnp.stack([jnp.sin(turn), jnp.cos(turn)], -1)
+    terms = [t for t in Q.vocabulary(("z", "T"), second=False, births=True) if t.name in ("T:birth.heat", "z:born.memory")]
+    with pytest.raises(ValueError, match="rain"):
+        Q.WithEquation(m, GlobeOps(m, 4), terms, 5 * m.day, 4)
+    hz, l, lat = m.coords.horizontal, np.asarray(m.l_axis), np.asarray(m.lat)
+    wet = np.ones((64, 1)) * (0.2 + 8.0 * np.exp(-((lat / 0.3) ** 2)))  # mm a day: a belt of rain
+    colour = np.where((l > 0) & (l < l.max()), 1.0, 0.0)
+    colour = colour / np.sqrt((colour**2 * np.minimum(2 * l + 1, hz.modal_shape[0])).sum() / (4 * np.pi))
+    f32 = lambda v: jnp.asarray(v, jnp.float32)  # noqa: E731
+    try:
+        m.rain = rain.Rain(f32(np.stack([wet, 0 * wet, 0 * wet])), f32(np.ones(32)), f32(np.zeros(32)), f32(np.ones(32)), f32(colour), f32(rain.profile(m.sigma, m.dsig)))
+        eq = Q.WithEquation(m, GlobeOps(m, 4), terms, 5 * m.day, 4)
+        eq.ops.births(waves=40.0, learnt=lambda: (att.states, context))
+        assert eq.term_names == ("z:born.memory", "T:birth.heat")
+        p, s0, key = EarthParams()._replace(context=context[4]), jax.tree.map(lambda v: v[4], eq.pairs(att.states, m.day)), jax.random.key(3)
+        still = copy.copy(eq)
+        still.ops = copy.copy(eq.ops)
+        still.ops.advance = still.ops.finish = lambda s, p: s  # an air that does nothing by itself: what is left is the heat that was put in
+        day = lambda e, k, c: e.step(e.wake(k, s0), p, jnp.asarray((1.0, c)), k).x  # noqa: E731
+        near, h = np.abs(lat) < 0.15, np.asarray(rain.profile(m.sigma, m.dsig))
+        put = jax.vmap(lambda k: day(still, k, 1.0))(jax.random.split(key, 200))
+        for q in ("vorticity", "divergence", "log_surface_pressure"):
+            assert float(jnp.abs(getattr(put, q) - getattr(s0.x, q)).max()) == 0.0
+        heat = np.asarray(jax.vmap(hz.to_nodal)(put.temperature_variation - s0.x.temperature_variation), np.float64) / m.K  # K in the day
+        sd = np.sqrt((heat**2).mean((0, 2)))
+        np.testing.assert_allclose(sd[:, near].mean(1), h * rain.K_PER_MM * np.sqrt(8.2**1.6), rtol=0.2)  # what the truncation leaves of it
+        assert sd[3, np.abs(lat) > 1.0].max() < 0.2 * sd[3, near].mean()
+
+        keys = jax.random.split(key, 12)
+        dry, one, two = (jax.vmap(lambda k: day(eq, k, c))(keys) for c in (0.0, 0.5, 1.0))  # noqa: B023
+        a, b = (jax.tree.map(jnp.subtract, v, dry) for v in (one, two))
+        np.testing.assert_allclose(float(jnp.std(b.temperature_variation) / jnp.std(a.temperature_variation)), 2.0, rtol=0.1)
+        w = np.asarray(jax.vmap(lambda u, v: (m.read(u)["w"] - m.read(v)["w"])[3])(two, dry), np.float64)[..., near]  # omega in the middle of the column
+        parts = np.asarray(jax.vmap(hz.to_nodal)(b.divergence), np.float64)[..., near]
+        assert np.corrcoef(parts[:, 1].ravel(), parts[:, 6].ravel())[0, 1] < -0.2  # what parts above converges below
+        assert np.corrcoef(heat[:12, 3][..., near].ravel(), w.ravel())[0, 1] < -0.4  # where it was heated the air rises
+    finally:
+        m.rain = None
+
+
 def test_births_are_put_where_the_living_eddies_are_strong(earth):
     """Along a circle of latitude the energy born at a place grows with the living eddies' energy there, with about the power asked for; its mean
     along the circle stays, and no divergence comes out of it."""
