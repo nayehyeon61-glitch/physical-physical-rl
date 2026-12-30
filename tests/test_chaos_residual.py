@@ -278,8 +278,12 @@ def test_draws_that_remember_have_the_density_of_those_that_do_not(learnt, tmp_p
     then = np.where(kind == 0, 0.6 * first + 0.8 * new, new)
     res.remember(first, then, kind)
     assert np.allclose(np.asarray(res.memory), np.where(kind == 0, 0.6, 0.0), atol=0.04)
+    assert Residual.follow == ""
+    res.drain, res.follow = 0.7, "T31"  # errors know the core that they are the errors of
     res.save(tmp_path / "e.npz")
-    np.testing.assert_allclose(Residual.load(tmp_path / "e.npz").memory, res.memory)
+    again = Residual.load(tmp_path / "e.npz")
+    np.testing.assert_allclose(again.memory, res.memory)
+    assert (again.drain, again.lives, again.follow) == (0.7, 0.0, "T31")
 
     class Model:
         residual, chance, term_names, n_terms, term_scale = res, None, (), 0, np.zeros(0)

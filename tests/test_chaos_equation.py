@@ -165,6 +165,10 @@ def test_what_the_flow_sends_beyond_the_grid_comes_back_as_a_drain(box):
         np.testing.assert_allclose([2 * energy(x, out), 2 * energy(x * K2, out)], [-(sent / k2).sum(), -sent.sum()], rtol=0.02)
     given, left = (np.asarray(eq.step(Q.Pair(x, x), P, law(eq, back_2=c)).x) for c in (0.0, 0.3))  # as a term of the equation: less enstrophy after a step
     assert energy(left * K2, left) < 0.99 * energy(given * K2, given)
+    some = eq.without("back")  # for equations that have none of these terms: the rest is the same, and they are not worked out
+    np.testing.assert_array_equal(np.asarray(some.step(Q.Pair(x, x), P, law(eq, back_2=0.3)).x), given)
+    one, other = (np.asarray(q.step(Q.Pair(x, x), P, law(eq, visc_strain=0.1)).x) for q in (eq, some))
+    np.testing.assert_allclose(one, other, atol=1e-6 * np.abs(one).max())
 
 
 def test_the_judge_is_told_of_the_hidden_eddies_and_makes_good_half_a_step_at_a_time(box):

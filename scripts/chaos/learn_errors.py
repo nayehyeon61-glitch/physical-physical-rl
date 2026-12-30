@@ -113,6 +113,7 @@ def main():
     ap.add_argument("--immortal", action="store_true", help="leave out the deaths")
     ap.add_argument("--drain", type=float, default=0.0, help="above 0: the core without its filter, cut at the grid's last wavenumber, where the waves die at this share of the strain (Sphere.cut)")
     ap.add_argument("--lives", type=float, default=0.0, help="with --drain: how long the waves beyond the grid live on and act back, in units of the strain (Sphere.cut)")
+    ap.add_argument("--follow", default="", metavar="GRID", help="with --drain: the finer grid (T31) on which the waves beyond the core's are followed during a day (Earth.follow)")
     ap.add_argument("--pairs", default="", help="a file for the pairs (X, R, idx): read if it is there, written if not")
     ap.add_argument("--remember", help="errors.npz: learn nothing but the memory of its draws")
     ap.add_argument("--pace", help="errors.npz: learn nothing but the pace of its draws")
@@ -129,16 +130,28 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     say = lambda *v: print(f"{time.time() - t0:6.0f}s", *v, flush=True)  # noqa: E731
     ready = bool(a.pairs) and os.path.exists(a.pairs)
-    core = dict(drain=a.drain, lives=a.lives)
+    core = dict(drain=a.drain, lives=a.lives, follow=a.follow)
     for made in (a.remember, a.pace, a.fade, a.give_back, a.own):  # errors that are learnt already know their core
         core = {k: getattr(Residual.load(made), k) for k in core} if made else core
     task = tasks.make("earth", data=a.data, **core, **(dict(days=400) if ready else {}))  # with the pairs at hand only the model is needed
     m, att = task.model, task.attractor
     K = len(m.sigma)
     kind, eddy = np.where(m.part < K, 0, np.where(m.part < 2 * K, 1, np.where(m.part < 3 * K, 2, 3))), np.tile(m.mode_of, 3 * K + 1) > 0  # vorticity, divergence, temperature, surface pressure
+    stands = next((Residual.load(v).mountains for v in (a.remember, a.pace, a.fade, a.give_back, a.own) if v), None)
+    if stands is not None:  # they are the errors of a core over other mountains
+        if not ready:
+            ap.error("these errors belong to a core over a finer grid's mountains: its own --pairs are needed")
+        m.over(stands)
     if a.remember or a.pace or a.fade:
-        res, i = Residual.load(a.remember or a.pace or a.fade), np.arange(a.first, int(a.share * att.track.shape[0]) - 3, a.every)
-        of = [(*pairs(m, att, task.p_model, j), np.asarray(att.context)[j]) for j in ((i, i + 1) if a.remember else (i,))]
+        res = Residual.load(a.remember or a.pace or a.fade)
+        if ready:  # of the pairs that are there those of successive days
+            f = np.load(a.pairs)
+            X, R, context, row = f["X"], f["R"], f["context"], {int(v): j for j, v in enumerate(f["idx"])}
+            i = np.array([v for v in row if a.first <= v < int(a.share * int(f["days"])) - 3 and (v + 1 in row or not a.remember)])
+            of = [tuple(v[[row[int(j) + s] for j in i]] for v in (X, R, context)) for s in ((0, 1) if a.remember else (0,))]
+        else:
+            i = np.arange(a.first, int(a.share * att.track.shape[0]) - 3, a.every)
+            of = [(*pairs(m, att, task.p_model, j), np.asarray(att.context)[j]) for j in ((i, i + 1) if a.remember else (i,))]
         report = dict(pairs=len(i))
         if a.remember:
             report.update(res.remember(*(res.by_chance(*q, m) for q in of), 2 * kind + eddy))
@@ -191,7 +204,8 @@ def main():
         f = np.load(a.pairs)
         idx, X, R, context, n = f["idx"], f["X"], f["R"], f["context"], int(f["days"])
         cut = int(a.share * n)
-        assert all(abs((float(f[k]) if k in f.files else 0.0) - v) < 1e-6 for k, v in core.items()), "these pairs are of another core"
+        of = {k: f[k].item() if k in f.files else type(v)() for k, v in core.items()}
+        assert of["follow"] == core["follow"] and all(abs(of[k] - core[k]) < 1e-6 for k in ("drain", "lives")), f"these pairs are of another core: {of}"
         if "mountains" in f.files:  # what a finer grid knows more (scripts/chaos/finer.py): the core stood on its mountains
             m.over(f["mountains"])
     else:
@@ -213,7 +227,7 @@ def main():
     learn, unseen = slice(0, m_learn), slice(m_learn, None)
     say(m_learn, "pairs to learn from,", len(idx) - m_learn, "of the unseen years")
     res, wide, report = Residual(m, TRACK_BANDS), None, {}
-    res.drain, res.lives, res.mountains = core["drain"], core["lives"], m.oro if ready and "mountains" in f.files else None
+    res.drain, res.lives, res.follow, res.mountains = core["drain"], core["lives"], core["follow"], m.oro if ready and "mountains" in f.files else None
     if a.wide is not None:
         near, last = Wide(m.zonal, m.weight), int(m_learn * (1.0 - a.hold))
         told, report["neighbours"] = near.fit(m, X[learn], R[learn], context[learn], np.arange(last), np.arange(last, m_learn), jax.random.key(1), log=say, steps=a.wide, lr=a.rate,

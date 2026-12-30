@@ -223,7 +223,13 @@ def search(score_fn, n_terms: int, key, rounds: int = 8, children: int = 32, par
     archive = {}
     for i in range(0, len(first), children):
         some = first[i:i + children]
-        archive.update({s: v for s, v in evaluate(some + [()] * (children - len(some)), k).items() if s in first})
+        for _ in range(20 * children):  # what the first batch leaves empty goes to random edits of them
+            if len(some) == children:
+                break
+            c = _random_edit(rng, first[int(rng.integers(len(first)))], n_terms, max_len)
+            if c not in first and c not in some:
+                some.append(c)
+        archive.update({s: v for s, v in evaluate(some + [()] * (children - len(some)), k).items() if s in some})
     if again is not None:
         archive.update(again(archive))
     history = []

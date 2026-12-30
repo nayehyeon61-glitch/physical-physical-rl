@@ -63,6 +63,9 @@ def main():
     ap.add_argument("--kin", action="store_true")
     ap.add_argument("--waves", type=float)
     ap.add_argument("--grow", type=float, help="random stresses grow as this power of the flow's own (WithEquation.settled)")
+    ap.add_argument("--unseen", metavar="FILE", help="for a law with z:beyond.kept: the waves beyond the grid on days of the attractor (scripts/chaos/finer.py hidden)")
+    ap.add_argument("--beyond", metavar="GRID", default="T31", help="the grid of the term z:beyond")
+    ap.add_argument("--kept", type=float, default=0.77, help="with --unseen: the flow matching model keeps this share of the waves at the edge of the grid from day to day (Earth.renew)")
     ap.add_argument("--starts", type=int, default=6)
     ap.add_argument("--days", type=int, default=90)
     ap.add_argument("--skip", type=int, default=30)
@@ -90,6 +93,8 @@ def main():
     for given in a.given:
         core = copy.copy(gen)
         core.residual, core.given, core.physics = None, gen.residual, given == "physics"
+        if a.unseen:
+            core.hold(a.unseen)
         terms = tuple(v for v in Q.vocabulary(("z", "T"), second=False, births=True) if v.name in law) or Q.vocabulary(("z",), second=False)[:1]
         eq = Q.WithEquation(core, GlobeOps(core, a.every), terms, a.tau * core.day, a.every)
         eq.ops.births(a.depth, a.balanced, a.kin, a.waves, lambda: (jax.tree.map(lambda v: v[: starts[0] - 2], att.states), att.context[: starts[0] - 2]))
@@ -99,9 +104,14 @@ def main():
         if "given" in a.what:
             models[P] = (eq, np.zeros(len(terms), np.float32))
         if "law" in a.what and law:
-            models[P + " + eps(t) C"] = (eq, np.array([law[v.name] for v in terms], np.float32))
+            c = np.array([law[v.name] for v in terms], np.float32)
+            models[P + " + eps(t) C"] = (eq.following(a.beyond) if law.get("z:beyond", 0.0) > 0.0 else eq, c)
     if "flow" in a.what:
-        models["flow matching model"] = (Generator(gen), np.zeros(gen.n_terms, np.float32))
+        hidden = bool(a.unseen and gen.residual.follow)  # its errors were learnt from days that began with their own waves beyond the grid
+        if hidden:
+            gen.hold(a.unseen)
+            gen.follow(gen.residual.follow, gen.residual.drain)
+        models["flow matching model"] = (Generator(gen, a.kept if hidden else None), np.zeros(gen.n_terms, np.float32))
 
     env, flat = CorrectionEnv(gen, p), jax.jit(jax.vmap(gen.flat))
     own = np.stack([np.asarray(flat(jax.tree.map(lambda v: v[i + 1:i + T + 1], att.states))) for i in starts])  # noqa: B023
@@ -113,7 +123,7 @@ def main():
     pairs = None
     for name, (model, c) in models.items():
         paired = isinstance(model, Q.WithEquation)
-        if paired and pairs is None:
+        if paired and pairs is None:  # the same for all of them
             pairs = model.pairs(att.states, gen.day)
 
         def one(s, i, k):

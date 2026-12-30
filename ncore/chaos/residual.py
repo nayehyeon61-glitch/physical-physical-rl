@@ -117,7 +117,7 @@ class Residual:
     spared = None  # [D] the share of the forecast's waves that the foretold part takes away: deaths too (``find_deaths``)
     fades = None  # [D] the share that the given equations leave of the forecast's waves, the deaths aside (``let_fade``)
     borrowed = None  # [D] the share of a wave that the foretold part keeps alive in the place of the errors' memory (``give_back``)
-    drain, lives = 0.0, 0.0  # above 0: they are the errors of a core without its filter (``Sphere.cut``)
+    drain, lives, follow = 0.0, 0.0, ""  # above 0: they are the errors of a core without its filter (``Sphere.cut``); a grid's name: with the waves beyond it followed there (``Earth.follow``)
     mountains = None  # they are the errors of a core over these mountains (``Earth.over``); None: over its own
     own = None  # by how much the physics of the members of an ensemble depart from the one foretold here (``ncore.chaos.wide.Versions``)
     lays = False  # the Gaussian that a draw of the columns' flow starts from is laid out by the flow of the forecast first (``begun``)
@@ -520,7 +520,7 @@ class Residual:
     ARRAYS = ("season", "clim", "to_z", "mean", "draws", "read", "rough", "relative")
 
     def save(self, path):
-        d = dict(wavenumber=self.wavenumber, part=self.part, weight=self.weight, scale=self.scale, drain=self.drain, lives=self.lives, **{k: np.asarray(getattr(self, k), np.float32) for k in self.ARRAYS})
+        d = dict(wavenumber=self.wavenumber, part=self.part, weight=self.weight, scale=self.scale, drain=self.drain, lives=self.lives, follow=self.follow, **{k: np.asarray(getattr(self, k), np.float32) for k in self.ARRAYS})
         nets = {}
         if self.keep is not None:
             d.update(keep=np.asarray(self.keep), less=np.asarray(self.less))
@@ -541,7 +541,7 @@ class Residual:
         f, new = np.load(path), cls.__new__(cls)
         new.wavenumber, new.part, new.weight, new.scale = f["wavenumber"], f["part"], f["weight"], f["scale"]
         new.n_scales, new.flow, new.local, new.drain = int(new.scale.max()) + 1, None, None, float(f["drain"]) if "drain" in f.files else 0.0
-        new.lives = float(f["lives"]) if "lives" in f.files else 0.0
+        new.lives, new.follow = float(f["lives"]) if "lives" in f.files else 0.0, str(f["follow"]) if "follow" in f.files else ""
         for k in cls.ARRAYS + tuple(k for k in ("keep", "less", "memory", "paces", "spared", "fades", "borrowed", "mountains") if k in f.files):
             setattr(new, k, jnp.asarray(f[k]))
         if "wide_zonal" in f.files:

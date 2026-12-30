@@ -51,28 +51,39 @@ def _params(p, att, i):
 class Generator:
     """The flow matching model as it is run: on states, or on the pairs of an equation, whose slow part it carries along. If the errors that it draws
     have a memory (``Residual.memory``), the Gaussian that a draw starts from goes on from step to step with the state (``Pair.born``). It begins with a draw,
-    or with what the last step before the start has brought, if that is known (``Pair.last``)."""
+    or with what the last step before the start has brought, if that is known (``Pair.last``).
+
+    ``keep``: for errors that were learnt from days which began with their own waves beyond the grid (``Earth.follow`` and ``Earth.hold``). Every run then has such waves and keeps them in this
+    measure from step to step, as an equation with beyond.kept does (``Earth.renew``)."""
     stochastic = True
 
-    def __init__(self, model):
-        self.m, self.needs_prev, self.day = model, getattr(model, "needs_prev", False), getattr(model, "day", None)
+    def __init__(self, model, keep=None):
+        self.m, self.needs_prev, self.day, self.keep = model, getattr(model, "needs_prev", False), getattr(model, "day", None), keep
         self.term_names, self.n_terms, self.term_scale = model.term_names, model.n_terms, model.term_scale
         self.goes_on = getattr(getattr(model, "residual", None), "memory", None) is not None
 
     def wake(self, key, s):
         """The state with what its draws remember of the day before."""
         s = s if isinstance(s, Pair) else Pair(s, None)
+        s = s._replace(hidden=None if self.keep is None else (jnp.asarray(True), self.m.nothing()))
         if not self.goes_on:
             return s._replace(born=None)
         return s._replace(born=self.m.residual._gauss(key) if s.last is None else self.m.residual.begin(s.last))
 
     def step(self, s, p, a=None, key=None):
         s = s if isinstance(s, Pair) else Pair(s, None)
+        if self.keep is not None:
+            (new, h), k = s.hidden, jax.random.fold_in(jax.random.key(1) if key is None else key, 10**7 + 3)
+            h = jax.tree.map(lambda u, v: jnp.where(new, u, v), self.m.first(k, p), self.m.renew(jax.random.fold_in(k, 1), h, self.keep, p))
         if key is None or not self.goes_on:
-            return s._replace(x=self.m.step(s.x, p, a, key))
-        day = copy.copy(self.m)
-        day.chance = self.m.residual.go_on(s.born, jax.random.fold_in(key, 10**7 + 1))
-        return s._replace(x=day.step(s.x, p, a, key), born=day.chance)
+            day, born = self.m, s.born
+        else:
+            day = copy.copy(self.m)
+            day.chance = born = self.m.residual.go_on(s.born, jax.random.fold_in(key, 10**7 + 1))
+        if self.keep is None:
+            return s._replace(x=day.step(s.x, p, a, key), born=born)
+        x, h = day.step_with(s.x, h, p, a, key)
+        return s._replace(x=x, born=born, hidden=(jnp.asarray(False), h))
 
     def blocks(self, s, p, a=None, prev=None):
         return self.m.blocks(s.x, p, None, prev.x if isinstance(prev, Pair) else prev) if self.needs_prev else self.m.blocks(s.x, p, None)

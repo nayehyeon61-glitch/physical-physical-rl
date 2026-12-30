@@ -57,6 +57,7 @@ class _Forcing(time_integration.ExplicitODE):
 class Sphere:
     TERMS = TERMS
     drain, lives = 0.0, 0.0  # above 0: the core without its filter (``cut``)
+    beyond = None  # the core on a finer grid on which the waves that this grid cannot hold are followed during a step (``Earth.follow``)
     remat = False  # True: a gradient through a step computes its short steps again instead of keeping them
 
     def __init__(self, grid: str = "T21", layers: int = 8, dt_minutes: float = 30.0, step_hours: float = 24.0, sigma_b: float = 0.7):
@@ -111,15 +112,29 @@ class Sphere:
 
     def see(self, beyond: str = "T31"):
         """Makes ready the finer grid on which :meth:`reply` reads what the equations make beyond their own."""
-        m, l = (np.asarray(v) for v in self.coords.horizontal.modal_axes)
-        c = coordinate_systems.CoordinateSystem(getattr(spherical_harmonic.Grid, beyond)(), self.coords.vertical)
-        m2, l2, (M, L), top = *(np.asarray(v) for v in c.horizontal.modal_axes), self.coords.horizontal.modal_shape, int(l[-1]) - 1
-        kept = jnp.asarray((np.abs(m)[:, None] <= top) & (l[None] <= top), jnp.float32)
-        self._raise = lambda v: jnp.zeros(v.shape[:-2] + c.horizontal.modal_shape, v.dtype).at[..., :M, :L].set(v * kept)
-        self._lower = lambda v: v[..., :M, :L] * kept
+        c, top = self._between(beyond), int(np.asarray(self.coords.horizontal.modal_axes[1])[-1]) - 1
+        m2, l2 = (np.asarray(v) for v in c.horizontal.modal_axes)
         hidden = ~((np.abs(m2)[:, None] <= top) & (l2[None] <= top)) & (l2[None] < l2[-1])
         self._share = lambda power: jnp.asarray(np.where(hidden, (top / np.maximum(l2[None], 1.0)) ** power, 0.0), jnp.float32)
-        self._finer = primitive_equations.PrimitiveEquations(self.ref, self._raise(self.primitive.orography), c, self.specs)
+        with jax.ensure_compile_time_eval():  # a term may ask for it first while a step is being compiled, and it must outlive that
+            self._finer = primitive_equations.PrimitiveEquations(self.ref, self._raise(self.primitive.orography), c, self.specs)
+
+    def _between(self, beyond: str):
+        """The finer grid, and how the waves of this one stand in its numbers and are taken out of them."""
+        m, l = (np.asarray(v) for v in self.coords.horizontal.modal_axes)
+        c, (M, L), top = coordinate_systems.CoordinateSystem(getattr(spherical_harmonic.Grid, beyond)(), self.coords.vertical), self.coords.horizontal.modal_shape, int(l[-1]) - 1
+        kept = np.asarray((np.abs(m)[:, None] <= top) & (l[None] <= top), np.float32)
+        self._raise = lambda v: jnp.zeros(v.shape[:-2] + c.horizontal.modal_shape, v.dtype).at[..., :M, :L].set(v * kept)
+        self._lower = lambda v: v[..., :M, :L] * kept
+        return c
+
+    def lift(self, x):
+        """The state as :meth:`march` takes it: itself, or on the finer grid with nothing beyond its own waves."""
+        return x if self.beyond is None else jax.tree.map(self._raise, x)
+
+    def resolved(self, X):
+        """The waves of this grid in a state that :meth:`march` has made."""
+        return X if self.beyond is None else jax.tree.map(self._lower, X)
 
     def reply(self, x, past=None):
         """The tendency by the waves beyond the grid that live on (:meth:`cut`). ``past``: ``[(lives, power)]`` in place of the core's own life of them, lives (n_c / n)^power / S(t)."""
@@ -159,7 +174,9 @@ class Sphere:
         return time_integration.compose_equations([self.primitive, _Forcing(self, p, a)])
 
     def march(self, x, p: SphereParams, a, n: int, every: int = 4):
-        """``n`` short steps; the reply of the waves beyond the grid is read anew every ``every`` of them."""
+        """``n`` short steps; the reply of the waves beyond the grid is read anew every ``every`` of them. With a core ``beyond`` the state is one of :meth:`lift` and stays one."""
+        if self.beyond is not None:
+            return self.beyond.march(x, p, a, n * round(self.dt / self.beyond.dt), every)
         f = time_integration.step_with_filters(time_integration.imex_rk_sil3(self._equation(p, a), self.dt), self.filters)
 
         def some(u, _):
@@ -171,7 +188,7 @@ class Sphere:
         return jax.lax.scan(some, x, None, length=n // every if self.lives else 1)[0]
 
     def step(self, x, p: SphereParams, a=None):
-        return self.march(x, p, a, self.substeps)
+        return self.resolved(self.march(self.lift(x), p, a, self.substeps))
 
     # ---- states
     def rest(self, key, p):

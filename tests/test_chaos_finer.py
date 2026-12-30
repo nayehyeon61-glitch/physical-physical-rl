@@ -9,6 +9,7 @@ jax = pytest.importorskip("jax")
 pytest.importorskip("dinosaur")
 import jax.numpy as jnp  # noqa: E402
 
+from ncore.chaos import generate  # noqa: E402
 from ncore.chaos.finer import Finer, in_place  # noqa: E402
 from ncore.chaos.models.earth import Earth, EarthParams, GlobeOps, bank  # noqa: E402
 
@@ -90,3 +91,140 @@ def test_the_memory_of_the_box_is_a_term_of_the_globe():
     assert np.abs(np.asarray(d.vorticity)).max() > 0.0 and "beyond k_c" in terms[0].text
     s = eq.step(Q.Pair(x, x), EarthParams(), c)
     assert all(bool(jnp.isfinite(v).all()) for v in jax.tree.leaves(s.x))
+
+
+def test_the_waves_beyond_the_grid_can_be_followed():
+    """``Earth.follow``: a step is what the finer grid makes of the waves of this one alone; what comes first of it is the memory of stage 1, F'(X) P_>F(X) t^2 / 2; and a run of the
+    equation keeps the hidden waves from short step to short step, though its terms do not see them."""
+    from ncore.chaos import equation as Q
+    n, p = 32, EarthParams()
+    lon, lat = 2.0 * np.pi * np.arange(2 * n) / (2 * n), rows(n)
+    mountain = 9.80665 * 1500.0 * np.exp(-((lon[:, None] - 1.6) ** 2 + (lat[None] - 0.7) ** 2) / 0.1)
+    plain, m = (Earth(LEVEL, lat, mountain, layers=3, step_hours=3.0, dt_minutes=5.0) for _ in range(2))
+    for q in (plain, m):
+        q.cut(1e-6)
+    x = m.from_data({k: jnp.asarray(v) for k, v in weather(0.0, n).items()})
+    assert m.lift(x) is x and m.resolved(x) is x  # nothing is followed yet
+    m.follow("T31", drain=1e-6, dt_minutes=5.0)
+    x = m.resolved(m.lift(x))
+    M, L = m.coords.horizontal.modal_shape
+    np.testing.assert_allclose(m.beyond.oro[:M, :L - 1], m.oro[:, :-1], rtol=1e-6)
+    m.over(0.5 * m.oro), plain.over(m.oro)  # other mountains go under both grids
+    np.testing.assert_allclose(m.beyond.oro[:M, :L - 1], m.oro[:, :-1], rtol=1e-6)
+    y, big = m.step(x, p), m.beyond.step(m.lift(x), p)
+    for k in ("vorticity", "divergence", "temperature_variation", "log_surface_pressure"):
+        np.testing.assert_array_equal(np.asarray(getattr(y, k))[..., :-1], np.asarray(getattr(big, k))[..., :M, :L - 1])
+    assert np.abs(np.asarray(big.vorticity)[..., L - 1:]).max() > 0.0 == np.abs(np.asarray(m.lift(x).vorticity)[..., L - 1:]).max()
+    gain = [np.asarray(m.resolved(m.march(m.lift(x), p, None, k)).vorticity - plain.march(x, p, None, k).vorticity) for k in (1, 2)]
+    strain = float(jnp.sqrt((x.vorticity**2).sum((-1, -2)).mean() / (4.0 * np.pi)))
+    first = m.dt * np.asarray(plain_reply(plain, x, 0.5 * m.dt * strain))
+    assert np.corrcoef(gain[0].ravel(), first.ravel())[0, 1] > 0.99 and np.linalg.norm(gain[0]) == pytest.approx(np.linalg.norm(first), rel=0.05)
+    assert np.linalg.norm(gain[1]) == pytest.approx(4.0 * np.linalg.norm(gain[0]), rel=0.1)
+    eq = Q.WithEquation(m, GlobeOps(m, 2), [t for t in Q.vocabulary(("z", "T"), second=False, births=True) if t.name == "z:die.8"], 5 * m.day, 2)
+    run = lambda c: np.asarray(jax.jit(lambda u: eq.step(Q.Pair(u, u), p, jnp.asarray([c])).x.vorticity)(x))  # noqa: E731
+    np.testing.assert_allclose(run(0.0), np.asarray(y.vorticity), atol=2e-6 * np.abs(np.asarray(y.vorticity)).max())
+    assert (run(5.0) ** 2)[..., 15:].sum() < (run(0.0) ** 2)[..., 15:].sum()
+
+
+def test_the_followed_waves_are_a_term_with_an_equation_of_its_own():
+    """z:beyond is there or not; an equation with it runs on the core that follows the waves beyond its grid, and the errors of a step read it as that core's step less the bare one's."""
+    from ncore.chaos import equation as Q
+    n, p = 32, EarthParams()
+    m = Earth(LEVEL, rows(n), np.zeros((2 * n, n)), layers=3, step_hours=3.0)
+    m.cut(1e-6)
+    eq = Q.WithEquation(m, GlobeOps(m, 3), [t for t in Q.vocabulary(("z", "T"), second=False, births=True) if t.name in ("z:die.8", "z:beyond")], 5 * m.day, 3)
+    i = eq.beyond
+    assert eq.term_names[i] == "z:beyond" and "beyond k_c" in eq.terms[i].text
+    assert eq.legal(np.array([[0.4, 0.4], [0.0, 0.0]]))[:, i].tolist() == [1.0, 0.0] and eq.legal(np.array([0.4, 0.4]))[1 - i] == 0.4
+    far = eq.following("T31")
+    assert m.beyond is None and far.model.beyond is not None and far.ops.m is far.model
+    days = [m.from_data({k: jnp.asarray(v) for k, v in weather(d, n).items()}) for d in range(8)]
+    x = jax.tree.map(lambda *v: jnp.stack(v), *days)
+    s = Q.Pair(x, x)
+    after = jax.jit(jax.vmap(lambda q: far.step(q, p, jnp.zeros(2)).x))(s)
+    fit = Q.Fit(eq, s, after, p, jax.random.key(0), eps=0.02, batch=4, beyond="T31")
+    c = fit.strengths([i])
+    assert c[i] == pytest.approx(1.0, abs=2e-3) and np.asarray(fit.taken(c, [(1, 21)])).ravel()[0] > 0.999  # that core is the truth here, so nothing is left
+
+
+def test_a_run_begins_with_waves_beyond_the_grid_and_keeps_them(tmp_path):
+    """beyond.kept: two steps of the equation are two steps of the finer grid from the waves that are seen and those that were drawn; without the term they are not there, and forgotten in between."""
+    from ncore.chaos import equation as Q
+    n, p = 32, EarthParams(context=jnp.array([0.0, 1.0]))
+    m = Earth(LEVEL, rows(n), np.zeros((2 * n, n)), layers=3, step_hours=3.0)
+    m.cut(1e-6)
+    x = m.from_data({k: jnp.asarray(v) for k, v in weather(0.0, n).items()})
+    m._between("T31")
+    size, rng = float(jnp.abs(x.vorticity).max()), np.random.default_rng(0)
+    outside = np.asarray(m._raise(jnp.ones_like(x.vorticity[:1]))) == 0.0
+    outside[..., -1], outside[:, np.arange(outside.shape[1]) < 1] = False, False  # the last wavenumber stays empty
+    l = np.arange(outside.shape[-1])
+    waves = lambda v: np.where(outside & (l >= 24), 0.3 * size * rng.normal(size=(2,) + v.shape[:-2] + outside.shape[-2:]), 0.0).astype(np.float32)  # noqa: E731
+    h = {k: waves(getattr(x, k)) * (1.0 if k == "vorticity" else 0.0) for k in ("vorticity", "divergence", "temperature_variation", "log_surface_pressure")}
+    h = {k: v * _real(m, "T31") for k, v in h.items()}
+    hill = (np.where(l == 25, 1e-4, 0.0) + np.where(l == 3, 1.0, 0.0)) * _real(m, "T31")  # of these only what is beyond the grid is taken
+    np.savez(tmp_path / "unseen.npz", grid="T31", mountains=hill, context=np.array([[0.0, 1.0], [0.0, -1.0]]), **h)
+    m.hold(tmp_path / "unseen.npz")
+    m.near = 1  # that of the same time of the year
+    eq = Q.WithEquation(m, GlobeOps(m, 3), [t for t in Q.vocabulary(("z", "T"), second=False, births=True) if t.name in ("z:beyond", "z:beyond.kept")], 5 * m.day, 3)
+    assert eq.term_names == ("z:beyond", "z:beyond.kept") and eq.beyond == 0 and eq.kept == 1 and eq.form.tolist() == [False, True]
+    assert eq.legal(np.array([[0.3, 1.7]])).tolist() == [[1.0, 1.0]]
+    assert eq.wake(jax.random.key(0), Q.Pair(x, x)).hidden is None  # the grid alone has no place for them
+    far = eq.following("T31")
+    np.testing.assert_allclose(np.asarray(far.model.beyond.oro), np.where(l == 25, hill, 0.0), atol=1e-12)
+    start, run = far.wake(jax.random.key(0), Q.Pair(x, x)), jax.jit(far.step)
+    one = run(start, p, jnp.array([1.0, 1.0]), jax.random.key(1))
+    two = run(one, p, jnp.array([1.0, 1.0]), jax.random.key(2))
+    whole = jax.jit(lambda u: far.model.march(u, p, None, far.model.substeps))
+    X = jax.tree.map(jnp.add, far.model.lift(x), type(x)(**{k: jnp.asarray(v[0]) for k, v in h.items()}))
+    Y = whole(X)
+    Z = whole(Y)
+    of = lambda v: np.asarray(m.flat(v)) * np.asarray(m.weight)  # noqa: E731
+    step = np.abs(of(far.model.resolved(Z)) - of(x)).max()
+    np.testing.assert_allclose(of(one.x), of(far.model.resolved(Y)), atol=2e-4 * step)
+    np.testing.assert_allclose(of(two.x), of(far.model.resolved(Z)), atol=2e-4 * step)
+    g = generate.Generator(far.model, 1.0)  # the flow matching model does it in the same way (here one that knows no errors)
+    first = jax.jit(g.step)(g.wake(jax.random.key(0), x), p, None, jax.random.key(1))
+    np.testing.assert_allclose(of(first.x), of(one.x), atol=2e-4 * step)
+    np.testing.assert_allclose(of(jax.jit(g.step)(first, p, None, jax.random.key(2)).x), of(two.x), atol=2e-4 * step)
+    without = run(start, p, jnp.array([1.0, 0.0]), jax.random.key(1))
+    np.testing.assert_allclose(of(without.x), of(far.model.step(x, p)), atol=2e-4 * step)
+    # with beyond.kept below 1 a part of them dies and others of the attractor are born in its place, the mean and the energy stay
+    (a, b), mean = (jax.tree.map(lambda v: v[i], m.unseen["h"]) for i in (0, 1)), m.unseen["mean"]
+    of_v = lambda s: np.asarray(s.vorticity)  # noqa: E731
+    np.testing.assert_allclose(of_v(m.renew(jax.random.key(3), b, 1.0, p)), of_v(b), atol=1e-6 * size)
+    keep = 0.8 ** ((l / 21.0) ** 2.9)  # the smaller a wave, the sooner it is renewed
+    np.testing.assert_allclose(of_v(m.renew(jax.random.key(3), b, 0.8, p)) - of_v(mean), keep * (of_v(b) - of_v(mean)) + np.sqrt(1.0 - keep**2) * (of_v(a) - of_v(mean)), atol=1e-6 * size)
+    # a run begins with its own hidden waves where they are known
+    np.savez(tmp_path / "begun.npz", grid="T31", mountains=hill, context=np.array([[0.0, 1.0]]), **{k: v[1:] for k, v in h.items()})
+    m.hold(tmp_path / "unseen.npz", tmp_path / "begun.npz")
+    np.testing.assert_array_equal(of_v(m.first(jax.random.key(0), p)), h["vorticity"][1])
+    np.testing.assert_array_equal(of_v(m.draw(jax.random.key(0), p)), h["vorticity"][0])
+    m.unseen = None
+    m.follow("T31")
+    assert not np.asarray(m.beyond.oro).any()
+    assert np.abs(of(without.x) - of(one.x)).max() > 2e-3 * step
+
+
+def test_a_term_can_ask_for_the_finer_grid_while_a_step_is_compiled():
+    """The memory term makes its grid ready when it is first read, which is inside of a compilation: the next one must find it whole."""
+    n = 32
+    m = Earth(LEVEL, rows(n), np.zeros((2 * n, n)), layers=3, step_hours=3.0)
+    x, ops, ran = m.from_data({k: jnp.asarray(v) for k, v in weather(0.0, n).items()}), GlobeOps(m, 2), []
+    for h in (1.0, 2.0):
+        ran.append(np.asarray(jax.jit(lambda u: ops.back(u, [(0.3, 2.0)], h).vorticity)(x)))  # noqa: B023
+    assert np.abs(ran[0]).max() > 0.0
+    np.testing.assert_allclose(ran[1], 2.0 * ran[0], rtol=1e-4, atol=1e-6 * np.abs(ran[1]).max())
+
+
+def _real(m, grid):
+    """1 where a wave of the finer grid can be, 0 where its numbers mean nothing (a zonal wavenumber above the total one)."""
+    c = m._between(grid).horizontal
+    k, l = c.modal_axes
+    return ((np.abs(k)[:, None] <= l[None]) & np.asarray(c.mask)).astype(np.float32)
+
+
+def plain_reply(m, x, lives):
+    """What the waves beyond the grid do to the vorticity, all of them alive for ``lives`` / S(t)."""
+    m.see("T31")
+    return m.reply(x, [(lives, 0.0)]).vorticity

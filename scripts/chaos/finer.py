@@ -22,7 +22,7 @@ import numpy as np
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
 from ncore.chaos.era5 import Store  # noqa: E402
-from ncore.chaos.finer import Finer  # noqa: E402
+from ncore.chaos.finer import Finer, parted  # noqa: E402
 
 FINE = "https://storage.googleapis.com/weatherbench2/datasets/era5/1959-2022-6h-128x64_equiangular_conservative.zarr"
 FIELDS = {"u": "u_component_of_wind", "v": "v_component_of_wind", "T": "temperature", "ps": "surface_pressure"}
@@ -85,12 +85,85 @@ def run(a, say):
             say(f"{len(out)} {a.what}, {i + 1} of {len(blocks)} blocks; finite: {all(np.isfinite(o['after' if a.what == 'days' else 'path']).all() for o in out[-100:])}")
 
 
+def hidden(a, say):
+    """What days of ERA5 hold on the waves that the coarse grid cannot hold and ``--grid`` can. A forecast from the coarse grid's waves alone does not know them; it can begin with those of another day."""
+    era = Blocks(a.url, a.cache)
+    two = twin(era)
+    low, first, out = two.low, dt.date.fromisoformat(a.first).toordinal(), []
+    c = low._between(a.grid).horizontal
+    (A, B), high = c.modal_shape, two.high.coords.horizontal.modal_shape
+    if A > high[0] or B > high[1]:
+        raise ValueError("the finer grid holds less than that")
+    kept = jnp.asarray((np.abs(np.asarray(c.modal_axes[0]))[:, None] <= B - 2) & (np.arange(B)[None] <= B - 2), jnp.float32)
+    f = jax.jit(lambda x: jax.tree.map(lambda v: v[..., :A, :B] * kept - low._raise(low._lower(v)), x))
+    blocks = era.between(a.first, a.last)[a.begin::a.stride]
+    for day, g in era.each(blocks):
+        for d in range(0, era.days, a.apart):
+            out.append((day + d, jax.tree.map(np.asarray, f(two.begin({k: jnp.asarray(v[d]) for k, v in g.items()})))))
+        if len(out) % 20 < era.days // a.apart:
+            say(f"{len(out)} days")
+    days = np.array([d for d, _ in out])
+    year = 2.0 * np.pi * np.array([dt.date.fromordinal(int(d)).timetuple().tm_yday for d in days]) / 365.0
+    np.savez(a.out, grid=a.grid, mountains=np.asarray(two.high.oro)[..., :A, :B] * np.asarray(kept), day=days, context=np.stack([np.sin(year), np.cos(year)], -1).astype(np.float32),
+             **{k: np.stack([getattr(h, k) for _, h in out]) for k in ("vorticity", "divergence", "temperature_variation", "log_surface_pressure")})
+    say(f"the waves of {len(days)} days from {dt.date.fromordinal(int(days.min()))} to {dt.date.fromordinal(int(days.max()))} that {a.grid} holds and the coarse grid does not (bank row 0 is {a.bank}, day {first})")
+
+
+def states(a, say):
+    """Days of ERA5 with the waves that the coarse grid cannot hold: the numbers of the core on ``--grid`` that ``Earth.follow`` runs, block by block into the directory ``--out``."""
+    out = pathlib.Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    era = Blocks(a.url, a.cache)
+    low = twin(era)
+    two, low = low, low.low
+    low.follow(a.grid, a.drain)
+    fine = low.beyond
+    A, B = fine.coords.horizontal.modal_shape
+    f = jax.jit(lambda x: fine.flat(jax.tree.map(lambda v: v[..., :A, :B], x)))
+    todo = [c for c in era.between(a.first, a.last)[a.begin::a.stride] if not (out / f"block{c:05d}.npz").exists()]
+    say(f"{len(todo)} blocks of {era.days} days")
+    for i, (day, g) in enumerate(era.each(todo)):
+        x = np.stack([np.asarray(f(two.begin({k: jnp.asarray(v[d]) for k, v in g.items()}))) for d in range(era.days)])
+        part = out / f"part{todo[i]:05d}.npz"
+        np.savez(part, day=day + np.arange(era.days), x=x)
+        part.rename(out / f"block{todo[i]:05d}.npz")
+        if i % 20 == 19 or i + 1 == len(todo):
+            say(f"{i + 1} of {len(todo)} blocks; finite: {bool(np.isfinite(x).all())}")
+
+
+def analysed(a, say):
+    """ERA5 itself in the form of ``join``: from the blocks of ``states`` the days on the coarse grid, over the finer model's mountains, with the days that came after them; from ``--from`` on every
+    block is a path as well, and what its first day holds beyond the grid is kept in ``--unseen``, from which every run then begins with the waves that were there (Earth.hold)."""
+    low = twin(Blocks(a.url, a.cache)).low
+    low.hold(a.parts[1])  # the mountains of the hidden scales
+    low.follow(a.grid, a.drain)
+    first, learn = dt.date.fromisoformat(a.bank).toordinal(), dt.date.fromisoformat(a.first).toordinal()
+    rows, now, after, starts, paths, hidden, begun = [], [], [], [], [], [], []
+    cut = jax.jit(lambda x: parted(low, x))
+    for f in sorted(pathlib.Path(a.parts[0]).glob("block*.npz")):
+        day = np.load(f)["day"]
+        if day[0] < first + 2 or day[-1] > first + a.bank_days - 3:
+            continue
+        x, h = cut(jnp.asarray(np.load(f)["x"]))
+        x = np.asarray(x)
+        rows.append(day[:-1] - first), now.append(x[:-1]), after.append(x[1:])
+        if day[0] >= learn:
+            starts.append(day[0] - first), paths.append(x[: a.horizon + 1]), begun.append(day[0]), hidden.append(jax.tree.map(lambda v: np.asarray(v[0]), h))
+    np.savez(a.out, rows=np.concatenate(rows), now=np.concatenate(now), after=np.concatenate(after), starts=np.array(starts), paths=np.stack(paths), mountains=np.asarray(low.oro))
+    year = 2.0 * np.pi * np.array([dt.date.fromordinal(int(d)).timetuple().tm_yday for d in begun]) / 365.0
+    np.savez(a.unseen, grid=a.grid, day=np.array(begun), mountains=np.asarray(low.beyond.oro), context=np.stack([np.sin(year), np.cos(year)], -1).astype(np.float32),
+             **{k: np.stack([getattr(h, k) for h in hidden]) for k in ("vorticity", "divergence", "temperature_variation", "log_surface_pressure")})
+    say(f"{sum(map(len, rows))} pairs of ERA5's days, {len(starts)} paths of {a.horizon} days with what was beyond the grid at their beginning")
+
+
 def join(a, say):
     """The parts as one file in the rows of the bank, and the pairs for ``learn_errors.py``."""
     from ncore.chaos import tasks
     t = tasks.make("earth", data=a.data, drain=max(a.drain, 1e-9))
     m, att, p, n = t.model, t.attractor, t.p_model, t.attractor.track.shape[0]
     m.over(twin(Blocks(a.url, a.cache)).low.oro)
+    if a.follow:
+        m.follow(a.follow, a.drain)
     first = dt.date.fromisoformat(a.bank).toordinal()
     parts = [np.load(f) for f in a.parts]
     day, now, after = [], [], []
@@ -115,31 +188,36 @@ def join(a, say):
     if a.pairs:
         f = jax.jit(jax.vmap(lambda x: m.flat(m.step(m.unflat(x), p))))
         x = np.concatenate([np.asarray(f(jnp.asarray(np.resize(now[k:k + 16], (16, now.shape[1])))))[: len(now[k:k + 16])] for k in range(0, len(now), 16)])
-        np.savez(a.pairs, X=x, R=after - x, idx=rows, context=np.asarray(att.context)[rows], days=n, drain=a.drain, lives=0.0, mountains=np.asarray(m.oro))
-        say(f"what the finer grid knows more in a day than the coarse core with the deaths {a.drain}: {size(after - x):.2f} m2/s2, of a day's change of {size(after - now):.2f}")
+        np.savez(a.pairs, X=x, R=after - x, idx=rows, context=np.asarray(att.context)[rows], days=n, drain=a.drain, lives=0.0, follow=a.follow, mountains=np.asarray(m.oro))
+        say(f"what the finer grid knows more in a day than the coarse core {'that follows the waves beyond it on ' + a.follow if a.follow else f'with the deaths {a.drain}'}: {size(after - x):.2f} m2/s2, of a day's change of {size(after - now):.2f}")
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("what", choices=("days", "paths", "join"))
-    ap.add_argument("parts", nargs="*", help="join: the files of the other two")
+    ap.add_argument("what", choices=("days", "paths", "hidden", "states", "analysed", "join"))
+    ap.add_argument("parts", nargs="*", help="join: the files of days and paths; analysed: the directory of states and the file of hidden")
     ap.add_argument("--out", required=True)
     ap.add_argument("--from", dest="first", default="2010-01-01")
     ap.add_argument("--to", dest="last", default="2019-12-20")
     ap.add_argument("--stride", type=int, default=4)
     ap.add_argument("--begin", type=int, default=0)
+    ap.add_argument("--grid", default="T31", help="hidden: the finer grid, that of Earth.follow")
+    ap.add_argument("--apart", type=int, default=5, help="hidden: so many days between two of a block")
     ap.add_argument("--starts", type=int, default=48)
     ap.add_argument("--horizon", type=int, default=5)
     ap.add_argument("--url", default=FINE)
     ap.add_argument("--cache", default="data/era5_fine", help="where the store's small files are kept")
     ap.add_argument("--data", help="join: the bank of ERA5's days (scripts/chaos/era5_fetch.py)")
     ap.add_argument("--bank", default="2010-01-02", help="join: the day of the bank's first state")
+    ap.add_argument("--bank-days", type=int, default=3651, help="analysed: how many days the bank has")
+    ap.add_argument("--unseen", help="analysed: where the hidden waves of the paths' first days are written")
     ap.add_argument("--pairs", help="join: also write the pairs that flow matching learns from")
     ap.add_argument("--drain", type=float, default=0.7)
+    ap.add_argument("--follow", metavar="GRID", default="", help="join: the pairs are of the core that follows the waves beyond its grid on this finer one (Earth.follow)")
     a, t0 = ap.parse_args(), time.time()
     pathlib.Path(a.out).parent.mkdir(parents=True, exist_ok=True)
     say = lambda *v: print(f"{time.time() - t0:6.0f}s", *v, flush=True)  # noqa: E731
-    (join if a.what == "join" else run)(a, say)
+    {"join": join, "hidden": hidden, "states": states, "analysed": analysed}.get(a.what, run)(a, say)
 
 
 if __name__ == "__main__":

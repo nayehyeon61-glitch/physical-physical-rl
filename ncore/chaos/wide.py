@@ -178,10 +178,13 @@ class Wide:
         value, area = f32(value / value.sum()), f32(np.asarray(m.area) / np.asarray(m.area).mean())
         self.net = net_init(key, self.told(f32(x[0]), None if context is None else f32(context[0]), m).shape[0], C, shape, width, blocks) if begin is None else begin
 
+        def off(made, ys):
+            t = jax.vmap(lambda v: m.to_grid(v) * m.mirror_v)(ys) / self.size[:, None]
+            return (((made - t) ** 2).mean(0) * area * value[:, None]).sum(0).mean()
+
         def loss(net, xs, ys, cs):
             z = jax.vmap(lambda v, c: self.told(v, None if context is None else c, m))(xs, cs)
-            t = jax.vmap(lambda v: m.to_grid(v) * m.mirror_v)(ys) / self.size[:, None]
-            return (((net_apply(net, z).reshape(len(xs), C, -1) - t) ** 2).mean(0) * area * value[:, None]).sum(0).mean()
+            return off(net_apply(net, z).reshape(len(xs), C, -1), ys)
 
         rate = optax.warmup_cosine_decay_schedule(0.0, lr, min(warm, steps // 4), max(steps, 1), least)
         tx = optax.chain(optax.clip_by_global_norm(1.0), optax.adamw(rate, weight_decay=weight_decay))
@@ -194,8 +197,9 @@ class Wide:
             return net, opt, jax.tree.map(lambda a, b: keep * a + (1.0 - keep) * b, mean, net), v
 
         judge = jax.jit(loss)
-        look = looked[:: max(1, len(looked) // 256)]
-        seen = lambda net: float(np.mean([judge(net, f32(x[r]), f32(y[r]), f32(season[r])) for r in np.array_split(look, max(1, len(look) // 32))]))  # noqa: E731
+        look = np.array_split(looked[:: max(1, len(looked) // 256)], max(1, len(looked[:: max(1, len(looked) // 256)]) // 32))
+        seen = lambda net: float(np.mean([judge(net, f32(x[r]), f32(y[r]), f32(season[r])) for r in look]))  # noqa: E731
+        alone = float(np.mean([jax.jit(off)(0.0, f32(y[r])) for r in look]))  # not 1 where the errors are larger at the poles, whose cells are small
         net, opt, mean, rng, t0, run = self.net, tx.init(self.net), self.net, np.random.default_rng(0), time.time(), []
         best = (seen(net), net, 0)
         for i in range(1, steps + 1):
@@ -204,7 +208,7 @@ class Wide:
             run.append(float(v))
             if i % check == 0 or i == steps:
                 now = seen(mean)
-                say(f"net step {i:5d}  learnt {np.mean(run[-check:]):.4f}  looked at {now:.4f}  (1 is the season alone)")
+                say(f"net step {i:5d}  learnt {np.mean(run[-check:]):.4f}  looked at {now:.4f}  (the season alone {alone:.4f})")
                 if now < best[0]:
                     best = (now, mean, i)
                 if time.time() - t0 > 60.0 * minutes:

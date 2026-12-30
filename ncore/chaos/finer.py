@@ -14,6 +14,7 @@ in the place of what came: the truth of a world without missing physics, in whic
 from __future__ import annotations
 
 import functools
+import pathlib
 
 import jax
 import jax.numpy as jnp
@@ -53,6 +54,29 @@ class Finer:
         """A day later on the fine grid; and as numbers (``Earth.flat``) the waves of the coarse grid before, after, and what the coarse grid makes of those before."""
         now, y = self.seen(x), self.high.step(x, self.p)
         return y, self.low.flat(now), self.low.flat(self.seen(y)), self.low.flat(self.low.step(now, self.p))
+
+
+def fine_days(folder, days=None):
+    """Days of ERA5 as the numbers of the finer core, from the blocks that ``scripts/chaos/finer.py states`` has written: ``(days, x [n, D'])``, of all blocks or of these ``days`` in their order."""
+    files = sorted(pathlib.Path(folder).glob("block*.npz"))
+    if days is None:
+        parts = [np.load(f) for f in files]
+        return np.concatenate([f["day"] for f in parts]), np.concatenate([f["x"] for f in parts])
+    there, want = {}, {int(d) for d in days}
+    for f in files:
+        g = np.load(f)
+        mine = [i for i, d in enumerate(g["day"]) if int(d) in want]
+        if mine:
+            x = g["x"]
+            there.update({int(g["day"][i]): x[i] for i in mine})
+    return np.asarray(days), np.stack([there[int(d)] for d in days])
+
+
+def parted(low, x):
+    """States of the finer core of ``low`` (``Earth.follow``), as numbers ``[n, D']``: what the coarse grid sees of them ``[n, D]``, and the rest of each as states ``[n, ..]`` of the finer grid."""
+    X = jax.vmap(low.beyond.unflat)(jnp.asarray(x))
+    seen = jax.vmap(low.resolved)(X)
+    return jax.vmap(low.flat)(seen), jax.tree.map(jnp.subtract, X, jax.vmap(low.lift)(seen))
 
 
 def in_place(att, m, file):

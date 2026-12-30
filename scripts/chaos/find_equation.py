@@ -55,20 +55,25 @@ class Problem:
         in which the truth's own path is the judge (``EnvConfig.centred``)."""
         marks = tuple(m for m in self.a.marks if m < horizon) or (0,)
         cfg = EnvConfig(horizon=horizon, clip=5.0, marks=marks if judge else (), centred=not judge and self.a.around == "analysis", **DENSITY)
-        env = EnsembleEnv(self.eq, self.p, cfg, None, members)
         J, T, ctx = len(marks), att.growth.shape[0] - 1, 0 if att.context is None else att.context.shape[-1]
         which = jnp.asarray(np.searchsorted(marks, np.arange(T + 1), side="right") - 1)
 
         def const(c, o):  # the strengths of the interval in which the next step lies; the last ones go on in a longer test
             return c[jnp.minimum(which[jnp.round(o[-1 - ctx] * T).astype(jnp.int32)], c.shape[0] - 1)]
 
-        def one(q):
-            c, k, i = q
-            _, info, ret = env.rollout(const, c, k, att, i)
-            return ret, info
-
         each = max(1, batch // parts())
-        f = spread(lambda c, k, i: jax.lax.map(one, (c, k, i), batch_size=each))
+
+        def flown(eq):
+            env = EnsembleEnv(eq, self.p, cfg, None, members)
+
+            def one(q):
+                c, k, i = q
+                _, info, ret = env.rollout(const, c, k, att, i)
+                return ret, info
+
+            return spread(lambda c, k, i: jax.lax.map(one, (c, k, i), batch_size=each))
+
+        f, beyond, some = self.either(flown), self.eq.beyond, 2
 
         def run(coeffs, keys, starts):
             """``coeffs [B, K]``, or ``[B, J, K]`` for strengths that change from interval to interval; ``starts [E]``: the returns
@@ -77,13 +82,46 @@ class Problem:
             if coeffs.ndim == 2:
                 coeffs = np.repeat(coeffs[:, None], J, 1)
             B, E = len(coeffs), len(starts)
-            c = jnp.repeat(jnp.asarray(coeffs, jnp.float32), E, 0)
-            again = jnp.tile(jnp.arange(E), B)
-            ret, info = f(c, keys[again], jnp.asarray(starts, jnp.int32)[again])
-            shape = lambda v: np.asarray(v).reshape((B, E) + v.shape[1:])  # noqa: E731
-            return shape(ret), {k: shape(v) for k, v in info.items()}
+            shape = lambda v: np.asarray(v).reshape((-1, E) + v.shape[1:])  # noqa: E731
+
+            def go(side, rows):
+                c, again = jnp.repeat(jnp.asarray(coeffs[rows], jnp.float32), E, 0), jnp.tile(jnp.arange(E), len(rows))
+                ret, info = f(side)(c, keys[again], jnp.asarray(starts, jnp.int32)[again])
+                return shape(ret), {k: shape(v) for k, v in info.items()}
+
+            if beyond is None:
+                return go(self.kind(coeffs), np.arange(B))
+            out, kinds = [None] * B, [self.kind(c) for c in coeffs]  # several models, each always for ``some`` equations at once, so that it is compiled once
+            for side in sorted(set(kinds)):
+                rows = np.flatnonzero([k == side for k in kinds])
+                for b in range(0, len(rows), some):
+                    mine = rows[b:b + some]
+                    ret, info = go(side, np.resize(mine, some))
+                    for j, row in enumerate(mine):
+                        out[row] = (ret[j], {k: v[j] for k, v in info.items()})
+            return np.stack([v for v, _ in out]), {k: np.stack([v[k] for _, v in out]) for k in out[0][1]}
 
         return run
+
+    def kind(self, c):
+        """What a model must work out for the strengths ``c``: the waves beyond the grid (the term ``beyond`` has a core of its own), and the terms ``back.p``, for which every step reads the
+        equations on the finer grid. Only with ``beyond`` in the vocabulary: else one model does for all."""
+        if self.eq.beyond is None:
+            return False, True
+        some = lambda on: bool(np.any(np.asarray(c)[..., on]))  # noqa: E731
+        return some(self.eq.beyond), some([i for i, t in enumerate(self.eq.terms) if t.kind == "back"])
+
+    def either(self, make):
+        """``make(eq)`` for the equations of one ``kind``, made when it is first asked for."""
+        made = {}
+
+        def f(kind):
+            if kind not in made:
+                eq = self.eq.following(self.a.beyond) if kind[0] else self.eq
+                made[kind] = make(eq if kind[1] else eq.without("back"))
+            return made[kind]
+
+        return f
 
 
 def path(fit, n_terms, max_len, least=1e-3):
@@ -211,15 +249,17 @@ def shaped(pb, a, run):
     starts = jax.vmap(lambda x: Q.Pair(x, x))(b.states)
     keys = jax.random.split(jax.random.key(17), (len(b.rows), a.born_draws))
 
-    def made(s, p, c, k):  # the globe: what is born beside a state; the box: all that the equation adds to the given ones in a step
-        if pb.given is None:
-            return eq.ops.shape(eq.newborn(s, p, c, k))
-        plain = pb.given.step(s.x, p)
-        return eq.ops.shape(jax.tree.map(jnp.subtract, eq.step(s, p, c, k).x, plain))
+    def looking(eq):
+        def made(s, p, c, k):  # the globe: what is born beside a state; the box: all that the equation adds to the given ones in a step
+            if pb.given is None:
+                return eq.ops.shape(eq.newborn(s, p, c, k))
+            plain = pb.given.step(s.x, p)
+            return eq.ops.shape(jax.tree.map(jnp.subtract, eq.step(eq.open(s), p, c, k).x, plain))
 
-    @jax.jit
-    def look(c):
-        return jax.lax.map(lambda q: jax.vmap(lambda k: made(q[0], q[1], c, k))(q[2]), (starts, now, keys), batch_size=8)
+        return jax.jit(lambda c: jax.lax.map(lambda q: jax.vmap(lambda k: made(q[0], q[1], c, k))(q[2]), (starts, now, keys), batch_size=8))
+
+    either = pb.either(looking)
+    look = lambda c: either(pb.kind(c))(c)  # noqa: E731
 
     def f(c, keys, starts):
         ret, info = run(c, keys, starts)
@@ -246,28 +286,31 @@ def voted(pb, a, run, begin, say, least: float = 1e-3):
     each = max(1, 8 // parts())
     plain = spread(lambda x, p: jax.lax.map(lambda q: pb.given.step(*q), (x, p), batch_size=each))(b.states, now)
     less = lambda u, v: jax.tree.map(jnp.subtract, u, v)  # noqa: E731
-    steps = spread(lambda x, y, p, ks, c: jax.lax.map(lambda q: jax.vmap(lambda k: shape(less(eq.step(Q.Pair(q[0], q[0]), q[2], q[4], k).x, q[1])))(q[3]), (x, y, p, ks, c), batch_size=each))
-    look = lambda c: steps(b.states, plain, now, keys_b, jnp.tile(c, (len(b.rows), 1)))  # noqa: E731
+    steps = pb.either(lambda eq: spread(lambda x, y, p, ks, c: jax.lax.map(lambda q: jax.vmap(lambda k: shape(less(eq.step(eq.open(Q.Pair(q[0], q[0])), q[2], q[4], k).x, q[1])))(q[3]), (x, y, p, ks, c), batch_size=each)))
+    look = lambda c: steps(pb.kind(c))(b.states, plain, now, keys_b, jnp.tile(c, (len(b.rows), 1)))  # noqa: E731
 
-    def parts(c, keys, starts):
+    def seen(c, keys, starts):
         ret, info = run(c, keys, starts)
         c = np.asarray(c)
         by = np.stack([np.nan_to_num(info[k]).mean(-1) for k in PARTS])  # [3, B, E]
         place = np.stack([generate.in_place(b, look(jnp.asarray(q, jnp.float32))) for q in (c if c.ndim == 2 else c.mean(1))])  # [B, n]
         return by, place, info
 
+    say("the units of the votes are measured beside", {n: round(float(v), 3) for n, v in zip(eq.term_names, begin) if v})
     rng = np.random.default_rng(5)
     near = np.tile(begin, (9, 1))
     near[1:] *= np.where(eq.form, 1.0, np.exp(0.07 * rng.normal(size=(8, eq.n_terms))))
     starts = np.sort(rng.choice(pb.learn, a.episodes, replace=False))
-    by, place, _ = parts(near.astype(np.float32), jax.random.split(jax.random.key(23), len(starts)), starts)
+    by, place, _ = seen(near.astype(np.float32), jax.random.split(jax.random.key(23), len(starts)), starts)
     error = lambda v: float(np.sqrt(np.mean([(q - v[0]).var(ddof=1) for q in v[1:]]) / v.shape[1]))  # noqa: E731
     se = np.array([error(v) for v in by] + [error(place)])
+    if not se.max() > 0:
+        raise ValueError(f"the equation that sets the votes' units runs away: {dict(zip(eq.term_names, np.round(begin, 3).tolist()))}")
     w = 1.0 / np.hypot(se, least) / np.sqrt(len(se))
     say("the error of a difference between nearly equal equations, part by part:", dict(zip(PARTS + ("in place",), se.round(5).tolist())))
 
     def f(c, keys, starts):
-        by, place, info = parts(c, keys, starts)
+        by, place, info = seen(c, keys, starts)
         ret = np.einsum("k,kbe->be", w[:3], by) + w[3] * place.mean(1)[:, None]
         return ret, {**info, "place": place.mean(1), "votes": np.concatenate([by.mean(-1), place.mean(1)[None]]) * w[:, None]}
 
@@ -379,12 +422,15 @@ def globe(a, say):
         say(f"from {len(rows)} of these days the finer grid's next day, from {len(begun)} of the unseen ones its path")
     core = copy.copy(gen)
     core.residual, core.given, core.physics = None, None if a.given == "nothing" else gen.residual, a.given == "physics"
-    if a.finer:
-        core.cut(0.0)
+    if a.finer:  # the judge may stand on another core than the equation; beside the learnt physics it is theirs
+        core.cut(0.0 if a.given == "nothing" else gen.residual.drain)
+        core.beyond = None
+    if a.unseen:
+        core.hold(*a.unseen)
     truth = truth._replace(eps=a.start_error * truth.eps)
     learnt = lambda: (jax.tree.map(lambda v: v[:cut], truth.states), truth.context[:cut])  # noqa: E731
-    pick = lambda names: tuple(v for v in Q.vocabulary(("z", "T"), second=False, births=True) if v.name[2:] in names and v.name != "T:fric[m]")  # noqa: E731
-    GLOBE_ = GLOBE + (("back.2",) if a.finer else ())
+    pick = lambda names: tuple(v for v in Q.vocabulary(("z", "T"), second=False, births=True) if v.name[2:] in names and v.name[2:] not in a.without and v.name != "T:fric[m]")  # noqa: E731
+    GLOBE_ = GLOBE + (("back.2",) if a.finer else ()) + (("beyond",) if a.beyond else ())
     terms = pick(GLOBE_)
     eq = Q.WithEquation(core, GlobeOps(core, a.every), terms, a.tau * core.day, a.every)
     eq.ops.births(a.depth, a.balanced, a.kin, a.waves, learnt)
@@ -404,12 +450,12 @@ def globe(a, say):
             row = np.unique(np.linspace(0, np.searchsorted(rows, cut) - 1, a.pairs).astype(int))
             idx, later = rows[row], jax.tree.map(lambda v: v[row], after)
         fit = Q.Fit(eq, jax.tree.map(lambda v: v[idx], pairs), later, p, jax.random.key(1), eps=0.02, batch=8, group=group,
-                    context=truth.context[idx], log=say, noise_pairs=24, skip=(0, L, 2 * L))
+                    context=truth.context[idx], log=say, noise_pairs=24, skip=(0, L, 2 * L), share=a.share_fit, beyond=a.beyond)
         fit.save(kept)
     say("errors of one step read by every term")
     if a.stop_after_fit:
         sys.exit()
-    terms = pick(GLOBE_ + FOLLOW + (("birth.heat",) if core.rain is not None else ()))  # the heat of the rain needs its law (scripts/chaos/rain.py)
+    terms = pick(GLOBE_ + FOLLOW + (("birth.heat",) if core.rain is not None else ()) + (("beyond.kept",) if a.unseen else ()))  # the heat of the rain needs its law (scripts/chaos/rain.py)
     eq = Q.WithEquation(core, GlobeOps(core, a.every), terms, a.tau * core.day, a.every)
     eq.ops.births(a.depth, a.balanced, a.kin, a.waves, learnt)
     fit = fit.with_power(eq, np.r_[np.arange(L), np.arange(L), 0], float(L - 1), None if eq.ops.usual is None else np.r_[np.tile(np.asarray(eq.ops.usual[1])[:L], 2), 1.0])
@@ -533,6 +579,10 @@ def options():
     ap.add_argument("--stage1", help="globe: equation.json of the box, where the search begins")
     ap.add_argument("--finer", metavar="FILE", help="globe: the truth is not ERA5 but the same primitive equations on a finer grid, begun from ERA5's days (scripts/chaos/finer.py): a world without missing "
                     "physics, in which the effect of the chaos stands alone. The --errors are then those of the finer grid's days, and --given is nothing")
+    ap.add_argument("--beyond", metavar="GRID", default="", help="globe, with --finer: puts a term into the vocabulary that has an equation of its own, the waves beyond the grid followed on this finer one "
+                    "for a day (z:beyond, Earth.follow)")
+    ap.add_argument("--unseen", nargs="+", metavar="FILE", help="globe, with --beyond: what days of ERA5 hold on the waves beyond the grid (scripts/chaos/finer.py hidden); the term beyond.kept is then among the "
+                    "options: a run begins with such waves and keeps them from step to step")
     ap.add_argument("--given", choices=("season", "physics", "nothing"), default="season", help="globe: what stands beside the primitive equations: the errors that come back every year, or also "
                     "the part of the errors that the state of the air foretells (P + N, as in NeuralGCM)")
     ap.add_argument("--depth", type=float, nargs=2, default=(0.0, 0.0), metavar=("z", "T"), help="globe: over which depth, in sigma, the random eddies of the vorticity and "
@@ -544,7 +594,9 @@ def options():
     ap.add_argument("--yesterday", action="store_true", help="globe: every run begins with the error that the day before its start has brought, as far as the errors remember "
                     "(Residual.yesterday; the errors must have a memory: learn_errors.py --remember)")
     ap.add_argument("--pairs", type=int, default=112, help="globe: days whose error is read by every term")
+    ap.add_argument("--without", nargs="*", default=[], help="globe: births and their forms that the search does without (names without the field): every term of the vocabulary costs time in every run")
     ap.add_argument("--stop-after-fit", action="store_true")
+    ap.add_argument("--share-fit", metavar="DIR", help="globe: a new directory, with which several processes with the same options and --stop-after-fit read the errors of one step together")
     ap.add_argument("--only-test", nargs="*", help="no search: test the known equations and these (terms joined by +; hyper.one=0.015+renew.8=0.5 for strengths other than those of the fit)")
     ap.add_argument("--test-span", type=int, nargs=2, metavar=("FIRST", "LAST"), help="globe: days between which the test begins (the last fifth, which nothing was "
                     "learnt from, if not given); for a choice that must not see the test, days of the pairs that ``learn_errors.py`` only looked at")
@@ -602,7 +654,7 @@ def main():
     keys = jax.random.split(jax.random.key(a.seed + 5), a.episodes)
 
     smooth = np.array([v.kind in ("hyper", "die") for v in eq.terms])
-    held = {index[k]: float(v) for k, v in (q.split("=") for q in a.held)}
+    held = {index[k]: float(v) for k, v in (q.split("=") for q in a.held)} | ({} if eq.beyond is None else {eq.beyond: 1.0})
 
     def fitted(s):  # a negative strength for the smallest scales' damping, which the regression may ask for, has no solution
         c = pb.fit.strengths(s) if s else np.zeros(eq.n_terms)

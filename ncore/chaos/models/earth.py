@@ -148,6 +148,74 @@ class Earth(Corrected, Sphere):
         self.dzs = (self.h - self.surface).astype(np.float32)  # how far its surface is above the analysed one
         self.rough = (np.clip(self.h, 0.0, None) / 1000.0).astype(np.float32)[None]
         self.primitive = primitive_equations.PrimitiveEquations(self.ref, self.oro, self.coords, self.specs)
+        if self.beyond is not None:
+            self.beyond.over(self._ground())
+
+    def _ground(self):
+        """The mountains for the finer grid of :meth:`follow`: this grid's own, and beyond it those that came with the hidden waves (:meth:`hold`)."""
+        return self._raise(self.oro) + (0.0 if self.unseen is None else self.unseen["oro"])
+
+    def follow(self, grid: str = "T31", drain: float = 0.7, dt_minutes: float = 30.0):
+        """The waves just beyond this grid live by the equations themselves. A step (a day) begins without them; they come out of the waves of this grid, are carried, turned and fed by them
+        on the finer ``grid``, act back, and are forgotten when the step ends:
+
+            C(X, t) = P_<[F(X + h) - F(X)],    dh/dt = P_>F(X + h) - drain S(t) (n / n_h)^8 h,    h = 0 at the beginning of a step.
+
+        This is the memory of what the flow sends beyond the grid with an equation of its own (as the finite memories of Stinis and of Parish & Duraisamy have one). ``cut(lives=..)``, stage 1's
+        back.2, is its first term, in which the hidden waves stand where they were made for a time that is given; on the globe the winds have carried them away by then. There is no constant
+        in it but the deaths at the end of the finer grid, which are those of ``cut``. It costs a step of the finer grid. Beside it the core has no deaths of its own: they come about."""
+        c = self._between(grid)
+        lat, oro = np.arcsin(np.asarray(c.horizontal.nodal_axes[1])), self._ground()
+        self.beyond = Earth(self.level, lat, np.asarray(c.horizontal.to_nodal(oro)) / self.metre * GRAVITY, grid, len(self.sigma), dt_minutes, 24.0 * self.step_days, by_scale=False)
+        self.beyond.over(oro)
+        self.beyond.cut(drain)
+
+    unseen = None  # {"h": states [J, ..], "context": [J, 2], "oro": mountains, "mean": state}: what the attractor and the ground hold on the waves that this grid cannot hold
+    begun = None  # {"h", "context"}: the same of the days that the runs begin with, where these waves are known
+    near = 24  # so many days of the attractor, those nearest in the time of the year, are drawn from
+
+    def _hidden(self, file):
+        f = np.load(file)
+        self._between(str(f["grid"]))
+        h = primitive_equations.State(**{k: jnp.asarray(f[k]) for k in WAVE})
+        if h.vorticity.shape[-2:] != self._raise(self.oro).shape[-2:]:
+            raise ValueError("the hidden waves are of another grid")
+        return f, dict(h=h, context=jnp.asarray(f["context"], jnp.float32))
+
+    def hold(self, file, begun=None):
+        """Reads the waves beyond the grid on days of the attractor (``scripts/chaos/finer.py hidden``): with them (and a term beyond.kept) a run of a core that follows them (:meth:`follow`, after
+        this) begins, and it keeps them from step to step. Their pressure and temperature stand over the mountains of the same scales; over smoother ones every run would begin out of balance, so
+        the finer grid gets these mountains. ``begun``: a file with what the days themselves held there from which the runs begin."""
+        f, days = self._hidden(file)
+        high = jnp.asarray(f["mountains"], jnp.float32)
+        self.unseen = dict(days, oro=high - self._raise(self._lower(high)), mean=jax.tree.map(lambda v: v.mean(0), days["h"]))
+        self.begun = None if begun is None else self._hidden(begun)[1]
+
+    def nothing(self):
+        return jax.tree.map(lambda v: jnp.zeros_like(v[0]), self.unseen["h"])
+
+    @staticmethod
+    def _one(key, days, near, p):
+        there, J = days["context"], days["context"].shape[0]
+        far = jnp.zeros(J) if getattr(p, "context", None) is None else ((there - jnp.asarray(p.context)) ** 2).sum(-1)
+        i = jnp.argsort(far)[jax.random.randint(key, (), 0, min(near, J))]
+        return jax.tree.map(lambda v: v[i], days["h"])
+
+    def draw(self, key, p):
+        """The hidden waves of a day of the attractor near the time of the year of ``p``."""
+        return self._one(key, self.unseen, self.near, p)
+
+    def first(self, key, p):
+        """The hidden waves that a run begins with: those of its own first day, told by the time of the year, or if they are not known a draw."""
+        return self.draw(key, p) if self.begun is None else self._one(key, self.begun, 1, p)
+
+    def renew(self, key, h, keep, p):
+        """The hidden waves ``h`` after a part of them has died and others of the attractor have been born in their place: what departs from the mean (which the mountains hold in its place) goes on
+        with a factor, and the new part has the energy that is lost. The factor is ``keep`` at the edge n_c of the grid and keep^((n / n_c)^2.9) at a wave n: in ERA5 the waves are renewed at the
+        rate -2 ln(keep) (n / n_c)^2.9, one law inside and beyond the grid, with keep = .77 for a day (turn 46 of the loop)."""
+        l = np.arange(h.vorticity.shape[-1]) / (self.l_axis[-1] - 1.0)
+        goes = keep ** jnp.asarray(l**RENEWED, jnp.float32)
+        return jax.tree.map(lambda m, u, w: m + goes * (u - m) + root(1.0 - goes**2) * (w - m), self.unseen["mean"], h, self.draw(key, p))
 
     @property
     def noise_terms(self):
@@ -347,6 +415,13 @@ class Earth(Corrected, Sphere):
         y = super().step(x if key is None or a is None else self.kick(key, x, a), p, a)
         return y if self.residual is None else self.make_good(y, p.context, a, None if key is None else jax.random.fold_in(key, 1), p.actor)
 
+    def step_with(self, x, h, p, a=None, key=None):
+        """:meth:`step` of a core that follows the waves beyond the grid, from a state that holds the waves ``h`` there: the state a step later, and its own waves beyond the grid."""
+        full = self.march(jax.tree.map(jnp.add, self.lift(x if key is None or a is None else self.kick(key, x, a)), h), p, a, self.substeps)
+        y = self.resolved(full)
+        h = jax.tree.map(jnp.subtract, full, self.lift(y))
+        return y if self.residual is None else self.make_good(y, p.context, a, None if key is None else jax.random.fold_in(key, 1), p.actor), h
+
     def perturb(self, key, x, size):
         """Add a random large-scale rotational wind (total wavenumbers 1-6, the same in every layer) that moves the
         track by ``size``: the uncertainty of an analysis."""
@@ -357,6 +432,7 @@ class Earth(Corrected, Sphere):
 
 
 WAVE = ("vorticity", "divergence", "temperature_variation", "log_surface_pressure")
+RENEWED = 2.9  # the power of the wavenumber in the rate at which the waves are renewed in ERA5, n 10 to 30
 
 
 class GlobeOps:
@@ -539,7 +615,7 @@ class GlobeOps:
     thin = loose = lean = hold = pace = even = free = place = rise = late = bound = steep = drawn = 0.0
     parts = leans = evens = placing = binds = steeps = draws = False  # what the births can do at all: differ from layer to layer, lean the other way, spread, choose their places
     # what is known of the forms from ERA5's errors of one day (docs/chaos_loop.md, turns 15 to 19, 22, 25, 32 and 35): where the search begins
-    measured = {"memory": 1.0, "thin": 1.0 / 0.55, "loose": 0.5, "lean": 0.6, "hold": 1.0, "pace": 1.0, "even": 0.3, "free": 1.0, "place": 0.3, "rise": 2.7, "late": 1.0, "bound": 0.5, "steep": 0.5, "drawn": 0.5, "physics": 0.5, "chaos": 0.2, "mean": 0.27, "heat": 0.7}
+    measured = {"kept": 1.0, "memory": 1.0, "thin": 1.0 / 0.55, "loose": 0.5, "lean": 0.6, "hold": 1.0, "pace": 1.0, "even": 0.3, "free": 1.0, "place": 0.3, "rise": 2.7, "late": 1.0, "bound": 0.5, "steep": 0.5, "drawn": 0.5, "physics": 0.5, "chaos": 0.2, "mean": 0.27, "heat": 0.7}
 
     def able(self, forms):
         """These operators with births that can have the ``forms``."""
@@ -887,6 +963,12 @@ class GlobeOps:
     def advance(self, x, p):
         return self.m.march(x, p, None, self.every)
 
+    def lift(self, x):
+        return self.m.lift(x)
+
+    def resolved(self, x):
+        return self.m.resolved(x)
+
     @property
     def versions(self) -> int:
         """How many versions of the learnt physics a member can be made of (0: all members have the same)."""
@@ -960,13 +1042,14 @@ def load(data: str, every_hours: int | None = 24):
 
 
 def make_task(data: str, grid: str = "T21", layers: int = 8, horizon: int = 16, days: int = 0, by_scale: bool = True, residual: str | None = None,
-              alike: bool = True, drain: float = 0.0, lives: float = 0.0, **kw):
+              alike: bool = True, drain: float = 0.0, lives: float = 0.0, follow: str = "", **kw):
     """Stage 2 against the reanalysis in the directory ``data``: the dry core with Held & Suarez' forcing is corrected,
     ERA5 is the bank, the trajectory and the attractor. ``days``: use only the first so many days. ``by_scale``: read
     the state by total wavenumber as well (see the top of this file). ``residual``: the file of the model's errors
     learnt from the data (``scripts/chaos/learn_errors.py``), which are then made good under the agent's terms.
     ``alike``: read the data's vertical velocity as the model's (see the top of this file). ``drain``, ``lives``: above 0 the
-    core runs without its filter (``Sphere.cut``); learnt errors know the core that they are the errors of."""
+    core runs without its filter (``Sphere.cut``); ``follow``: the finer grid on which the waves beyond the core's are followed (``Earth.follow``). Learnt errors know the core that they are the
+    errors of."""
     from ncore.chaos.tasks import Task
     fields, meta = load(data)
     if days:
@@ -977,7 +1060,7 @@ def make_task(data: str, grid: str = "T21", layers: int = 8, horizon: int = 16, 
     if residual:
         from ncore.chaos.residual import Residual
         errors = Residual.load(residual)
-        drain, lives = errors.drain, errors.lives
+        drain, lives, follow = errors.drain, errors.lives, errors.follow
         if errors.mountains is not None:
             m.over(errors.mountains)
     att, report = bank(m, fields, dt.date.fromisoformat(meta["start"]), horizon, **kw)
@@ -986,6 +1069,8 @@ def make_task(data: str, grid: str = "T21", layers: int = 8, horizon: int = 16, 
     m.residual = errors
     if drain:
         m.cut(drain, lives)
+    if follow:
+        m.follow(follow, drain)
     # the agent's terms are the deterministic ones; the noise terms are for an ensemble (``env.EnsembleEnv``), and the
     # strengths of the learnt errors for a model that has them
     learnt = () if m.residual is None else tuple(n for n, _ in LAW if n not in m.noise_terms)
