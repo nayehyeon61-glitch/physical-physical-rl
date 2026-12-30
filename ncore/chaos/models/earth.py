@@ -205,9 +205,13 @@ class Earth(Corrected, Sphere):
         """The hidden waves of a day of the attractor near the time of the year of ``p``."""
         return self._one(key, self.unseen, self.near, p)
 
-    def first(self, key, p):
-        """The hidden waves that a run begins with: those of its own first day, told by the time of the year, or if they are not known a draw."""
-        return self.draw(key, p) if self.begun is None else self._one(key, self.begun, 1, p)
+    def first(self, key, p, which=None):
+        """The hidden waves that a run begins with: those of its own first day, which is the number ``which`` of the days of ``begun`` or, if that is not told (-1), the one nearest in the time of
+        the year; or if no such days are known a draw."""
+        if self.begun is None:
+            return self.draw(key, p)
+        near = self._one(key, self.begun, 1, p)
+        return near if which is None else jax.tree.map(lambda v, w: jnp.where(which >= 0, v[jnp.maximum(which, 0)], w), self.begun["h"], near)
 
     def renew(self, key, h, keep, p):
         """The hidden waves ``h`` after a part of them has died and others of the attractor have been born in their place: what departs from the mean (which the mountains hold in its place) goes on

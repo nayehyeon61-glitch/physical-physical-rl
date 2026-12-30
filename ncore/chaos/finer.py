@@ -13,6 +13,7 @@ in the place of what came: the truth of a world without missing physics, in whic
 """
 from __future__ import annotations
 
+import datetime as dt
 import functools
 import pathlib
 
@@ -77,6 +78,26 @@ def parted(low, x):
     X = jax.vmap(low.beyond.unflat)(jnp.asarray(x))
     seen = jax.vmap(low.resolved)(X)
     return jax.vmap(low.flat)(seen), jax.tree.map(jnp.subtract, X, jax.vmap(low.lift)(seen))
+
+
+def season(days):
+    """The time of the year ``[.., 2]`` of days (ordinals), as the banks of states have it."""
+    year = 2.0 * np.pi * np.vectorize(lambda d: dt.date.fromordinal(int(d)).timetuple().tm_yday)(days) / 365.0
+    return np.stack([np.sin(year), np.cos(year)], -1).astype(np.float32)
+
+
+def held(low, folder, days):
+    """What was beyond the grid on these days of ERA5 (ordinals), from the blocks of ``fine_days``, as ``Earth.begun`` keeps it."""
+    return dict(h=parted(low, fine_days(folder, days)[1])[1], context=jnp.asarray(season(days)))
+
+
+def told(low, past, context, h):
+    """What the past tells of the waves beyond the grid. ``past [K, D]``: what was seen on the days before, as numbers, and ``context [K, 2]``: their seasons. The hidden waves are ``h`` on the first of
+    these days and live by their own equation (``Earth.follow``), while the seen ones are put back every day to what they were. Whatever ``h`` was, it is forgotten: the energy of the difference
+    between two beginnings falls by a factor of 2.5 to 2.9 a day. What has come out is state of the present: the chance is the past that is not known."""
+    def day(h, q):
+        return low.step_with(low.unflat(q[0]), h, EarthParams(context=q[1]))[1], None
+    return jax.lax.scan(day, h, (past, context))[0]
 
 
 def in_place(att, m, file):

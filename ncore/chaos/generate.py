@@ -25,7 +25,7 @@ import numpy as np
 
 from ncore.chaos import attractor as A
 from ncore.chaos.attractor import Attractor, blocks_of
-from ncore.chaos.equation import Pair, moved
+from ncore.chaos.equation import GOES_ON, Pair, begins, moved
 from ncore.chaos.spread import parts, spread
 
 
@@ -65,7 +65,7 @@ class Generator:
     def wake(self, key, s):
         """The state with what its draws remember of the day before."""
         s = s if isinstance(s, Pair) else Pair(s, None)
-        s = s._replace(hidden=None if self.keep is None else (jnp.asarray(True), self.m.nothing()))
+        s = s._replace(hidden=None if self.keep is None else (begins(s.hidden), self.m.nothing()))
         if not self.goes_on:
             return s._replace(born=None)
         return s._replace(born=self.m.residual._gauss(key) if s.last is None else self.m.residual.begin(s.last))
@@ -73,8 +73,8 @@ class Generator:
     def step(self, s, p, a=None, key=None):
         s = s if isinstance(s, Pair) else Pair(s, None)
         if self.keep is not None:
-            (new, h), k = s.hidden, jax.random.fold_in(jax.random.key(1) if key is None else key, 10**7 + 3)
-            h = jax.tree.map(lambda u, v: jnp.where(new, u, v), self.m.first(k, p), self.m.renew(jax.random.fold_in(k, 1), h, self.keep, p))
+            (which, h), k = s.hidden, jax.random.fold_in(jax.random.key(1) if key is None else key, 10**7 + 3)
+            h = jax.tree.map(lambda u, v: jnp.where(which > GOES_ON, u, v), self.m.first(k, p, which), self.m.renew(jax.random.fold_in(k, 1), h, self.keep, p))
         if key is None or not self.goes_on:
             day, born = self.m, s.born
         else:
@@ -83,7 +83,7 @@ class Generator:
         if self.keep is None:
             return s._replace(x=day.step(s.x, p, a, key), born=born)
         x, h = day.step_with(s.x, h, p, a, key)
-        return s._replace(x=x, born=born, hidden=(jnp.asarray(False), h))
+        return s._replace(x=x, born=born, hidden=(begins(GOES_ON), h))
 
     def blocks(self, s, p, a=None, prev=None):
         return self.m.blocks(s.x, p, None, prev.x if isinstance(prev, Pair) else prev) if self.needs_prev else self.m.blocks(s.x, p, None)
@@ -173,19 +173,23 @@ class Births(NamedTuple):
     unit: dict  # kind -> [Q]
     half: dict  # kind -> half the mean distance of two draws at the same state
     each: bool = False  # the numbers are scored one by one, as the change at every place, and not as one shape
+    begins: Any = None  # [n] how a run that keeps the waves beyond its grid begins there (``equation.begins``)
 
 
 def births(model, p, att: Attractor, rows, draws: int, key, shape, batch: int = 4, given=None) -> Births:
     """The births of the generated attractor: ``draws`` steps of the model from every state in ``rows``, less the step without chance. Or less the step of the equations
-    that are ``given``: all that these miss in a step, number by number."""
+    that are ``given``: all that these miss in a step, number by number; the model may then be a ``Generator``, and its runs begin as they do there."""
     rows = jnp.asarray(rows, jnp.int32)
+    bare, wake = (lambda s: s.x if isinstance(s, Pair) else s), getattr(model, "wake", None)  # noqa: E731
+    which = att.states.hidden if isinstance(att.states, Pair) else None
 
     def one(q):
         i, k = q
         x, now = jax.tree.map(lambda s: s[i], att.states), _params(p, att, i)
         if given is not None:
-            plain = given.step(x, now)
-            return x, jax.vmap(lambda kk: shape(jax.tree.map(jnp.subtract, model.step(x, now, None, kk), plain)))(jax.random.split(k, draws))
+            plain = given.step(bare(x), now)
+            begin = lambda kk: bare(x) if wake is None else wake(jax.random.fold_in(kk, 10**7), x)  # noqa: E731
+            return bare(x), jax.vmap(lambda kk: shape(jax.tree.map(jnp.subtract, bare(model.step(begin(kk), now, None, kk)), plain)))(jax.random.split(k, draws))
         plain = model.step(x, now, None, None)
         return plain, jax.vmap(lambda kk: shape(jax.tree.map(jnp.subtract, model.step(x, now, None, kk), plain)))(jax.random.split(k, draws))
 
@@ -194,7 +198,8 @@ def births(model, p, att: Attractor, rows, draws: int, key, shape, batch: int = 
     each = given is not None
     unit = {k: v.std() if each else v.std((0, 1)) + 1e-3 * v.std((0, 1)).max() + 1e-30 for k, v in made.items()}
     made = {k: v / unit[k] for k, v in made.items()}
-    return Births(states, np.asarray(rows), made, unit, {k: 0.5 * float(_apart(v, v, each).mean()) * draws / max(draws - 1, 1) for k, v in made.items()}, each)
+    return Births(states, np.asarray(rows), made, unit, {k: 0.5 * float(_apart(v, v, each).mean()) * draws / max(draws - 1, 1) for k, v in made.items()}, each,
+                  np.full(rows.shape[0], -1) if which is None else np.asarray(which[rows]))
 
 
 def _places(a, b):

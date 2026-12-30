@@ -174,7 +174,16 @@ class Pair(NamedTuple):
     born: Any = None  # the random numbers of the births, if they may have a memory (born.memory)
     last: Any = None  # [numbers of a state] what the last step has brought that nothing had foretold, if it is known (``Residual.yesterday``)
     own: Any = None  # [1 + versions] the random numbers of a member that has an equation of its own (own.*): that of its epsilon and those of its physics
-    hidden: Any = None  # (new, h) the waves beyond the grid of a run that does not forget them (beyond.kept), as ``lift`` gives a state; new: they are still to be drawn
+    hidden: Any = None  # (which, h) the waves beyond the grid of a run that does not forget them (beyond.kept), as ``lift`` gives a state; which: see ``begins``. In a bank only which
+
+
+GOES_ON = -2
+
+
+def begins(which=None):
+    """How a run that keeps the waves beyond its grid gets its first ones: a number from 0 on is that of its first day among the days whose hidden waves are known (``Earth.begun``), -1 leaves
+    it to ``Earth.first``. ``GOES_ON`` in a run: it has them."""
+    return jnp.asarray(-1 if which is None else which, jnp.int32)
 
 
 def moved(s, x, model):
@@ -297,8 +306,8 @@ class WithEquation:
     def open(self, s):
         """The pair ``s`` as the beginning of a run that keeps the waves beyond the grid, if this equation can: they are drawn in the first step, which knows the time of the year."""
         if self.kept is None or getattr(self.model, "beyond", None) is None or self.model.unseen is None:
-            return s
-        return s._replace(hidden=(jnp.asarray(True), self.model.nothing()))
+            return s if s.hidden is None else s._replace(hidden=None)
+        return s._replace(hidden=(begins(s.hidden), self.model.nothing()))
 
     def legal(self, c):
         """The coefficients ``c [.., K]`` within what they can mean: the forms of the births are not below 0, and a share is not above 1; the waves beyond the grid are followed
@@ -500,12 +509,12 @@ class WithEquation:
 
         last, own, hidden, full = s.last, s.own, s.hidden, lift(s.x)
         if hidden is not None:  # what the run holds beyond the grid; at its beginning its own if they are known (``Earth.hold``), or waves that the attractor holds there at this time of the year
-            (new, h), k = hidden, jax.random.key(1) if key is None else jax.random.fold_in(key, 10**7 + 3)
+            (which, h), k = hidden, jax.random.key(1) if key is None else jax.random.fold_in(key, 10**7 + 3)
             goes_on = self.model.renew(jax.random.fold_in(k, 1), h, jnp.clip(c[self.kept], 0.0, 1.0), p)
-            full = jax.tree.map(lambda v, u, w: v + (c[self.kept] > 0.0) * jnp.where(new, w, u), full, goes_on, self.model.first(k, p))
+            full = jax.tree.map(lambda v, u, w: v + (c[self.kept] > 0.0) * jnp.where(which > GOES_ON, w, u), full, goes_on, self.model.first(k, p, which))
         s = jax.lax.scan(one, Pair(full, s.slow, s.sway, s.born), keys)[0]
         if hidden is not None:
-            hidden = (jnp.asarray(False), jax.tree.map(jnp.subtract, s.x, lift(resolved(s.x))))
+            hidden = (begins(GOES_ON), jax.tree.map(jnp.subtract, s.x, lift(resolved(s.x))))
         s = s._replace(x=resolved(s.x), hidden=hidden)
         physics = () if own is None or own.shape[0] < 2 or "physics" not in self.owns else (c[self.owns["physics"]] * own[1:],)
         x = self.ops.finish(s.x, p, *physics) if hasattr(self.ops, "finish") else s.x
@@ -563,11 +572,12 @@ class Fit:
     KEEP = ("group", "det", "ran", "V", "err", "count", "skip")
 
     def __init__(self, eq: WithEquation, pairs: Pair, following, p, key, hold: float = 0.25, eps: float = 0.05, noise: float = 0.3, batch: int = 64, group=None,
-                 ridge: float = 1e-3, context=None, log=None, noise_pairs: int = 10**9, skip=(), share=None, beyond: str = "T31"):
+                 ridge: float = 1e-3, context=None, log=None, noise_pairs: int = 10**9, skip=(), share=None, beyond: str = "T31", again: int = 2):
         """``pairs``: states with their slow parts ``[n, ..]`` in order of time; ``following``: the states one step later.
         ``group [D]``: the numbers of the state that are weighed together (by wavenumber if not given), the groups ``skip`` not at
         all. ``noise_pairs``: how many of the pairs tell the spectrum of a noise. ``share``: a directory, for several processes that read the same pairs at the same time (``shared``).
-        ``beyond``: the grid of the term of this name."""
+        ``beyond``: the grid of the term of this name. ``again``: so many times a term is read once more, at the strength at which it does the most good by itself. A term that lives on what
+        it takes away (the memory term, a strong damping) holds itself back within a step: a unit of it read at the strength ``eps`` promises too much, and the fit makes the term too weak."""
         model, self.eq, self.lam = eq.model, eq, ridge
         n = jax.tree.leaves(following)[0].shape[0]
         of = (lambda i: p) if context is None else (lambda i: p._replace(context=context[i]))
@@ -595,14 +605,29 @@ class Fit:
         self.det, self.ran = np.nonzero(~eq.random & ~eq.form)[0], np.nonzero(eq.random)[0]
         say, size = log or (lambda *_: None), np.sqrt((r**2).sum(1).mean())
 
+        def alone(d):  # the strength at which a term does the most by itself, every wavenumber weighted as in the fit, and the share of the error that it takes off
+            learnt = np.flatnonzero(np.isfinite(r).all(1) & np.isfinite(d).all(1) & (np.arange(n) < int(n * (1.0 - hold))))
+            e, rd, dd = (self._by(v[learnt]) for v in (r**2, r * d, d**2))
+            g = (e > 1e-12 * e.max()) & ~self.skip
+            rd, dd = ((v[g] / e[g]).mean() for v in (rd, dd))
+            return (rd / dd, rd**2 / dd) if dd > 0 else (0.0, 0.0)
+
         def read(k):
             if k == eq.beyond:
                 d = (run(0, eq.following(beyond))(0.0 * unit[k]) - base) * w
                 say(f"{eq.term_names[k]}: it changes a step by {np.sqrt((d**2).sum(1).mean()) / size:.3g} of the error")
                 return dict(d=d)
             if not eq.random[k]:
-                d = (plain(eps * unit[k]) - base) * w / eps
-                say(f"{eq.term_names[k]}: a unit changes a step by {np.sqrt((d**2).sum(1).mean()) / size:.3g} of the error")
+                c, d = eps, (plain(eps * unit[k]) - base) * w / eps
+                for _ in range(again):
+                    best, good = alone(d)
+                    if not (best > 1.25 * c and good > 0.01):
+                        break
+                    new = (plain(min(best, 4.0 * c) * unit[k]) - base) * w / min(best, 4.0 * c)
+                    if not np.isfinite(new).all():
+                        break
+                    c, d = min(best, 4.0 * c), new
+                say(f"{eq.term_names[k]}: a unit changes a step by {np.sqrt((d**2).sum(1).mean()) / size:.3g} of the error, read at {c:.3g}")
                 return dict(d=d)
             m = calm(noise * unit[k]) if eq.terms[k].kind == "renew" else base  # a noise term: the spectrum of its draws and, for a renewal, what the forgetting alone does
             v = self._by(((noisy(noise * unit[k]) - m[some]) * w / noise) ** 2)
@@ -720,7 +745,7 @@ class Fit:
 
         most = np.minimum(np.log(np.maximum(m["e"][use].sum(), 1e-30) / np.maximum(V.sum(1), 1e-30)), 6.0)
         first = np.minimum(np.log(np.clip(variances(V, np.maximum(l0, 1e-30)), 1e-8, 1e2)), most)
-        best = min((minimize(f, first + d, jac=True, method="L-BFGS-B", bounds=[(-20.0, u) for u in most]) for d in (0.0, -2.0)), key=lambda q: q.fun)
+        best = min((minimize(f, first + d, jac=True, method="L-BFGS-B", bounds=[(min(-20.0, u - 5.0), u) for u in most]) for d in (0.0, -2.0)), key=lambda q: q.fun)
         s = np.exp(best.x)
         return np.where(s * V.sum(1) > 1e-5 * l0.sum(), s, 0.0)
 

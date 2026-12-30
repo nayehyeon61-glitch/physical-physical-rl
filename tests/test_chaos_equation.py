@@ -264,6 +264,15 @@ def test_the_fit_finds_the_strengths_that_made_the_pairs(box):
     assert right > wrong and right > 0
 
 
+def test_a_term_that_holds_itself_back_is_read_where_it_does_its_best(box):
+    m, eq, states = box
+    one = Q.WithEquation(m, eq.ops, [t for t in eq.terms if t.name == "z:back.2"], eq.tau, eq.every)
+    pairs = jax.tree.map(lambda v: v[20::12], eq.pairs(states, m.step_time))
+    nxt = jax.jit(jax.vmap(lambda s: one.step(s, P, jnp.asarray([0.3])).x))(pairs)
+    read = lambda again: float(Q.Fit(one, pairs, nxt, P, jax.random.key(4), again=again).strengths([0])[0])  # noqa: E731
+    assert read(0) < 0.26 and abs(read(2) - 0.3) < 0.02
+
+
 def test_the_generated_density_rewards_its_own_kind(box):
     m, eq, states = box
     apart = np.tile(np.exp(0.2 * np.arange(41))[:, None] * 1e-3, (1, m.shell.max() + 1))

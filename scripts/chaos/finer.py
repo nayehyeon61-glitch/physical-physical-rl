@@ -22,7 +22,8 @@ import numpy as np
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
 from ncore.chaos.era5 import Store  # noqa: E402
-from ncore.chaos.finer import Finer, parted  # noqa: E402
+from ncore.chaos.finer import Finer, parted, season, told  # noqa: E402
+from ncore.chaos.models.earth import EarthParams  # noqa: E402
 
 FINE = "https://storage.googleapis.com/weatherbench2/datasets/era5/1959-2022-6h-128x64_equiangular_conservative.zarr"
 FIELDS = {"u": "u_component_of_wind", "v": "v_component_of_wind", "T": "temperature", "ps": "surface_pressure"}
@@ -85,6 +86,12 @@ def run(a, say):
             say(f"{len(out)} {a.what}, {i + 1} of {len(blocks)} blocks; finite: {all(np.isfinite(o['after' if a.what == 'days' else 'path']).all() for o in out[-100:])}")
 
 
+def keep_hidden(file, grid, mountains, days, hidden):
+    """Writes the waves beyond the coarse grid of these days (states) in the form that ``Earth.hold`` reads."""
+    np.savez(file, grid=grid, mountains=np.asarray(mountains), day=np.asarray(days), context=season(days),
+             **{k: np.stack([np.asarray(getattr(h, k)) for h in hidden]) for k in ("vorticity", "divergence", "temperature_variation", "log_surface_pressure")})
+
+
 def hidden(a, say):
     """What days of ERA5 hold on the waves that the coarse grid cannot hold and ``--grid`` can. A forecast from the coarse grid's waves alone does not know them; it can begin with those of another day."""
     era = Blocks(a.url, a.cache)
@@ -103,9 +110,7 @@ def hidden(a, say):
         if len(out) % 20 < era.days // a.apart:
             say(f"{len(out)} days")
     days = np.array([d for d, _ in out])
-    year = 2.0 * np.pi * np.array([dt.date.fromordinal(int(d)).timetuple().tm_yday for d in days]) / 365.0
-    np.savez(a.out, grid=a.grid, mountains=np.asarray(two.high.oro)[..., :A, :B] * np.asarray(kept), day=days, context=np.stack([np.sin(year), np.cos(year)], -1).astype(np.float32),
-             **{k: np.stack([getattr(h, k) for _, h in out]) for k in ("vorticity", "divergence", "temperature_variation", "log_surface_pressure")})
+    keep_hidden(a.out, a.grid, np.asarray(two.high.oro)[..., :A, :B] * np.asarray(kept), days, [h for _, h in out])
     say(f"the waves of {len(days)} days from {dt.date.fromordinal(int(days.min()))} to {dt.date.fromordinal(int(days.max()))} that {a.grid} holds and the coarse grid does not (bank row 0 is {a.bank}, day {first})")
 
 
@@ -150,10 +155,60 @@ def analysed(a, say):
         if day[0] >= learn:
             starts.append(day[0] - first), paths.append(x[: a.horizon + 1]), begun.append(day[0]), hidden.append(jax.tree.map(lambda v: np.asarray(v[0]), h))
     np.savez(a.out, rows=np.concatenate(rows), now=np.concatenate(now), after=np.concatenate(after), starts=np.array(starts), paths=np.stack(paths), mountains=np.asarray(low.oro))
-    year = 2.0 * np.pi * np.array([dt.date.fromordinal(int(d)).timetuple().tm_yday for d in begun]) / 365.0
-    np.savez(a.unseen, grid=a.grid, day=np.array(begun), mountains=np.asarray(low.beyond.oro), context=np.stack([np.sin(year), np.cos(year)], -1).astype(np.float32),
-             **{k: np.stack([getattr(h, k) for h in hidden]) for k in ("vorticity", "divergence", "temperature_variation", "log_surface_pressure")})
+    keep_hidden(a.unseen, a.grid, low.beyond.oro, begun, hidden)
     say(f"{sum(map(len, rows))} pairs of ERA5's days, {len(starts)} paths of {a.horizon} days with what was beyond the grid at their beginning")
+
+
+def forecasts(a, say):
+    """What the core that follows the waves beyond its grid makes of a day of ERA5 when it is given the hidden waves that were there. From the blocks of ``states``, block by block into the
+    directory ``--out``, so that several runs can share them (``--stride``, ``--begin``). When every block is there, ``--pairs`` joins them on the waves of the coarse grid, the forecasts and what
+    ERA5 had instead, for ``learn_errors.py --pairs --follow``."""
+    out = pathlib.Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    low = twin(Blocks(a.url, a.cache)).low
+    low.hold(a.parts[1])
+    low.follow(a.grid, a.drain)
+    fine, files = low.beyond, sorted(pathlib.Path(a.parts[0]).glob("block*.npz"))
+    f = jax.jit(jax.vmap(lambda v, c: fine.flat(fine.step(fine.unflat(v), EarthParams(context=c)))))
+    todo = [q for q in files[a.begin::a.stride] if not (out / q.name).exists()]
+    for i, q in enumerate(todo):
+        g = np.load(q)
+        context = season(g["day"][:-1])
+        part = out / f"part{a.begin}.npz"
+        np.savez(part, day=g["day"][:-1], context=context, X=np.asarray(f(jnp.asarray(g["x"][:-1]), jnp.asarray(context))))
+        part.rename(out / q.name)
+        if i % 10 == 9 or i + 1 == len(todo):
+            say(f"{i + 1} of {len(todo)} blocks")
+    if not a.pairs or not all((out / q.name).exists() for q in files):
+        return
+    at = np.asarray(low.flat(low.resolved(fine.unflat(jnp.arange(fine.weight.shape[0], dtype=jnp.float32))))).round().astype(int)  # where the finer core keeps the coarse one's numbers
+    first, X, R, context, idx = dt.date.fromisoformat(a.bank).toordinal(), [], [], [], []
+    for q in files:
+        g, x = np.load(out / q.name), np.load(q)["x"][1:, at]
+        X.append(g["X"][:, at]), R.append(x - X[-1]), context.append(g["context"]), idx.append(g["day"] - first)
+    X, R, context, idx = (np.concatenate(v) for v in (X, R, context, idx))
+    good = np.isfinite(X).all(1) & np.isfinite(R).all(1) & ((idx < 0) | (idx <= a.bank_days - 3))
+    o = np.flatnonzero(good)[np.argsort(idx[good], kind="stable")]
+    np.savez(a.pairs, X=X[o], R=R[o], idx=idx[o], context=context[o], days=a.bank_days, drain=a.drain, lives=0.0, follow=a.grid, mountains=np.asarray(low.oro))
+    say(f"{len(o)} pairs of {len(idx)}")
+
+
+def past(a, say):
+    """Paths of the finer grid (``paths`` with a longer --horizon) whose first ``--past`` days are looked at only: what they tell of the waves beyond the coarse grid (``ncore.chaos.finer.told``) is
+    written to ``--unseen``, as what the day held with which a run begins, and the rest of the paths to ``--out``, for ``join``."""
+    low = twin(Blocks(a.url, a.cache)).low
+    low.hold(a.parts[1])
+    low.follow(a.grid, a.drain)
+    g, K = np.load(a.parts[0]), a.past
+    seasons = season(g["day"][:, None] + np.arange(K))
+    f = jax.jit(jax.vmap(lambda v, c, k: told(low, v, c, low.draw(k, EarthParams(context=c[0])))))
+    out, keys = [], jax.random.split(jax.random.key(a.begin), len(g["day"]))
+    for i in range(0, len(keys), 4):
+        h = f(jnp.asarray(g["path"][i:i + 4, :K]), jnp.asarray(seasons[i:i + 4]), keys[i:i + 4])
+        out += [jax.tree.map(lambda v: np.asarray(v[j]), h) for j in range(len(seasons[i:i + 4]))]  # noqa: B023
+        say(f"{len(out)} of {len(keys)} pasts of {K} days")
+    keep_hidden(a.unseen, a.grid, low.beyond.oro, g["day"] + K, out)
+    np.savez(a.out, what="paths", day=g["day"] + K, path=g["path"][:, K:])
 
 
 def join(a, say):
@@ -194,8 +249,9 @@ def join(a, say):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("what", choices=("days", "paths", "hidden", "states", "analysed", "join"))
-    ap.add_argument("parts", nargs="*", help="join: the files of days and paths; analysed: the directory of states and the file of hidden")
+    ap.add_argument("what", choices=("days", "paths", "hidden", "states", "analysed", "forecasts", "past", "join"))
+    ap.add_argument("parts", nargs="*", help="join: the files of days and paths; analysed, forecasts: the directory of states and the file of hidden; past: the file of paths and the file of hidden")
+    ap.add_argument("--past", type=int, default=4, help="past: how many days before the start are known")
     ap.add_argument("--out", required=True)
     ap.add_argument("--from", dest="first", default="2010-01-01")
     ap.add_argument("--to", dest="last", default="2019-12-20")
@@ -210,14 +266,14 @@ def main():
     ap.add_argument("--data", help="join: the bank of ERA5's days (scripts/chaos/era5_fetch.py)")
     ap.add_argument("--bank", default="2010-01-02", help="join: the day of the bank's first state")
     ap.add_argument("--bank-days", type=int, default=3651, help="analysed: how many days the bank has")
-    ap.add_argument("--unseen", help="analysed: where the hidden waves of the paths' first days are written")
-    ap.add_argument("--pairs", help="join: also write the pairs that flow matching learns from")
+    ap.add_argument("--unseen", help="analysed, past: where the hidden waves of the paths' first days are written")
+    ap.add_argument("--pairs", help="join, forecasts: also write the pairs that flow matching learns from")
     ap.add_argument("--drain", type=float, default=0.7)
     ap.add_argument("--follow", metavar="GRID", default="", help="join: the pairs are of the core that follows the waves beyond its grid on this finer one (Earth.follow)")
     a, t0 = ap.parse_args(), time.time()
     pathlib.Path(a.out).parent.mkdir(parents=True, exist_ok=True)
     say = lambda *v: print(f"{time.time() - t0:6.0f}s", *v, flush=True)  # noqa: E731
-    {"join": join, "hidden": hidden, "states": states, "analysed": analysed}.get(a.what, run)(a, say)
+    {"join": join, "hidden": hidden, "states": states, "analysed": analysed, "forecasts": forecasts, "past": past}.get(a.what, run)(a, say)
 
 
 if __name__ == "__main__":

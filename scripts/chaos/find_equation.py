@@ -20,6 +20,7 @@ cross-entropy method on the reward for the structures that are kept.
 """
 import argparse
 import copy
+import datetime as dt
 import itertools
 import json
 import pathlib
@@ -46,6 +47,7 @@ class Problem:
     """The given equations with the vocabulary under them, the attractor that rewards and the one that tests."""
     book = {}  # closures with the constants of the literature, for the test: {name: {term: strength}}
     given = None  # box: the given equations, whose step is taken off before the shape of what is new is looked at (``shaped``)
+    judge = None  # the flow matching model as it is run, if that is not simply ``generate.Generator(gen)``
 
     def __init__(self, eq, p, att, learn, test, fit, bands, a):
         self.eq, self.p, self.att, self.learn, self.test, self.fit, self.bands, self.a = eq, p, att, learn, test, fit, bands, a
@@ -246,7 +248,7 @@ def shaped(pb, a, run):
     forecast shows) and half what they look like when they are born (``generate.born_alike``)."""
     eq, b = pb.eq, pb.births
     now = jax.vmap(lambda i: generate._params(pb.p, pb.att, i))(jnp.asarray(b.rows))
-    starts = jax.vmap(lambda x: Q.Pair(x, x))(b.states)
+    starts = jax.vmap(lambda x, i: Q.Pair(x, x, hidden=i))(b.states, jnp.broadcast_to(Q.begins(b.begins), (len(b.rows),)))
     keys = jax.random.split(jax.random.key(17), (len(b.rows), a.born_draws))
 
     def looking(eq):
@@ -286,8 +288,10 @@ def voted(pb, a, run, begin, say, least: float = 1e-3):
     each = max(1, 8 // parts())
     plain = spread(lambda x, p: jax.lax.map(lambda q: pb.given.step(*q), (x, p), batch_size=each))(b.states, now)
     less = lambda u, v: jax.tree.map(jnp.subtract, u, v)  # noqa: E731
-    steps = pb.either(lambda eq: spread(lambda x, y, p, ks, c: jax.lax.map(lambda q: jax.vmap(lambda k: shape(less(eq.step(eq.open(Q.Pair(q[0], q[0])), q[2], q[4], k).x, q[1])))(q[3]), (x, y, p, ks, c), batch_size=each)))
-    look = lambda c: steps(pb.kind(c))(b.states, plain, now, keys_b, jnp.tile(c, (len(b.rows), 1)))  # noqa: E731
+    opened = lambda eq, x, i: eq.open(Q.Pair(x, x, hidden=i))  # noqa: E731
+    steps = pb.either(lambda eq: spread(lambda x, y, p, ks, c, i: jax.lax.map(lambda q: jax.vmap(lambda k: shape(less(eq.step(opened(eq, q[0], q[5]), q[2], q[4], k).x, q[1])))(q[3]), (x, y, p, ks, c, i), batch_size=each)))
+    which = jnp.broadcast_to(Q.begins(b.begins), (len(b.rows),))
+    look = lambda c: steps(pb.kind(c))(b.states, plain, now, keys_b, jnp.tile(c, (len(b.rows), 1)), which)  # noqa: E731
 
     def seen(c, keys, starts):
         ret, info = run(c, keys, starts)
@@ -296,14 +300,17 @@ def voted(pb, a, run, begin, say, least: float = 1e-3):
         place = np.stack([generate.in_place(b, look(jnp.asarray(q, jnp.float32))) for q in (c if c.ndim == 2 else c.mean(1))])  # [B, n]
         return by, place, info
 
-    say("the units of the votes are measured beside", {n: round(float(v), 3) for n, v in zip(eq.term_names, begin) if v})
-    rng = np.random.default_rng(5)
-    near = np.tile(begin, (9, 1))
-    near[1:] *= np.where(eq.form, 1.0, np.exp(0.07 * rng.normal(size=(8, eq.n_terms))))
-    starts = np.sort(rng.choice(pb.learn, a.episodes, replace=False))
-    by, place, _ = seen(near.astype(np.float32), jax.random.split(jax.random.key(23), len(starts)), starts)
-    error = lambda v: float(np.sqrt(np.mean([(q - v[0]).var(ddof=1) for q in v[1:]]) / v.shape[1]))  # noqa: E731
-    se = np.array([error(v) for v in by] + [error(place)])
+    if a.units:
+        se = np.array(a.units)
+    else:
+        say("the units of the votes are measured beside", {n: round(float(v), 3) for n, v in zip(eq.term_names, begin) if v})
+        rng = np.random.default_rng(5)
+        near = np.tile(begin, (9, 1))
+        near[1:] *= np.where(eq.form, 1.0, np.exp(0.07 * rng.normal(size=(8, eq.n_terms))))
+        starts = np.sort(rng.choice(pb.learn, a.episodes, replace=False))
+        by, place, _ = seen(near.astype(np.float32), jax.random.split(jax.random.key(23), len(starts)), starts)
+        error = lambda v: float(np.sqrt(np.mean([(q - v[0]).var(ddof=1) for q in v[1:]]) / v.shape[1]))  # noqa: E731
+        se = np.array([error(v) for v in by] + [error(place)])
     if not se.max() > 0:
         raise ValueError(f"the equation that sets the votes' units runs away: {dict(zip(eq.term_names, np.round(begin, 3).tolist()))}")
     w = 1.0 / np.hypot(se, least) / np.sqrt(len(se))
@@ -425,8 +432,14 @@ def globe(a, say):
     if a.finer:  # the judge may stand on another core than the equation; beside the learnt physics it is theirs
         core.cut(0.0 if a.given == "nothing" else gen.residual.drain)
         core.beyond = None
+    known_days = a.unseen and len(a.unseen) > 1 and pathlib.Path(a.unseen[1]).is_dir()  # the hidden waves of every day of ERA5: each run begins with its own
     if a.unseen:
-        core.hold(*a.unseen)
+        core.hold(*(a.unseen[:1] if known_days else a.unseen))
+    judge = generate.Generator(gen)
+    if a.judge_keeps:  # its errors were learnt from days that began with their own hidden waves: it keeps them too
+        gen.hold(a.unseen[0])
+        gen.follow(gen.residual.follow, gen.residual.drain)
+        judge = generate.Generator(gen, a.judge_keeps)
     truth = truth._replace(eps=a.start_error * truth.eps)
     learnt = lambda: (jax.tree.map(lambda v: v[:cut], truth.states), truth.context[:cut])  # noqa: E731
     pick = lambda names: tuple(v for v in Q.vocabulary(("z", "T"), second=False, births=True) if v.name[2:] in names and v.name[2:] not in a.without and v.name != "T:fric[m]")  # noqa: E731
@@ -463,27 +476,38 @@ def globe(a, say):
     H = a.test_horizon or a.horizon
     first, last = a.test_span or (cut + 2, n - H - 2)
     test = np.linspace(first, last, a.test_starts).astype(int)
+    beside = np.linspace(14, cut - 4, a.born).astype(int)  # the states at which the reward looks at a single step
     if a.finer:
         starts, test = rows[np.unique(np.linspace(0, np.searchsorted(rows, cut - a.horizon - 2) - 1, a.starts).astype(int))], begun[: a.test_starts]
+        beside = rows[np.linspace(0, np.searchsorted(rows, cut) - 1, a.born).astype(int)]
     begun = truth
     if a.yesterday:  # known at every start: what the day before it has brought that nothing had foretold
         rows = np.unique(np.concatenate([starts, test, np.linspace(12, cut - a.wander - 2, a.wanderers).astype(int), far_starts(starts, cut, a)]))
         pairs = pairs._replace(last=jnp.zeros((n, core.weight.size), jnp.float32).at[rows].set(gen.residual.yesterday(core, p, truth.states, truth.context, rows)))
         eq.lasts, begun = gen.residual.memory, truth._replace(states=pairs)
         say(f"what the day before {len(rows)} starts has brought")
+    if known_days:
+        from ncore.chaos.finer import held
+        own = np.unique(np.concatenate([starts, test, beside]))
+        low = copy.copy(core)
+        low.follow(a.beyond)
+        core.begun = gen.begun = held(low, a.unseen[1], own + dt.date.fromisoformat(a.bank).toordinal())
+        pairs = pairs._replace(hidden=jnp.full(n, -1, jnp.int32).at[own].set(jnp.arange(len(own))))
+        begun = truth._replace(states=pairs)
+        say(f"the waves beyond the grid of the {len(own)} days with which runs begin")
     f = pathlib.Path(a.out) / "density.npz"
     if f.exists():
         d = np.load(f)
         starts = d["starts"]
         dens = generate.Density(jnp.asarray(d["track"]), jnp.asarray(d["half"]), jnp.full(n, -1, jnp.int32).at[starts].set(jnp.arange(len(starts))), jnp.asarray(starts))
     else:
-        dens = generate.density(generate.Generator(gen), p, begun, starts, a.draws, a.horizon, jax.random.key(2), batch=2)
+        dens = generate.density(judge, p, begun, starts, a.draws, a.horizon, jax.random.key(2), batch=2)
         np.savez(f, track=np.asarray(dens.track), half=np.asarray(dens.half), starts=starts)
     say(f"the density of {len(starts)} starts, {dens.track.shape[2]} members, {a.horizon} days")
     runs = pathlib.Path(a.wandered or pathlib.Path(a.out) / "free_runs.npz")
     if not runs.exists() and not a.finer:  # the climate of the flow matching model: long runs from days of the learning years
         first = np.linspace(12, cut - a.wander - 2, a.wanderers).astype(int)
-        feats, _ = generate.wander(generate.Generator(gen), p, begun, first, a.wander, jax.random.key(3))
+        feats, _ = generate.wander(judge, p, begun, first, a.wander, jax.random.key(3))
         np.savez(runs, starts=first, **{f"f_{k}": np.swapaxes(v, 0, 1).astype(np.float32) for k, v in feats.items()})
         say(f"{a.wanderers} free runs of {a.wander} days")
     feats = first = None  # of the finer grid's world only the days after ERA5's are looked at, which are still where ERA5 is
@@ -495,14 +519,14 @@ def globe(a, say):
         f = pathlib.Path(a.births or pathlib.Path(a.out) / "births.npz")
         shape = eq.ops.everywhere if a.finer else eq.ops.shape
         if not f.exists():
-            made = generate.births(gen, p, truth, rows[np.linspace(0, np.searchsorted(rows, cut) - 1, a.born).astype(int)] if a.finer else np.linspace(14, cut - 4, a.born).astype(int), a.born_of, jax.random.key(4), shape,
+            made = generate.births(judge if a.judge_keeps else gen, p, begun if a.judge_keeps else truth, beside, a.born_of, jax.random.key(4), shape,
                                    given=core if a.finer else None)
             np.savez(f, rows=made.rows, **{f"s_{k}": v for k, v in made.shape.items()}, **{f"u_{k}": v for k, v in made.unit.items()}, **{f"h_{k}": v for k, v in made.half.items()},
                      **{f"x_{i}": np.asarray(v) for i, v in enumerate(jax.tree.leaves(made.states))})
         w = np.load(f)
         of = lambda q: {k[2:]: w[k] for k in w.files if k.startswith(q)}  # noqa: E731
         x = jax.tree.unflatten(jax.tree.structure(jax.tree.map(lambda v: v[0], truth.states)), [jnp.asarray(w[f"x_{i}"]) for i in range(len(of("x_")))])
-        made = generate.Births(x, w["rows"], of("s_"), of("u_"), {k: float(v) for k, v in of("h_").items()}, bool(a.finer))
+        made = generate.Births(x, w["rows"], of("s_"), of("u_"), {k: float(v) for k, v in of("h_").items()}, bool(a.finer), np.asarray(pairs.hidden)[w["rows"]] if known_days else None)
         say(f"what the attractor gives birth to at {len(made.rows)} states, {a.born_of} draws")
     truth = truth._replace(states=pairs)
     att = generate.generated(truth, dens, feats, first, skip=30)
@@ -516,7 +540,7 @@ def globe(a, say):
         say("the box's equation on the globe:", book)
     known["hyperviscosity"] = ["z:hyper.one", "T:hyper.one"]
     pb = Problem(eq, p, att, starts, test, fit, bands, a)
-    pb.book, pb.births, pb.given = book, made, core if a.finer else None
+    pb.book, pb.births, pb.given, pb.judge = book, made, core if a.finer else None, judge
     return pb, truth, known, gen
 
 
@@ -582,7 +606,11 @@ def options():
     ap.add_argument("--beyond", metavar="GRID", default="", help="globe, with --finer: puts a term into the vocabulary that has an equation of its own, the waves beyond the grid followed on this finer one "
                     "for a day (z:beyond, Earth.follow)")
     ap.add_argument("--unseen", nargs="+", metavar="FILE", help="globe, with --beyond: what days of ERA5 hold on the waves beyond the grid (scripts/chaos/finer.py hidden); the term beyond.kept is then among the "
-                    "options: a run begins with such waves and keeps them from step to step")
+                    "options: a run begins with such waves and keeps them from step to step. Then, where they are known, what the days themselves held with which the runs begin: a file of the same kind, or the "
+                    "directory of scripts/chaos/finer.py states")
+    ap.add_argument("--judge-keeps", type=float, help="globe, with --unseen: the --errors were learnt from days that began with their own waves beyond the grid (finer.py forecasts), so the flow matching model "
+                    "has them too, and keeps this share of those at the edge of the grid from day to day (.77 is ERA5's, Earth.renew)")
+    ap.add_argument("--bank", default="2010-01-02", help="globe, with --unseen: the day of the bank's first state")
     ap.add_argument("--given", choices=("season", "physics", "nothing"), default="season", help="globe: what stands beside the primitive equations: the errors that come back every year, or also "
                     "the part of the errors that the state of the air foretells (P + N, as in NeuralGCM)")
     ap.add_argument("--depth", type=float, nargs=2, default=(0.0, 0.0), metavar=("z", "T"), help="globe: over which depth, in sigma, the random eddies of the vorticity and "
@@ -600,10 +628,18 @@ def options():
     ap.add_argument("--only-test", nargs="*", help="no search: test the known equations and these (terms joined by +; hyper.one=0.015+renew.8=0.5 for strengths other than those of the fit)")
     ap.add_argument("--test-span", type=int, nargs=2, metavar=("FIRST", "LAST"), help="globe: days between which the test begins (the last fifth, which nothing was "
                     "learnt from, if not given); for a choice that must not see the test, days of the pairs that ``learn_errors.py`` only looked at")
+    ap.add_argument("--units", type=float, nargs=4, metavar="SE", help="with --votes: the standard errors of the parts as an earlier search has measured them; with --only-test: score the "
+                    "equations as that search does")
     ap.add_argument("--brief", action="store_true", help="test only the given equations and what was found; with --only-test: only on the days that nothing was learnt from")
     ap.add_argument("--no-flow", action="store_true", help="do not test the flow matching model once more")
     ap.add_argument("--known", nargs="*", help="with --only-test: which of the known equations beside the given one alone (all if not given)")
     return ap
+
+
+def episodes(pb, a):
+    """The noise and the starts of the search, a fixed set, large enough not to be learnt by heart; and the generator that has chosen them."""
+    rng = np.random.default_rng(a.seed)
+    return rng, jax.random.split(jax.random.key(a.seed + 5), a.episodes), np.sort(rng.choice(pb.learn, a.episodes, replace=False))
 
 
 def parsed(ap):
@@ -631,6 +667,10 @@ def main():
             laws[q] = law_of(q.split("@")[0], index, pb.fit)
         for k, c in laws.items():
             say(f"{k:28s} {({short[i]: round(float(c[i]), 4) for i in np.nonzero(c)[0]})}  one step: takes off {np.round(pb.fit.taken(c, pb.bands), 3)}  likelihood {pb.fit.score(c):.3f}")
+        if a.votes and a.units:  # as a search with these options scores them: the same starts, noise and units
+            ret, info = voted(pb, a, pb.runner(pb.att, a.members, a.horizon, a.batch), None, say)(np.stack(list(laws.values())), *episodes(pb, a)[1:])
+            for i, (k, c) in enumerate(laws.items()):
+                say(f"{k:28s} score {ret[i].mean() - a.penalty * np.count_nonzero(c):.2f} (return {ret[i].mean():.2f}); its votes {np.round(info['votes'][:, i], 1).tolist()}")
         res = judge_all(pb, truth, gen, laws, a, say)
         json.dump(dict(args=vars(a), laws={k: v.tolist() for k, v in laws.items()}, terms=names, test=res), open(out / "known.json", "w"), indent=1)
         if a.brief:
@@ -648,10 +688,7 @@ def main():
         run = voted(pb, a, run, pb.fit.strengths([index[x] for x in a.begin[0].split("+")]), say)
     elif a.born:
         run = shaped(pb, a, run)
-    rng = np.random.default_rng(a.seed)
-    # the same episodes for every structure of a round would be learnt by heart: a fixed set for the search, large enough
-    look = np.sort(rng.choice(pb.learn, a.episodes, replace=False))
-    keys = jax.random.split(jax.random.key(a.seed + 5), a.episodes)
+    rng, keys, look = episodes(pb, a)
 
     smooth = np.array([v.kind in ("hyper", "die") for v in eq.terms])
     held = {index[k]: float(v) for k, v in (q.split("=") for q in a.held)} | ({} if eq.beyond is None else {eq.beyond: 1.0})
@@ -822,7 +859,7 @@ def judge_all(pb, truth, gen, laws, a, say):
     pb.eq = follows
     first = next(iter(laws))
     if not a.no_flow:
-        env = EnsembleEnv(generate.Generator(gen), pb.p, EnvConfig(horizon=H, clip=5.0, centred=a.around == "analysis", **DENSITY), None, a.members)
+        env = EnsembleEnv(pb.judge or generate.Generator(gen), pb.p, EnvConfig(horizon=H, clip=5.0, centred=a.around == "analysis", **DENSITY), None, a.members)
         each = max(1, a.batch // parts())
         f = spread(lambda k, i: jax.lax.map(lambda q: (lambda tr, info, ret: (ret, info))(*env.rollout(lambda c, o: c, jnp.zeros(gen.n_terms), q[0], truth, q[1])), (k, i), batch_size=each))
         ret, info = f(jax.random.split(jax.random.key(7), len(pb.test)), jnp.asarray(pb.test, jnp.int32))

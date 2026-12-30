@@ -1,6 +1,8 @@
 """A world without missing physics (``ncore.chaos.finer``): the same equations on two grids, and the memory term of stage 1 as a term of the globe's equation. A few hours of the model, about a
 minute on a CPU."""
+import copy
 import datetime as dt
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -10,7 +12,7 @@ pytest.importorskip("dinosaur")
 import jax.numpy as jnp  # noqa: E402
 
 from ncore.chaos import generate  # noqa: E402
-from ncore.chaos.finer import Finer, in_place  # noqa: E402
+from ncore.chaos.finer import Finer, in_place, season, told  # noqa: E402
 from ncore.chaos.models.earth import Earth, EarthParams, GlobeOps, bank  # noqa: E402
 
 LEVEL = np.array([50, 200, 500, 850, 1000.0]) * 100.0
@@ -183,6 +185,11 @@ def test_a_run_begins_with_waves_beyond_the_grid_and_keeps_them(tmp_path):
     step = np.abs(of(far.model.resolved(Z)) - of(x)).max()
     np.testing.assert_allclose(of(one.x), of(far.model.resolved(Y)), atol=2e-4 * step)
     np.testing.assert_allclose(of(two.x), of(far.model.resolved(Z)), atol=2e-4 * step)
+    # who knows the days before knows them too: the seen waves are put back every day to what they were (here to where the run was anyhow), the hidden ones live on
+    path = jnp.stack([m.flat(x), m.flat(far.model.resolved(Y))])
+    after = jax.jit(lambda v: told(far.model, v, jnp.stack([p.context] * 2), type(x)(**{k: jnp.asarray(u[0]) for k, u in h.items()})))(path)
+    np.testing.assert_allclose(np.asarray(after.vorticity), np.asarray(Z.vorticity - far.model.lift(far.model.resolved(Z)).vorticity), atol=2e-4 * size)
+    np.testing.assert_allclose(season([dt.date(2011, 1, 1).toordinal(), dt.date(2012, 12, 31).toordinal()]), [[np.sin(2 * np.pi / 365), np.cos(2 * np.pi / 365)]] * 2, atol=1e-6)
     g = generate.Generator(far.model, 1.0)  # the flow matching model does it in the same way (here one that knows no errors)
     first = jax.jit(g.step)(g.wake(jax.random.key(0), x), p, None, jax.random.key(1))
     np.testing.assert_allclose(of(first.x), of(one.x), atol=2e-4 * step)
@@ -195,7 +202,26 @@ def test_a_run_begins_with_waves_beyond_the_grid_and_keeps_them(tmp_path):
     np.testing.assert_allclose(of_v(m.renew(jax.random.key(3), b, 1.0, p)), of_v(b), atol=1e-6 * size)
     keep = 0.8 ** ((l / 21.0) ** 2.9)  # the smaller a wave, the sooner it is renewed
     np.testing.assert_allclose(of_v(m.renew(jax.random.key(3), b, 0.8, p)) - of_v(mean), keep * (of_v(b) - of_v(mean)) + np.sqrt(1.0 - keep**2) * (of_v(a) - of_v(mean)), atol=1e-6 * size)
-    # a run begins with its own hidden waves where they are known
+    # a run begins with its own hidden waves where they are known: told by the number that its state has in the bank,
+    states = jax.tree.map(lambda v: jnp.stack([v, v]), x)
+    days = Q.Pair(states, states, hidden=jnp.array([1, -1]))
+    known = copy.copy(far)
+    known.model = copy.copy(far.model)
+    known.model.begun = dict(m.unseen)  # the two days as those of the runs
+    known.model.begun["context"] = jnp.array([[1.0, 0.0], [1.0, 0.0]])  # the time of the year does not tell them apart
+    row = lambda i: jax.tree.map(lambda v: v[i], days)  # noqa: E731
+    fifth = jax.tree.map(jnp.add, far.model.lift(x), type(x)(**{k: jnp.asarray(v[1]) for k, v in h.items()}))
+    own = jax.jit(known.step)(known.wake(jax.random.key(0), row(0)), p, jnp.array([1.0, 1.0]), jax.random.key(1))
+    np.testing.assert_allclose(of(own.x), of(far.model.resolved(whole(fifth))), atol=2e-4 * step)
+    assert int(own.hidden[0]) == Q.GOES_ON and eq.wake(jax.random.key(0), row(0)).hidden is None
+    g = generate.Generator(known.model, 1.0)
+    np.testing.assert_allclose(of(jax.jit(g.step)(g.wake(jax.random.key(0), row(0)), p, None, jax.random.key(1)).x), of(own.x), atol=2e-4 * step)
+    att = SimpleNamespace(states=days, context=jnp.stack([p.context] * 2))
+    b = generate.births(g, p, att, [0, 1], 2, jax.random.key(5), lambda v: {"all": m.flat(v)}, given=m)
+    assert b.begins.tolist() == [1, -1] and not isinstance(b.states, Q.Pair)
+    added = (of(own.x) - np.asarray(m.flat(m.step(x, p))) * np.asarray(m.weight)) / np.asarray(m.weight)
+    np.testing.assert_allclose(b.shape["all"][0, 0] * b.unit["all"] * np.asarray(m.weight), added * np.asarray(m.weight), atol=4e-4 * step)
+    # or by the time of the year
     np.savez(tmp_path / "begun.npz", grid="T31", mountains=hill, context=np.array([[0.0, 1.0]]), **{k: v[1:] for k, v in h.items()})
     m.hold(tmp_path / "unseen.npz", tmp_path / "begun.npz")
     np.testing.assert_array_equal(of_v(m.first(jax.random.key(0), p)), h["vorticity"][1])
