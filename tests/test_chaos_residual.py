@@ -117,6 +117,57 @@ def test_the_deaths_in_what_is_foretold_are_not_given(tmp_path):
     assert off(made(), r[m:]) < 0.12 and off(made(dies=False), (r - (keep - 1.0) * x)[m:]) < 0.12
 
 
+def test_what_is_lost_beside_the_deaths_is_given(tmp_path):
+    """Three scales, two variables. The truth takes 0.3 from both variables of the smallest scale (a death), 0.2 more from its second variable, and 0.1 from all of the largest scale, which is
+    too large for a death. The mean reads one large pattern and sees none of it. The given equations get the last two and leave the first."""
+    rng, n, m = np.random.default_rng(3), 6000, 3000
+    x = rng.normal(size=(n, 12)) * np.r_[3.0, np.ones(11)] / Toy.weight
+    keep = np.where(Toy.wavenumber == 1, 0.9, 1.0) * np.where(Toy.wavenumber == 3, 0.7, 1.0) * np.where((Toy.wavenumber == 3) & (Toy.part == 1), 0.8, 1.0)
+    r = (keep - 1.0) * x + 0.1 * rng.normal(size=(n, 12)) / Toy.weight
+    res = Residual(Toy, ((1, 1), (2, 2), (3, 3)))
+    res.fit(x[:m], r[:m], None, jax.random.key(0), patterns=10, state_patterns=1, flow_patterns=2, flow_state=1, steps=0)
+    given = lambda q: np.stack([np.asarray(q.increment(v, None, dies=False)) for v in jnp.asarray(x[m:m + 200], jnp.float32)]) + x[m:m + 200]  # noqa: E731
+    before = given(res)
+    found = res.let_fade(x[m:], r[m:], None, None, np.ones(12, bool), Toy.part, small=3)
+    assert found["dies"][3] == pytest.approx(0.3, abs=0.02) and found["dies"][1] == found["dies"][2] == 0.0
+    wants = np.where(Toy.wavenumber == 1, 0.9, 1.0) * np.where((Toy.wavenumber == 3) & (Toy.part == 1), 0.8, 1.0)
+    rest = np.r_[1, 3:12]  # the first number is in the pattern that the mean reads, and what it loses is known there; the third has a rate with it
+    assert np.allclose(np.asarray(res.fades)[rest], wants[rest], atol=0.03)
+    res.save(tmp_path / "e.npz")
+    after = given(Residual.load(tmp_path / "e.npz"))
+    assert np.allclose((after * before).sum(0) / (before**2).sum(0), np.asarray(res.fades), atol=1e-3)
+    assert np.allclose(np.asarray(res.increment(jnp.asarray(x[m], jnp.float32), None)), before[0] - x[m], atol=1e-4 * np.abs(x[m]).max())  # the generating model has its own deaths
+
+
+def test_the_memory_of_the_errors_is_counted_once(tmp_path):
+    """Waves that lose 0.1 in a step and errors that remember 0.4 of the step before. A regression on the state alone finds waves that live longer, (a + rho) / (1 + a rho) instead of a, and with
+    errors that remember on top of them the free runs have more than twice the energy of the truth. With the borrowed life given back they have the truth's."""
+    rng, a, rho, n, m = np.random.default_rng(5), 0.9, 0.4, 24000, 16000
+
+    def run(live, start=None):
+        x, e, out = np.zeros(12), np.zeros(12), []
+        for z in rng.normal(size=(n, 12)):
+            out.append(x)
+            e = rho * e + z
+            x = live(x) + e
+        return np.array(out)
+
+    x = run(lambda v: a * v) / Toy.weight
+    res = Residual(Toy, ((1, 1), (2, 2), (3, 3)))
+    res.fit(x[:m], x[1:m + 1] - x[:m], None, jax.random.key(0), patterns=10, state_patterns=12, flow_patterns=2, flow_state=1, lam=1e-4, steps=0)
+    found = res.give_back(x[m:-1], x[m + 1:] - x[m:-1], None, None, Toy.part)
+    want = (a + rho) / (1.0 + a * rho) - a
+    assert np.allclose(np.array(found["borrowed"])[:, 1:], want, atol=0.012) and np.allclose(np.array(found["remembers"])[:, 1:], rho, atol=0.05)
+    res.save(tmp_path / "e.npz")
+    again, zero = Residual.load(tmp_path / "e.npz"), np.zeros(12, np.float32)
+    by = lambda q: (lambda M: (lambda v: v + M @ (v / Toy.weight) * Toy.weight))(np.stack([np.asarray(q.increment(jnp.asarray(e), None)) - np.asarray(q.increment(jnp.asarray(zero), None))  # noqa: E731
+                                                                                          for e in np.eye(12, dtype=np.float32)], -1))
+    energy = lambda v: float((v[200:] ** 2).mean())  # noqa: E731
+    truth, once = energy(x * Toy.weight), energy(run(by(again)))
+    again.borrowed = None
+    assert once == pytest.approx(truth, rel=0.12) and energy(run(by(again))) > 1.8 * truth
+
+
 def test_the_law_is_one_at_rest_and_sees_scales_only_by_numbers_without_units():
     turn, size = jnp.asarray([0.1, 0.7, 0.7]), jnp.asarray([0.3, 0.3, 0.6])
     season, noise, mean = law(jnp.zeros(len(LAW)), turn, size)

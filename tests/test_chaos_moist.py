@@ -14,7 +14,7 @@ WATER = Water(N2=1.0, lam=3.0, te=8.0)
 def spun():
     """A coarse moist layer that has run for a while, with all its terms."""
     m = Moist(24, WATER, dt=0.0125, inside=Inside(0.4, 0.4, 1.0, 0.1, 1.0, 0.3))
-    c = jnp.array([0.015, 0.6, 1.0, 1.0])
+    c = jnp.array([0.015, 0.6, 1.0, 1.0, 0.5])
     s = jax.vmap(m.begin)(jax.random.split(jax.random.key(0), 3))
 
     @jax.jit
@@ -50,7 +50,7 @@ def test_heat_stirs_the_air_only_where_it_condenses_and_adds_none_on_average():
 def test_without_strengths_the_terms_do_nothing(spun):
     m, _, x, _ = spun
     s = State(x[0, -1], jnp.zeros((24, 24)))
-    a, b, c = m.step(s), m.step(s, jnp.zeros(4)), m.step(s, jnp.zeros(4), jax.random.key(3))
+    a, b, c = m.step(s), m.step(s, jnp.zeros(5)), m.step(s, jnp.zeros(5), jax.random.key(3))
     assert float(jnp.abs(a.x - b.x).max()) < 1e-3 * float(jnp.abs(a.x).max())
     assert float(jnp.abs(a.x - c.x).max()) < 1e-3 * float(jnp.abs(a.x).max())
 
@@ -65,6 +65,28 @@ def test_renewed_eddies_keep_their_energy_and_what_they_carry(spun):
     small = m.shell >= m.k_c - 1
     moved = lambda pick: float((jnp.abs(y - x[0, -1]) ** 2 * pick).sum() / (jnp.abs(x[0, -1]) ** 2 * pick * len(y)).sum())  # noqa: E731
     assert moved(small) > 0.5 > 0.05 > moved((m.shell <= 3) & (m.shell > 0))  # the small ones are renewed and the large ones stay
+
+
+def test_what_is_born_makes_no_rain_and_keeps_the_water(spun):
+    m, _, x, _ = spun
+    top = jnp.maximum(m.g.ifft(x[0, -1, 2]), 0.0)
+    wet = lambda q: jnp.maximum(m.g.ifft(q) - top, 0.0).mean()  # noqa: E731
+    keys = jax.random.split(jax.random.key(6), 40)
+    held = jax.vmap(lambda k: m.renewed(x[0, -1], 5.0, k)[2])(keys)
+    m.limit = False
+    free = jax.vmap(lambda k: m.renewed(x[0, -1], 5.0, k)[2])(keys)
+    m.limit = True
+    assert float(jax.vmap(wet)(held).mean()) < 0.35 * float(jax.vmap(wet)(free).mean())  # what is left are the waves that the grid does not hold
+    level = lambda q: m.g.ifft(q).mean(0)  # noqa: E731
+    np.testing.assert_allclose(np.asarray(jax.vmap(level)(held).mean(0)), np.asarray(jax.vmap(level)(free).mean(0)), atol=0.02)  # as much water at every height
+
+
+def test_the_wind_gets_back_the_energy_that_the_mixing_takes(spun):
+    m, _, x, _ = spun
+    x = x[0, -1]
+    power = lambda c: float(-(jnp.real(jnp.conj(m.g.inv_lap(x[0])) * m.rate(x, jnp.array(c))[0]) * m.twice).sum() / m.n**4)  # noqa: E731
+    none, mixed, back = power([0.0] * 5), power([0.05, 0.0, 0.0, 0.0, 0.0]), power([0.05, 0.0, 0.0, 0.0, 1.0])
+    assert mixed < none - 1e-3 and back == pytest.approx(none, abs=0.02 * (none - mixed))
 
 
 def test_the_energy_that_the_track_and_the_balances_tell_is_the_same(spun):
@@ -89,7 +111,7 @@ def test_the_reward_knows_the_strength_of_the_hidden_heat(spun):
     game = Game(m, Truth(x, b), horizon=6, marks=(2, 4))
     starts = game.starts[::9][:12]
     keys = jax.random.split(jax.random.key(5), len(starts))
-    arms = np.stack([np.tile(np.asarray(v, float), (len(starts), 4, 1)) for v in (c, [0.015, 0.6, 0.0, 0.0], [0.015, 0.6, 3.0, 1.0])])
+    arms = np.stack([np.tile(np.asarray(v, float), (len(starts), 4, 1)) for v in (c, [0.015, 0.6, 0.0, 0.0, 0.5], [0.015, 0.6, 3.0, 1.0, 0.5])])
     worth, ret, team = game.run(arms, keys, starts)
     assert worth.shape == (3, len(starts), 4, 3) and np.isfinite(worth).all()
     right, none, much = team.mean(1)

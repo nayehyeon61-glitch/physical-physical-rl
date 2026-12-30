@@ -115,6 +115,8 @@ class Residual:
     paces = None  # [2, D] the two rates of the forecast's waves that the size of a draw goes with (``keep_pace``)
     wide = None  # what the neighbours foretell (``ncore.chaos.wide.Wide``)
     spared = None  # [D] the share of the forecast's waves that the foretold part takes away: deaths too (``find_deaths``)
+    fades = None  # [D] the share that the given equations leave of the forecast's waves, the deaths aside (``let_fade``)
+    borrowed = None  # [D] the share of a wave that the foretold part keeps alive in the place of the errors' memory (``give_back``)
     own = None  # by how much the physics of the members of an ensemble depart from the one foretold here (``ncore.chaos.wide.Versions``)
 
     # ---- learning
@@ -295,6 +297,27 @@ class Residual:
         self.spared = jnp.asarray(np.where(waves, share.min(0)[self.wavenumber], 0.0), jnp.float32)
         return dict(variables=share.round(3).tolist(), spared=share.min(0).round(3).tolist())
 
+    def let_fade(self, x, r, context, model, waves, kind, small: int) -> dict:
+        """What the given equations lose. Without the deaths (``find_deaths``, ``let_die``) they keep every wave whole, also where the truth takes something away that is no
+        death: from one variable alone, as from the divergence at every scale, or from waves that are too large to die in the turbulence of the day. It is little in a day
+        (some per cent of the energy) and much in a season: the planetary waves of free runs had a fifth too much energy. With the departures of the truth, Y, and of the
+        given equations' forecast, F, from the season's mean state
+
+            Y = keep F + e,    keep = <Y F> / <F F> = death x fades,
+
+        for every variable and wavenumber. The death is what the variables of a wave with a wavenumber of ``small`` or more have in common, as in ``find_deaths``, and is
+        for the equation to find. The rest is physics and is given. ``x, r``: pairs that the nets have not learnt; ``waves [D]``, ``kind [D]`` as in ``find_deaths``."""
+        season, mean, _, _ = self.parts(x, r, context, model)
+        X = np.asarray(x) - np.asarray(harmonics(context)) @ np.asarray(self.clim)
+        F, Y = X + mean + (0.0 if self.spared is None else np.asarray(self.spared) * X), X + np.asarray(r) - season
+        size = int(self.wavenumber.max()) + 1
+        g, w2 = np.asarray(kind) * size + self.wavenumber, self.weight**2 * np.asarray(waves)
+        by = lambda a, b: np.bincount(g, (np.asarray(a, np.float64) * b).mean(0) * w2, minlength=(int(np.max(kind)) + 1) * size)  # noqa: E731
+        keep = np.clip(by(Y, F) / np.maximum(by(F, F), 1e-30), 1e-3, 1.0).reshape(-1, size)
+        death = np.where(np.arange(size) >= small, keep.max(0), 1.0)
+        self.fades = jnp.asarray(np.where(waves, (keep / death).ravel()[g], 1.0), jnp.float32)
+        return dict(loses=(1.0 - keep).round(4).tolist(), dies=(1.0 - death).round(4).tolist(), fades=(1.0 - keep / death).round(4).tolist())
+
     def remember(self, first, then, kind) -> dict:
         """The memory. Two draws of the density have nothing to do with each other, and the errors of two days in ERA5 do: a process that the
         model does not have goes on for some days. An ensemble without it is too sure of itself in the second week, for errors that go the same way
@@ -309,6 +332,37 @@ class Residual:
         both = by(first, then) / np.maximum(np.sqrt(by(first, first) * by(then, then)), 1e-30)
         self.memory = jnp.asarray(np.clip(both, 0.0, 0.95).ravel()[g], jnp.float32)
         return dict(remembers=np.clip(both, 0.0, 0.95).round(3).tolist())
+
+    def give_back(self, x, r, context, model, kind, rounds: int = 20) -> dict:
+        """The memory, counted once. The errors of two days go the same way (``remember``), and the state of today holds the error of yesterday. So a regression of today's
+        error on today's state that is told nothing of yesterday's error takes the memory of the errors for a longer life of the waves themselves (of waves that keep a and errors that
+        keep rho in a day it finds (a + rho) / (1 + a rho) and not a). Draws with a memory on top of such waves count it twice, and the waves that live longest pile up.
+        What the regression left, e, is the true error E less the life that was borrowed, e = E - b X, and at every wavenumber (with its two neighbours) b and rho follow from
+
+            E(t) = rho E(t-1) + new,    where the new part has nothing to do with X(t) or with E(t-1).
+
+        b X, less what e itself still loses of X, is taken off wherever the foretold part is used (``increment``); the memory is for the draws, or for the births of the equation.
+        The deaths are left out of e first, e = Y - keep F as in ``let_fade``. ``x, r, context``: the forecasts of days in a row and their errors, which the nets have not learnt; ``kind [D]``: the numbers that share a memory."""
+        season, mean, _, _ = self.parts(x, r, context, model)
+        X = np.asarray(x) - np.asarray(harmonics(context)) @ np.asarray(self.clim)
+        F, Y = X + mean + (0.0 if self.spared is None else np.asarray(self.spared) * X), X + np.asarray(r) - season
+        size = int(self.wavenumber.max()) + 1
+        n, g, w2 = (int(np.max(kind)) + 1) * size, np.asarray(kind) * size + self.wavenumber, self.weight**2
+        by = lambda a, b: np.bincount(g, (np.asarray(a, np.float64) * b).mean(0) * w2, minlength=n)  # noqa: E731
+        near = lambda v: (lambda q: q[:, 1:-1] + 0.5 * (q[:, :-2] + q[:, 2:]))(np.pad(v.reshape(-1, size), ((0, 0), (1, 1))))  # noqa: E731
+        e = Y - np.clip(by(Y, F) / np.maximum(by(F, F), 1e-30), 0.0, 1.0)[g] * F
+        X0, X1, e0, e1 = X[:-1], X[1:], e[:-1], e[1:]
+        x11, x01, x00, xe11, xe10, xe00, xe01, ee00, ee01 = (near(by(*v)) for v in ((X1, X1), (X0, X1), (X0, X0), (X1, e1), (X1, e0), (X0, e0), (X0, e1), (e0, e0), (e0, e1)))
+        x11, b = np.maximum(x11, 1e-30), 0.0
+        for _ in range(rounds):
+            c, d = xe10 + b * x01, np.maximum(ee00 + 2.0 * b * xe00 + b**2 * x00, 1e-30)
+            p, q = xe11 + b * x11, ee01 + b * (xe10 + xe01) + b**2 * x01
+            rho = (q - p * c / x11) / np.maximum(d - c**2 / x11, 1e-30)
+            b = np.clip(b + (rho * c - p) / x11, 0.0, 0.3)
+        lost = -xe11 / x11  # what a wave loses without any memory is no part of it
+        share = np.where(d < 0.5 * x11, np.clip(b - lost, 0.0, None), 0.0)  # where a day's error is half of the state there is no life to speak of
+        self.borrowed = jnp.asarray(share.ravel()[g], jnp.float32)
+        return dict(remembers=rho.round(3).tolist(), borrowed=share.round(4).tolist())
 
     def keep_pace(self, x, context, waves) -> dict:
         """The pace. The density of the draws has the same size on every day, for a net that sees one column knows nothing of the globe's day. In
@@ -403,7 +457,7 @@ class Residual:
         """The change of the state ``[D]`` at the end of a step, from the forecast's vector ``x``: ``season`` times the
         season's part, ``learnt`` times the part that the forecast foretells and, with a ``key``, a draw of what is left
         with the strength ``noise``. The strengths are numbers or one for every wavenumber ``[l]``. ``actor``: other
-        weights for the column's mean net; ``dies``: False leaves out the deaths (``let_die``, ``find_deaths``); ``gauss``: what the draw starts from
+        weights for the column's mean net; ``dies``: False leaves out the deaths (``let_die``, ``find_deaths``) and leaves what is lost beside them (``let_fade``); ``gauss``: what the draw starts from
         (``go_on``; not with a flow of the globe's patterns, which has a start of its own); ``own``: the numbers of a member that has a physics of its own
         (``Versions``)."""
         by = lambda v: jnp.asarray(v)[self.wavenumber] if jnp.ndim(v) else v  # noqa: E731
@@ -419,10 +473,13 @@ class Residual:
             mean = mean + self.spared * (x - h @ self.clim)
         if own is not None and self.own is not None:
             mean = mean + self.own(x, context, own)
+        if self.borrowed is not None:
+            mean = mean - self.borrowed * (x - h @ self.clim)
         dx = season * (h @ self.season) + by(learnt) * mean
-        dies = dies and self.keep is not None
-        if dies:
-            dx = dx - (1.0 - self.keep) * (x - h @ self.clim + by(learnt) * mean)
+        dies, fade = dies and self.keep is not None, not dies
+        lost = self.keep if dies else self.fades if fade else None
+        if lost is not None:
+            dx = dx - (1.0 - lost) * (x - h @ self.clim + by(learnt) * mean)
         if key is None or noise is None:
             return dx
         k0, k1 = jax.random.split(key)
@@ -446,7 +503,7 @@ class Residual:
         nets = {}
         if self.keep is not None:
             d.update(keep=np.asarray(self.keep), less=np.asarray(self.less))
-        d.update({k: np.asarray(getattr(self, k)) for k in ("memory", "paces", "spared") if getattr(self, k) is not None})
+        d.update({k: np.asarray(getattr(self, k)) for k in ("memory", "paces", "spared", "fades", "borrowed") if getattr(self, k) is not None})
         for part in (self.wide, self.own):
             if part is not None:
                 d.update(part.arrays())
@@ -463,7 +520,7 @@ class Residual:
         f, new = np.load(path), cls.__new__(cls)
         new.wavenumber, new.part, new.weight, new.scale = f["wavenumber"], f["part"], f["weight"], f["scale"]
         new.n_scales, new.flow, new.local = int(new.scale.max()) + 1, None, None
-        for k in cls.ARRAYS + tuple(k for k in ("keep", "less", "memory", "paces", "spared") if k in f.files):
+        for k in cls.ARRAYS + tuple(k for k in ("keep", "less", "memory", "paces", "spared", "fades", "borrowed") if k in f.files):
             setattr(new, k, jnp.asarray(f[k]))
         if "wide_zonal" in f.files:
             from ncore.chaos.wide import Wide

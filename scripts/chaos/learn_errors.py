@@ -14,6 +14,15 @@ are not learnt from. Writes ``errors.npz`` (what ``--errors`` of train.py reads)
 reads for errors that are learnt already how much of a day's error is still there the next day (``Residual.remember``), from pairs of successive days after the
 day ``--first``, which the nets have not learnt. In the same way ``--pace errors.npz`` lets the size of its draws go with the pace of the day
 (``Residual.keep_pace``); both can be asked for at once.
+
+    python scripts/chaos/learn_errors.py --data data/era5 --fade runs/chaos/earth_errors/errors.npz --first 1788 --every 1 --out runs/chaos/earth_errors_fade
+
+reads from the same days what the given equations lose of a wave beside its death (``Residual.let_fade``).
+
+    python scripts/chaos/learn_errors.py --data data/era5 --give-back runs/chaos/earth_errors/errors.npz --first 1788 --pairs data/pairs_daily.npz --out runs/chaos/earth_errors_once
+
+takes out of what is foretold the life that the waves have borrowed there from the memory of the errors (``Residual.give_back``), from every day after ``--first``. ``--pairs``
+keeps the forecasts of these days.
 """
 import argparse
 import json
@@ -107,7 +116,10 @@ def main():
     ap.add_argument("--pace", help="errors.npz: learn nothing but the pace of its draws")
     ap.add_argument("--own", help="errors.npz: learn nothing but the versions of the physics that --parts of the years teach, for the members of an ensemble; needs --pairs")
     ap.add_argument("--parts", type=int, default=4)
-    ap.add_argument("--first", type=int, default=0, help="with --remember, --pace and --own: the first day that the nets have not learnt")
+    ap.add_argument("--fade", help="errors.npz: learn nothing but what its given equations lose beside the deaths")
+    ap.add_argument("--small", type=int, default=11, help="with --fade: only waves of this total wavenumber or more can die")
+    ap.add_argument("--give-back", help="errors.npz: learn nothing but the life that its waves have borrowed from the memory of the errors")
+    ap.add_argument("--first", type=int, default=0, help="with --remember, --pace, --own, --fade and --give-back: the first day that the nets have not learnt")
     a = ap.parse_args()
     if a.whole and a.wide is not None:
         ap.error("--wide goes with the columns, not with --whole")
@@ -119,8 +131,8 @@ def main():
     m, att = task.model, task.attractor
     K = len(m.sigma)
     kind, eddy = np.where(m.part < K, 0, np.where(m.part < 2 * K, 1, np.where(m.part < 3 * K, 2, 3))), np.tile(m.mode_of, 3 * K + 1) > 0  # vorticity, divergence, temperature, surface pressure
-    if a.remember or a.pace:
-        res, i = Residual.load(a.remember or a.pace), np.arange(a.first, int(a.share * att.track.shape[0]) - 3, a.every)
+    if a.remember or a.pace or a.fade:
+        res, i = Residual.load(a.remember or a.pace or a.fade), np.arange(a.first, int(a.share * att.track.shape[0]) - 3, a.every)
         of = [(*pairs(m, att, task.p_model, j), np.asarray(att.context)[j]) for j in ((i, i + 1) if a.remember else (i,))]
         report = dict(pairs=len(i))
         if a.remember:
@@ -130,8 +142,30 @@ def main():
         if a.pace:
             report.update(res.keep_pace(of[0][0], of[0][2], eddy))
             say(f"the energy of the draws goes with the pace of the day, which sways by {report['pace_sd']} of its mean")
+        if a.fade:
+            report.update(res.let_fade(*of[0], m, eddy, kind, a.small))
+            for q, name in enumerate(("vorticity", "divergence", "temperature", "surface pressure")):
+                say(f"the waves' {name} loses in a day beside the deaths, by wavenumber: {report['fades'][q][1:]}")
         res.save(out / "errors.npz")
-        json.dump(report, open(out / ("memory.json" if a.remember else "pace.json"), "w"), indent=1)
+        json.dump(report, open(out / ("memory.json" if a.remember else "pace.json" if a.pace else "fade.json"), "w"), indent=1)
+        return
+    if a.give_back:
+        res = Residual.load(a.give_back)
+        if ready:
+            f = np.load(a.pairs)
+            X, R, i, context = f["X"], f["R"], f["idx"], f["context"]
+        else:
+            i = np.arange(a.first, int(a.share * att.track.shape[0]) - 3)
+            (X, R), context = pairs(m, att, task.p_model, i), np.asarray(att.context)[i]
+            if a.pairs:
+                np.savez(a.pairs, X=X, R=R, idx=i, context=context)
+        assert (np.diff(i) == 1).all(), "the days have to follow each other"
+        report = dict(pairs=len(i) - 1, **res.give_back(X, R, context, m, 2 * kind + eddy))
+        for q, name in enumerate(("vorticity", "divergence", "temperature", "surface pressure")):
+            for j, part in enumerate(("zonal mean", "waves")):
+                say(f"{name}, {part}: of a day's error is there the next day {report['remembers'][2 * q + j][1:]}; borrowed in a day {report['borrowed'][2 * q + j][1:]}")
+        res.save(out / "errors.npz")
+        json.dump(report, open(out / "once.json", "w"), indent=1)
         return
     if a.own:
         res, f = Residual.load(a.own), np.load(a.pairs)

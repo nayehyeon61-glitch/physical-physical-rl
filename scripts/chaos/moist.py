@@ -2,7 +2,7 @@
 coarse grid's terms by reinforcement learning, and what the terms are worth on runs that nothing was learnt from.
 
     python scripts/chaos/moist.py truth --out DIR [--runs 4 --time 60 --seed 0]     (seed 0: to learn from; seed 1: to test on)
-    python scripts/chaos/moist.py learn --out DIR [--terms mix renew hidden chance --name all]
+    python scripts/chaos/moist.py learn --out DIR [--terms mix renew hidden chance back --name all]
     python scripts/chaos/moist.py test  --out DIR"""
 import argparse
 import functools
@@ -18,7 +18,7 @@ from ncore.chaos import population
 from ncore.chaos.models.moist import BALANCES, TERMS, Inside, Moist, State, Water, learn_inside
 from ncore.chaos.water import SCALES, Game, Truth
 
-START = dict(mix=0.0151, renew=0.64, hidden=1.0, chance=1.0)  # stage 1's own strengths (turn 6 of docs/chaos_loop.md), and the law's as it was measured
+START = dict(mix=0.0151, renew=0.64, hidden=1.0, chance=1.0, back=1.0)  # stage 1's own strengths (turn 6 of docs/chaos_loop.md), and the law's as it was measured
 
 
 def truth(a, say):
@@ -72,9 +72,11 @@ def test(a, say):
     m, q = coarse(a)
     z = np.load(a.out / "truth_1.npz")
     game = Game(m, Truth(z["x"], z["b"]))
-    laws = {"the equations alone": np.zeros(4), "stage 1's terms": np.array([START["mix"], START["renew"], 0, 0]), "and the law as measured": np.array(list(START.values()))}
+    of = lambda *names: np.array([START[n] if n in names else 0.0 for n in TERMS])  # noqa: E731
+    laws = {"the equations alone": of(), "stage 1's terms": of("mix", "renew"), "and the hidden heat": of("mix", "renew", "hidden", "chance"), "and the energy given back": of(*TERMS)}
     for f in a.found:
-        laws[f] = np.array(json.load(open(a.out / f"{f}.json"))["strengths"])
+        v = json.load(open(a.out / f"{f}.json"))["strengths"]
+        laws[f] = np.array(v + [0.0] * (len(TERMS) - len(v)))
     starts = game.starts[:: a.every]
     keys = jax.random.split(jax.random.key(7), len(starts))
     out, ref = {}, None

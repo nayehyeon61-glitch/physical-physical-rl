@@ -524,15 +524,15 @@ class GlobeOps:
         return new
 
     # how whole waves are born beside the living ones, the ``FORMS`` of ncore.chaos.equation (numbers, or traced in the search)
-    thin = loose = lean = hold = pace = even = place = 0.0
+    thin = loose = lean = hold = pace = even = free = place = 0.0
     parts = leans = evens = placing = False  # what the births can do at all: differ from layer to layer, lean the other way, spread, choose their places
-    # what is known of the forms from ERA5's errors of one day (docs/chaos_loop.md, turns 15 to 19, 22 and 25): where the search begins
-    measured = {"memory": 1.0, "thin": 1.0 / 0.55, "loose": 0.5, "lean": 0.6, "hold": 1.0, "pace": 1.0, "even": 0.3, "place": 0.3, "physics": 0.5, "chaos": 0.2, "mean": 0.27, "heat": 0.7}
+    # what is known of the forms from ERA5's errors of one day (docs/chaos_loop.md, turns 15 to 19, 22, 25 and 32): where the search begins
+    measured = {"memory": 1.0, "thin": 1.0 / 0.55, "loose": 0.5, "lean": 0.6, "hold": 1.0, "pace": 1.0, "even": 0.3, "free": 1.0, "place": 0.3, "physics": 0.5, "chaos": 0.2, "mean": 0.27, "heat": 0.7}
 
     def able(self, forms):
         """These operators with births that can have the ``forms``."""
         new = copy.copy(self)
-        new.parts, new.leans, new.evens, new.placing = "thin" in forms or "loose" in forms, "lean" in forms, "even" in forms, "place" in forms
+        new.parts, new.leans, new.evens, new.placing = "thin" in forms or "loose" in forms, "lean" in forms, "even" in forms or "free" in forms, "place" in forms
         return new
 
     def made(self, **how):
@@ -639,17 +639,20 @@ class GlobeOps:
     def spread_out(self, x):
         """By how much the newborn waves are stronger than the living ones ``x`` at every height and latitude ``[layer, 1, lat]``, so that the energy that is
         born there goes with the power 1 - ``even`` of the energy that lives there, the wind's with the wind's and the temperature's with the
-        temperature's. The energy that is born in the whole atmosphere stays what it is."""
+        temperature's; and that the share of the living energy that is new goes with (|sin latitude| + 1/2)^-``free``. The energy that is born in the whole
+        atmosphere stays what it is. The rotation of the earth holds the waves by the balance of their winds and temperatures. Near the equator it does not, and
+        there ERA5 renews 8 % of the planetary waves' energy in a day, near the poles 2 % (docs/chaos_loop.md, turn 32)."""
         m, hz, lat = self.m, self.hz, np.arcsin(np.asarray(self.m.sin_lat, np.float64))
         u, v = spherical_harmonic.vor_div_to_uv_nodal(hz, x.vorticity * m.eddies, x.divergence * m.eddies)
         near = np.exp(-0.5 * ((lat[:, None] - lat) / self.near) ** 2) * np.asarray(m.w_lat, np.float64)
         near = jnp.asarray(near / near.sum(1, keepdims=True), jnp.float32)
         air = jnp.asarray(np.asarray(m.dsig, np.float64)[:, None] * np.asarray(m.w_lat, np.float64), jnp.float32)
+        free = jnp.asarray(np.abs(np.asarray(m.sin_lat, np.float64)) + 0.5, jnp.float32) ** -self.free
 
         def by(e):  # e: twice the energy at every place
             e = e.mean(-2)
             smooth = e @ near.T
-            a = (smooth / smooth.mean() + 0.02) ** -self.even
+            a = (smooth / smooth.mean() + 0.02) ** -self.even * free
             w = air if e.shape[0] > 1 else air[-1:]
             return root(a * (w * e).sum() / ((w * e * a).sum() + 1e-30))[:, None, :]
 

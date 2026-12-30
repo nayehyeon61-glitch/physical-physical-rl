@@ -425,7 +425,7 @@ def test_births_are_put_where_the_living_eddies_are_strong(earth):
 
 def test_births_can_be_spread_over_the_heights_and_the_latitudes(earth):
     """With ``even`` the energy born at a height and a latitude goes with a lower power of the energy that lives there, for the wind and for the
-    temperature alike, and in the whole atmosphere as much is born as without it."""
+    temperature alike, with ``free`` more is born where the earth's rotation is weak; and in the whole atmosphere as much is born as without them."""
     from dinosaur import primitive_equations, spherical_harmonic
 
     from ncore.chaos.models.earth import WAVE, EarthParams, GlobeOps
@@ -443,8 +443,8 @@ def test_births_can_be_spread_over_the_heights_and_the_latitudes(earth):
     lives = both(primitive_equations.State(**{k: (getattr(x, k) - getattr(ops.now, k)) * m.eddies for k in WAVE}))
     w = jnp.asarray(np.asarray(m.dsig)[:, None] * np.asarray(m.w_lat), jnp.float32)
 
-    def born(even):
-        put = ops.able({"even"}).made(even=even)
+    def born(even, free=0.0):
+        put = ops.able({"even", "free"}).made(even=even, free=free)
         return jax.lax.map(lambda k: both(put.bear(k, x, [(0.1, None)], m.day)), jax.random.split(jax.random.key(4), 400), batch_size=50).mean(0)
 
     plain, spread_out = born(0.0), born(0.5)
@@ -452,6 +452,11 @@ def test_births_can_be_spread_over_the_heights_and_the_latitudes(earth):
     for i in range(2):
         assert 0.85 < slope(plain, i) < 1.1 and slope(spread_out, i) < slope(plain, i) - 0.25, (i, slope(plain, i), slope(spread_out, i))
         np.testing.assert_allclose((spread_out[i] * w).sum(), (plain[i] * w).sum(), rtol=0.08)
+    free, held = born(0.0, 1.0), np.log(np.abs(np.asarray(m.sin_lat)) + 0.5)
+    for i in range(2):
+        np.testing.assert_allclose((free[i] * w).sum(), (plain[i] * w).sum(), rtol=0.08)
+        share = np.log(np.asarray((free[i] * w).sum(0) / (plain[i] * w).sum(0)))
+        assert -1.15 < np.polyfit(held, share, 1)[0] < (-0.5, -0.85)[i], np.polyfit(held, share, 1)  # the factor is laid on the vorticity: the wind around it reaches further
 
 
 def test_births_over_a_depth_are_as_strong(earth):

@@ -66,6 +66,7 @@ FORMS = {"memory": "steps of the environment that the births alike at all scales
          "hold": "how the attractor holds the births: their energy goes with the power 1 - c of the living waves', in every variable and wavenumber",
          "pace": "epsilon(t): all births are large or small together, as the power c of the rate at which the day's waves turn, rise and sink",
          "even": "the births' energy at a height and a latitude goes with the power 1 - c of the living waves' energy there",
+         "free": "waves are born the sooner the less the earth's rotation holds them: the share of the living energy that is born goes with (|sin latitude| + 1/2)^-c",
          "place": "the births' energy along a circle of latitude goes with the power c of the living waves' energy there"}
 SHARES = ("loose", "lean", "even")  # those that cannot be more than 1
 APART = ("mean", "heat")  # births that are no waves: birth.mean, birth.heat
@@ -98,7 +99,7 @@ class Term(NamedTuple):
         if self.kind == "born":
             return {"memory": "| ξ goes on for {c} steps", "thin": "| ξ of two layers alike as exp(−{c} |Δ ln σ|)", "loose": "| {c} of the temperature's ξ its own",
                     "lean": f"| {{c}} of {q}̃* leans against the shear", "hold": "| births as (Eₖ/Ēₖ)^(1−{c})", "pace": "| births as (√(ζ*δ*)/usual)^{c}",
-                    "even": "| births as e(σ, φ)^(1−{c})", "place": "| births as e(λ, φ)^{c}"}[self.rate]
+                    "even": "| births as e(σ, φ)^(1−{c})", "free": "| births as (|sin φ| + ½)^(−{c})", "place": "| births as e(λ, φ)^{c}"}[self.rate]
         if self.kind == "own":
             return {"physics": "+ {c} Nᵢ(x)", "chaos": "| εᵢ = exp({c} ηᵢ − {c}²/2)"}[self.rate]
         if self.rate == "heat":

@@ -32,7 +32,7 @@ class Truth(NamedTuple):
 
 class Game:
     def __init__(self, m: Moist, truth: Truth, horizon: int = 12, marks=(4, 8), beside=None):
-        """``beside [4]``: the strengths whose error is the unit of the reward (none: the equations as they are)."""
+        """``beside [5]``: the strengths whose error is the unit of the reward (none: the equations as they are)."""
         self.m, self.truth, self.H = m, Truth(*(jnp.asarray(v) for v in truth)), int(horizon)
         self.begins = np.array([max([b for b in (0,) + tuple(marks) if b < t]) for t in range(1, self.H + 1)])  # the step at which the interval of every step began
         R, T = self.truth.balances.shape[:2]
@@ -55,7 +55,7 @@ class Game:
         return jax.vmap(lambda x: self.m.track(x).reshape(-1))(cut(self.truth.x)), cut(self.truth.balances)
 
     def forecast(self, c, key, i):
-        """The members with the strengths ``c [M, 4]`` from the start ``i``: waves ``[H, M, D]`` and balances ``[H, M, 5]``."""
+        """The members with the strengths ``c [M, 5]`` from the start ``i``: waves ``[H, M, D]`` and balances ``[H, M, 5]``."""
         m, T = self.m, self.truth.balances.shape[1]
         x0 = self.truth.x[i // T, i % T]
 
@@ -83,7 +83,7 @@ class Game:
         return out
 
     def parts(self, coeffs, keys, starts):
-        """``coeffs [A, E, M, 4]``: what every member brings, the energy score, the members' distance from each other and the error of their mean, each a list of the three parts
+        """``coeffs [A, E, M, 5]``: what every member brings, the energy score, the members' distance from each other and the error of their mean, each a list of the three parts
         ``[A, E, H, (M,) B]``."""
         if not hasattr(self, "_f"):
             self._f = jax.jit(lambda c, k, i: jax.lax.map(self._one, (c, k, i), batch_size=8))

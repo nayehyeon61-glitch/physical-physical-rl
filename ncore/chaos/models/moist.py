@@ -22,9 +22,12 @@ the chance goes on for a while. ``inside`` learns these numbers from fields of a
 The terms that a coarse grid may have beside its equations (``TERMS``), each with a strength c for reinforcement learning to set (``ncore.chaos.population``):
 
     mix      - c lap(D^4 / pi^2 |S| lap q)                      stage 1's mixing of the smallest scales, for zeta, b and xi
-    renew    eddies of wavenumber k die at the rate c R_k(t) (k / k_c)^8 and are born again somewhere else, with all they carry; stage 1's chaos term eps_k(t) C
+    renew    eddies of wavenumber k die at the rate c R_k(t) (k / k_c)^8 and are born again somewhere else, with all they carry; stage 1's chaos term eps_k(t) C.
+             What is born brings no water above saturation (``Moist.held``): a chance that did would make rain
     hidden   c x the condensation by the law in the place of the grid's own where it is the larger one, in b and in xi
     chance   c x its chance
+    back     - nu_b lap zeta with nu_b = c x (the energy that the mixing takes from the wind) / (the mean of zeta^2): with c = 1 the wind gets back, at its larger scales, all that
+             the mixing takes from it at the small ones. In two dimensions the inside of the cells passes enstrophy down and keeps no energy (Kraichnan 1976; Jansen & Held 2014)
 """
 from __future__ import annotations
 
@@ -36,7 +39,7 @@ import numpy as np
 
 from ncore.chaos.models.kolmogorov import KolmoParams, Kolmogorov
 
-TERMS = ("mix", "renew", "hidden", "chance")
+TERMS = ("mix", "renew", "hidden", "chance", "back")
 BALANCES = ("kinetic energy", "energy of the buoyancy", "work of the buoyancy", "work of the latent heat", "condensation")
 
 
@@ -75,7 +78,9 @@ def rising(v, r):
 
 
 class Moist:
-    """The moist layer on ``n x n`` points. ``step`` takes ``every`` of time; with strengths ``c [4]`` the coarse grid has the ``TERMS``."""
+    """The moist layer on ``n x n`` points. ``step`` takes ``every`` of time; with strengths ``c [5]`` the coarse grid has the ``TERMS``."""
+
+    limit = True  # what is born brings no water above saturation
 
     def __init__(self, n: int, water: Water = Water(), Re: float = 300.0, dt: float = 0.00625, every: float = 0.25, inside: Inside = Inside()):
         self.flow = Kolmogorov(n=n, Re=Re, dt=dt, substeps=1)
@@ -128,8 +133,14 @@ class Moist:
         if c is not None:
             U, V = g.fft(u), g.fft(v)
             S = jnp.sqrt(4.0 * g.ifft(g.dx(U)) ** 2 + (g.ifft(g.dy(U)) + g.ifft(g.dx(V))) ** 2 + 1e-12)
-            out = out - c[0] * self.D**4 / np.pi**2 * jax.vmap(lambda q: g.lap(g.fft(S * g.ifft(g.lap(q))) * g.mask))(x)
+            mixed = c[0] * self.D**4 / np.pi**2 * jax.vmap(lambda q: g.lap(g.fft(S * g.ifft(g.lap(q))) * g.mask))(x)
+            out = (out - mixed).at[0].add(-c[4] * self.returned(x[0], mixed[0]) * g.lap(x[0]))
         return out
+
+    def returned(self, zeta, mixed):
+        """The negative viscosity that gives the wind the energy back that ``- mixed`` takes from it."""
+        mean = lambda p, q: (jnp.real(jnp.conj(p) * q) * self.twice).sum() / self.n**4  # noqa: E731
+        return jnp.maximum(-mean(self.g.inv_lap(zeta), mixed), 0.0) / (mean(zeta, zeta) + 1e-9)
 
     # ---- a step
     def noise(self, key):
@@ -146,10 +157,19 @@ class Moist:
         """Eddies die at the rate c R_k (k / k_c)^8, and others like them are born somewhere else."""
         stay = jnp.exp(-c * self.turns(x) * (self.shell / self.k_c) ** 8 * self.every)
         r = self.g.fft(jax.random.normal(key, (self.n, self.n)))
-        return stay * x + jnp.sqrt(jnp.maximum(1.0 - stay**2, 0.0)) * (r / (jnp.abs(r) + 1e-12)) * x
+        y = stay * x + jnp.sqrt(jnp.maximum(1.0 - stay**2, 0.0)) * (r / (jnp.abs(r) + 1e-12)) * x
+        return y.at[2].set(self.held(y[2], stay * x[2])) if self.limit else y
+
+    def held(self, water, before):
+        """``water`` where it is no more above saturation than ``before``; what is too much goes to the air at the same height that is not saturated."""
+        X, top = self.g.ifft(water), jnp.maximum(self.g.ifft(before), 0.0)
+        Y = jnp.minimum(X, top)
+        room = jnp.maximum(-Y, 0.0)
+        Y = Y + room * jnp.minimum((X - Y).mean(0, keepdims=True) / (room.mean(0, keepdims=True) + 1e-9), 1.0)
+        return self.g.fft(Y) * self.g.mask
 
     def step(self, s: State, c=None, key=None) -> State:
-        """``every`` of time. ``c [4]``: the strengths of the ``TERMS`` (None: the equations as they are); ``key``: the terms' chance (None: without it)."""
+        """``every`` of time. ``c [5]``: the strengths of the ``TERMS`` (None: the equations as they are); ``key``: the terms' chance (None: without it)."""
         chance = None if c is None or key is None else s.chance
 
         def rk4(x, _):
