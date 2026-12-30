@@ -198,3 +198,53 @@ def test_draws_that_remember_have_the_density_of_those_that_do_not(learnt, tmp_p
     np.testing.assert_allclose(both(days[0], days[1]), np.asarray(res.memory), atol=0.06)
     np.testing.assert_allclose(both(days[0], days[2]), np.asarray(res.memory) ** 2, atol=0.06)
     np.testing.assert_allclose(days[2].std(0), size, rtol=0.05)
+
+
+def test_what_the_day_before_has_brought_is_known_at_the_start(learnt):
+    """It can be read from the last two states, it goes on as far as the errors remember, and only the rest of the next step's error is drawn."""
+    import copy
+
+    from ncore.chaos.equation import Pair, WithEquation, unknown
+    from ncore.chaos.generate import Generator
+    res = copy.copy(learnt[0])
+    res.flow, res.memory = None, jnp.asarray(np.where(Toy.part == 0, 0.6, 0.0), jnp.float32)
+
+    class Model(Toy):
+        residual, chance, term_names, n_terms, term_scale, dt, substeps = res, None, (), 0, np.zeros(0), 1.0, 2
+        flat = unflat = staticmethod(lambda v: v)
+
+        def perturb(self, key, x, size):
+            return x + size
+
+        def step(self, x, p, a=None, key=None):
+            x = 0.5 * x
+            return x if self.residual is None else x + self.residual.increment(x, jnp.asarray([0.0, 1.0]), 1.0, 1.0, None if key is None else 1.0, key, gauss=self.chance)
+
+    m, rng = Model(), np.random.default_rng(3)
+    x, brought = [rng.normal(size=12)], rng.normal(size=(5, 12)).astype(np.float32)
+    for e in brought:
+        x.append(np.asarray(m.step(jnp.asarray(x[-1], jnp.float32), None)) + e)
+    context = np.tile([0.0, 1.0], (6, 1))
+    e = res.yesterday(m, None, jnp.asarray(np.stack(x), jnp.float32), context, [2, 5])
+    np.testing.assert_allclose(e, brought[[1, 4]], atol=1e-5)
+    # the flow matching model: its members agree on what goes on and differ in the rest
+    gen, n = Generator(m), 4000
+    start = Pair(jnp.asarray(x[5], jnp.float32), None, last=jnp.asarray(e[1]))
+    s = jax.vmap(lambda k: gen.wake(k, start))(jax.random.split(jax.random.key(0), n))
+    y = np.asarray(jax.vmap(lambda q, k: gen.step(q, None, None, k).x)(s, jax.random.split(jax.random.key(1), n))) - np.asarray(m.step(start.x, None))
+    size = np.asarray(jax.vmap(res._gauss)(jax.random.split(jax.random.key(5), n))).std(0)
+    np.testing.assert_allclose(y.mean(0), res.memory * e[1], atol=5 * float((size / np.sqrt(n)).max()))
+    np.testing.assert_allclose(y.std(0), size * np.sqrt(1 - np.asarray(res.memory) ** 2), rtol=0.06)
+    # an equation: the same part goes on beside its terms, less of it every day; another analysis reads another error
+    ops = type("Ops", (), dict(delta=1.0, advance=lambda self, x, p: x))()
+    eq = WithEquation(m, ops, (), 1.0, 1)
+    eq.lasts, eq.change = res.memory, lambda x, slow, c, key=None, chance=None: jnp.zeros_like(x)
+    one = eq.step(Pair(start.x, start.x, last=start.last), None)
+    two = eq.step(one, None)
+    np.testing.assert_allclose(one.x - start.x, res.memory * e[1], atol=1e-5)
+    np.testing.assert_allclose(two.x - one.x, res.memory**2 * e[1], atol=1e-5)
+    np.testing.assert_allclose(eq.perturb(jax.random.key(0), start, 0.25).last - start.last, 0.25, atol=1e-6)
+    # what is known of a memory at the end of a step, when its mean over the step is known
+    t = np.arange(400) / 400.0
+    K = np.exp(-np.abs(t[:, None] - t))
+    assert abs(unknown(1.0) - np.sqrt(1.0 - np.exp(t - 1.0).mean() ** 2 / K.mean())) < 5e-3

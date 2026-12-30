@@ -31,12 +31,15 @@ interface of ``ncore.chaos.local`` the column's mean and the column's flow are l
 """
 from __future__ import annotations
 
+import copy
+
 import jax
 import jax.numpy as jnp
 import numpy as np
 
 from ncore.chaos.flow import FlowModel
 from ncore.chaos.local import Local
+from ncore.chaos.spread import parts, spread
 
 
 def harmonics(context):
@@ -287,6 +290,26 @@ class Residual:
         """The Gaussian that the next draw starts from, after ``gauss``."""
         new = self._gauss(key)
         return new if self.memory is None or gauss is None else self.memory * gauss + jnp.sqrt(1.0 - self.memory**2) * new
+
+    def yesterday(self, model, p, states, context, rows, batch: int = 32):
+        """``[len(rows), D]``: what the step that led to each of the states ``rows`` of a bank of consecutive states has brought and nothing had
+        foretold (``by_chance``). At the start of a forecast this is not chance any more. It has happened and can be read, and by the
+        ``memory`` a part of it comes again."""
+        bare, rows = copy.copy(model), np.asarray(rows)
+        bare.residual = None
+        at = lambda i: jax.tree.map(lambda v: v[i], states)  # noqa: E731
+
+        def one(i):
+            x = model.flat(bare.step(at(i - 1), p))
+            return x, model.flat(at(i)) - x
+
+        x, r = spread(lambda i: jax.lax.map(one, i, batch_size=max(1, batch // parts())))(jnp.asarray(rows, jnp.int32))
+        return self.by_chance(np.asarray(x), np.asarray(r), None if context is None else np.asarray(context)[rows - 1], model)
+
+    def begin(self, last):
+        """The Gaussian of the draw that has brought ``last [D]``: what ``go_on`` goes on from if that is known. (The flow, which moves the numbers
+        of a draw by little, is not undone.)"""
+        return last / (1.0 if self.level is None else self.level[self.wavenumber]) / (1.0 if self.less is None else self.less)
 
     def _relative(self, anom, left):
         """``[l]`` the size of what is left of the error beside the size of the truth's eddies, wavenumber by wavenumber."""

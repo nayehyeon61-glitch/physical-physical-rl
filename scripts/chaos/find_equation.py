@@ -102,11 +102,16 @@ def path(fit, n_terms, max_len, least=1e-3):
     return out
 
 
+def far_starts(learn, cut, a):
+    """Where the free runs of ``lasting`` begin."""
+    return np.linspace(int(np.min(learn)), cut - a.long - 2, a.long_starts).astype(int)
+
+
 def lasting(pb, a):
     """``f(coeffs [B, K])``: the reward per step ``[B]`` that free runs of ``a.long`` steps get from the attractor's regions after the
     first ``a.long_skip``, and the share ``[B]`` of the runs that have not been lost at the end. Two equations at a time."""
     go = generate.wanderer(pb.eq, pb.p, pb.att)
-    far = np.linspace(int(pb.learn.min()), int(a.share * pb.att.track.shape[0]) - a.long - 2, a.long_starts).astype(int)
+    far = far_starts(pb.learn, int(a.share * pb.att.track.shape[0]), a)
     size = 5.0 * np.sqrt((np.asarray(pb.att.track) ** 2).mean())
 
     def f(coeffs, seed=0, some=2):
@@ -344,19 +349,28 @@ def globe(a, say):
     eq.ops.births(a.depth, a.balanced, a.kin, a.waves, learnt)
     fit = fit.with_power(eq, np.r_[np.arange(L), np.arange(L), 0], float(L - 1), None if eq.ops.usual is None else np.r_[np.tile(np.asarray(eq.ops.usual[1])[:L], 2), 1.0])
     starts = np.unique(np.linspace(12, cut - a.horizon - 2, a.starts).astype(int))
+    H = a.test_horizon or a.horizon
+    first, last = a.test_span or (cut + 2, n - H - 2)
+    test = np.linspace(first, last, a.test_starts).astype(int)
+    begun = truth
+    if a.yesterday:  # known at every start: what the day before it has brought that nothing had foretold
+        rows = np.unique(np.concatenate([starts, test, np.linspace(12, cut - a.wander - 2, a.wanderers).astype(int), far_starts(starts, cut, a)]))
+        pairs = pairs._replace(last=jnp.zeros((n, core.weight.size), jnp.float32).at[rows].set(gen.residual.yesterday(core, p, truth.states, truth.context, rows)))
+        eq.lasts, begun = gen.residual.memory, truth._replace(states=pairs)
+        say(f"what the day before {len(rows)} starts has brought")
     f = pathlib.Path(a.out) / "density.npz"
     if f.exists():
         d = np.load(f)
         starts = d["starts"]
         dens = generate.Density(jnp.asarray(d["track"]), jnp.asarray(d["half"]), jnp.full(n, -1, jnp.int32).at[starts].set(jnp.arange(len(starts))), jnp.asarray(starts))
     else:
-        dens = generate.density(generate.Generator(gen), p, truth, starts, a.draws, a.horizon, jax.random.key(2), batch=2)
+        dens = generate.density(generate.Generator(gen), p, begun, starts, a.draws, a.horizon, jax.random.key(2), batch=2)
         np.savez(f, track=np.asarray(dens.track), half=np.asarray(dens.half), starts=starts)
     say(f"the density of {len(starts)} starts, {dens.track.shape[2]} members, {a.horizon} days")
     runs = pathlib.Path(a.wandered or pathlib.Path(a.out) / "free_runs.npz")
     if not runs.exists():  # the climate of the flow matching model: long runs from days of the learning years
         first = np.linspace(12, cut - a.wander - 2, a.wanderers).astype(int)
-        feats, _ = generate.wander(generate.Generator(gen), p, truth, first, a.wander, jax.random.key(3))
+        feats, _ = generate.wander(generate.Generator(gen), p, begun, first, a.wander, jax.random.key(3))
         np.savez(runs, starts=first, **{f"f_{k}": np.swapaxes(v, 0, 1).astype(np.float32) for k, v in feats.items()})
         say(f"{a.wanderers} free runs of {a.wander} days")
     w = np.load(runs)  # features without the season's march, as ``generate.wander`` gives them
@@ -385,9 +399,7 @@ def globe(a, say):
         book["the box's equation as it is"] = {x: c1[x.split(":", 1)[1]] for x in known["the box's terms"]}
         say("the box's equation on the globe:", book)
     known["hyperviscosity"] = ["z:hyper.one", "T:hyper.one"]
-    H = a.test_horizon or a.horizon
-    first, last = a.test_span or (cut + 2, n - H - 2)
-    pb = Problem(eq, p, att, starts, np.linspace(first, last, a.test_starts).astype(int), fit, bands, a)
+    pb = Problem(eq, p, att, starts, test, fit, bands, a)
     pb.book, pb.births = book, made
     return pb, truth, known, gen
 
@@ -453,6 +465,8 @@ def main():
                     "their wind (GlobeOps.carry)")
     ap.add_argument("--kin", action="store_true", help="globe: newborn eddies are random mixtures of the living ones of the same wavenumber (GlobeOps.born)")
     ap.add_argument("--waves", type=float, help="globe: newborn eddies are the living waves with new phases, alike at latitudes closer than this many degrees (GlobeOps.rephased)")
+    ap.add_argument("--yesterday", action="store_true", help="globe: every run begins with the error that the day before its start has brought, as far as the errors remember "
+                    "(Residual.yesterday; the errors must have a memory: learn_errors.py --remember)")
     ap.add_argument("--pairs", type=int, default=112, help="globe: days whose error is read by every term")
     ap.add_argument("--stop-after-fit", action="store_true")
     ap.add_argument("--only-test", nargs="*", help="no search: test the known equations and these (terms joined by +; hyper.one=0.015+renew.8=0.5 for strengths other than those of the fit)")

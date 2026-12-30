@@ -25,7 +25,7 @@ import numpy as np
 
 from ncore.chaos import attractor as A
 from ncore.chaos.attractor import Attractor, blocks_of
-from ncore.chaos.equation import Pair
+from ncore.chaos.equation import Pair, moved
 from ncore.chaos.spread import parts, spread
 
 
@@ -50,7 +50,8 @@ def _params(p, att, i):
 
 class Generator:
     """The flow matching model as it is run: on states, or on the pairs of an equation, whose slow part it carries along. If the errors that it draws
-    have a memory (``Residual.memory``), the Gaussian that a draw starts from goes on from step to step with the state (``Pair.born``)."""
+    have a memory (``Residual.memory``), the Gaussian that a draw starts from goes on from step to step with the state (``Pair.born``). It begins with a draw,
+    or with what the last step before the start has brought, if that is known (``Pair.last``)."""
     stochastic = True
 
     def __init__(self, model):
@@ -61,7 +62,9 @@ class Generator:
     def wake(self, key, s):
         """The state with what its draws remember of the day before."""
         s = s if isinstance(s, Pair) else Pair(s, None)
-        return s._replace(born=self.m.residual._gauss(key) if self.goes_on else None)
+        if not self.goes_on:
+            return s._replace(born=None)
+        return s._replace(born=self.m.residual._gauss(key) if s.last is None else self.m.residual.begin(s.last))
 
     def step(self, s, p, a=None, key=None):
         s = s if isinstance(s, Pair) else Pair(s, None)
@@ -79,7 +82,7 @@ class Generator:
 
     def perturb(self, key, s, size):
         s = s if isinstance(s, Pair) else Pair(s, None)
-        return self.wake(jax.random.fold_in(key, 10**7), s._replace(x=self.m.perturb(key, s.x, size)))
+        return self.wake(jax.random.fold_in(key, 10**7), moved(s, self.m.perturb(key, s.x, size), self.m))
 
 
 def density(model, p, att: Attractor, starts, members: int, horizon: int, key, a=None, batch: int = 8) -> Density:

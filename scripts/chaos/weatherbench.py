@@ -210,6 +210,9 @@ def ours(a, out, say):
                 c[names.index(n)] = float(s)
             laws[name] = c
     order = np.searchsorted(days, at[:, None] - np.arange(before + 1)[::-1])  # [E, before + 1] in order of time
+    yesterday = None  # what the day before every date has brought that nothing had foretold
+    if a.yesterday:
+        yesterday = jnp.asarray(res.yesterday(core, EarthParams(), states, angle(np.array([(first + dt.timedelta(days=int(v))).timetuple().tm_yday - 1 for v in days])), order[:, -1]), jnp.float32)
     year = angle(np.array([[(v + dt.timedelta(days=h)).timetuple().tm_yday - 1 for h in range(H + 1)] for v in D]))
     eps = float(a.eps)
 
@@ -232,6 +235,8 @@ def ours(a, out, say):
         if grow is not None:
             eq = eq.settled(jax.tree.map(lambda v: v[::5], learnt()[0]), grow)
         slow = jax.jit(jax.vmap(lambda i: jax.tree.map(lambda v: v[-1], eq.pairs(jax.tree.map(lambda v: v[i], states), model.day))))(jnp.asarray(order))
+        if yesterday is not None:
+            slow, eq.lasts = slow._replace(last=yesterday), res.memory
         P0 = EarthParams()
 
         def one(q, c):
@@ -318,6 +323,7 @@ def main():
                     "the flow matching model, the dry core alone")
     ap.add_argument("--grow", type=float, help="ours: random stresses grow as this power of the flow's own (WithEquation.settled)")
     ap.add_argument("--waves", type=float, help="ours: newborn eddies are the living waves with new phases, alike at latitudes closer than this many degrees (GlobeOps.rephased)")
+    ap.add_argument("--yesterday", action="store_true", help="ours: every forecast begins with the error that the day before its date has brought, as far as the errors remember (Residual.yesterday)")
     ap.add_argument("--new", action="store_true", help="ours: leave out the models whose scores --out holds already")
     ap.add_argument("--members", type=int, default=4)
     ap.add_argument("--eps", type=float, default=0.05, help="ours: the size of the start's perturbation, as in the search")

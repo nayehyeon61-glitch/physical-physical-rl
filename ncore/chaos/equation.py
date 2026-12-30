@@ -128,6 +128,20 @@ class Pair(NamedTuple):
     slow: Any
     sway: Any = None  # [fields] where the strength of the chaos terms stands in its own random walk (``WithEquation.sway``)
     born: Any = None  # the random numbers of the births, if they may have a memory (born.memory)
+    last: Any = None  # [numbers of a state] what the last step has brought that nothing had foretold, if it is known (``Residual.yesterday``)
+
+
+def moved(s, x, model):
+    """The pair ``s`` with the state ``x`` of another analysis in the place of its own. What an analysis says the last step has brought holds the error of the
+    analysis too."""
+    return s._replace(x=x, last=None if s.last is None else s.last + model.flat(x) - model.flat(s.x))
+
+
+def unknown(memory: float) -> float:
+    """The spread of an Ornstein-Uhlenbeck process (of variance 1, with a ``memory`` in steps) at the end of a step, if its mean over that step is known."""
+    m = max(float(memory), 1e-3)
+    seen = m * (1.0 - np.exp(-1.0 / m))  # the covariance of the end with the mean over the step
+    return float(np.sqrt(max(0.0, 1.0 - seen**2 / (2.0 * m * (1.0 - seen)))))
 
 
 class WithEquation:
@@ -151,6 +165,7 @@ class WithEquation:
         finish(x, p)   (if it is there) what the given equations add at the end of a step
     """
     stochastic = True
+    lasts = None  # [numbers of a state] the share of ``Pair.last`` that comes again in the next step (``Residual.memory``)
     quiet = False  # True: the renewal forgets but puts nothing in the place (``Fit`` asks what the forgetting alone does)
     kinds = None  # only the terms of these kinds act (``newborn``)
 
@@ -197,13 +212,17 @@ class WithEquation:
         return self.model.flat(s.x)
 
     def perturb(self, key, s, size):
-        return self.wake(key, s._replace(x=self.model.perturb(key, s.x, size)))
+        return self.wake(key, moved(s, self.model.perturb(key, s.x, size), self.model))
 
     def wake(self, key, s):
-        """A state of the bank as the beginning of a run: what the random parts remember is drawn."""
+        """A state of the bank as the beginning of a run: what the random parts remember is drawn. If it is known what the last step has brought,
+        the births that it stands for are not drawn again (``unknown``)."""
         if self.sway is not None:
             s = s._replace(sway=jax.random.normal(jax.random.fold_in(key, 10**7), (len(self.fields),)))
-        return s._replace(born=self.ops.chance(jax.random.fold_in(key, 10**7 + 1))) if "memory" in self.forms else s
+        if "memory" not in self.forms:
+            return s
+        known = s.last is not None and self.lasts is not None
+        return s._replace(born=self.ops.chance(jax.random.fold_in(key, 10**7 + 1)) * (unknown(self.ops.measured["memory"]) if known else 1.0))
 
     def legal(self, c):
         """The coefficients ``c [.., K]`` within what they can mean: the forms of the births are not below 0, and a share is not above 1."""
@@ -336,7 +355,7 @@ class WithEquation:
             even = root(self.n_eq / jnp.where(apart == 0, 1.0, stays**apart).sum())  # numbers that are alike add up: with this a step has as many births as without a memory
 
         def one(s, k):
-            x, slow, eta, nu = s
+            x, slow, eta, nu, _ = s
             ck = c
             if nu is not None and key is not None:
                 nu = stays * nu + root(1.0 - stays**2) * self.ops.chance(jax.random.fold_in(k, 10**7 + 1))
@@ -348,8 +367,12 @@ class WithEquation:
             x = self.ops.advance(jax.tree.map(jnp.add, x, dx), p)
             return Pair(x, jax.tree.map(lambda u, v: forget * u + (1.0 - forget) * v, slow, x), eta, nu), None
 
-        s = jax.lax.scan(one, Pair(*s), keys)[0]
-        return s._replace(x=self.ops.finish(s.x, p)) if hasattr(self.ops, "finish") else s
+        last, s = s.last, jax.lax.scan(one, Pair(s.x, s.slow, s.sway, s.born), keys)[0]
+        x = self.ops.finish(s.x, p) if hasattr(self.ops, "finish") else s.x
+        if last is not None and self.lasts is not None:  # what goes on of the errors that were there at the start
+            last = self.lasts * last
+            x = jax.tree.map(jnp.add, x, self.model.unflat(last))
+        return s._replace(x=x, last=last)
 
 
 # ---- the strengths of a structure from the errors of one step
