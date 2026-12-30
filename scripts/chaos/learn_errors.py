@@ -4,7 +4,7 @@
 
 The model is run for one day from every ``--every``-th analysed state of the first ``--share`` of the years and
 compared with the next analysis. From these pairs come the season's part of the error, the part that the forecast
-foretells (in patterns of the globe and in the column above every point) and the density of the rest (a Gaussian of
+foretells (in patterns of the globe, in the column above every point and, with ``--wide``, from its neighbours) and the density of the rest (a Gaussian of
 the globe, given its shape in the columns by flow matching). At last the deaths are read (``Residual.let_die``): the share of the
 forecast's eddies that the truth turns out not to have. ``--more``: earlier years to learn from as well. The report gives the errors of the years after the share, which
 are not learnt from. Writes ``errors.npz`` (what ``--errors`` of train.py reads) and ``report.json``.
@@ -12,7 +12,8 @@ are not learnt from. Writes ``errors.npz`` (what ``--errors`` of train.py reads)
     python scripts/chaos/learn_errors.py --data data/era5 --remember runs/chaos/earth_errors/errors.npz --first 1790 --every 4 --out runs/chaos/earth_errors_memory
 
 reads for errors that are learnt already how much of a day's error is still there the next day (``Residual.remember``), from pairs of successive days after the
-day ``--first``, which the nets have not learnt.
+day ``--first``, which the nets have not learnt. In the same way ``--pace errors.npz`` lets the size of its draws go with the pace of the day
+(``Residual.keep_pace``); both can be asked for at once.
 """
 import argparse
 import json
@@ -29,6 +30,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
 from ncore.chaos import tasks  # noqa: E402
 from ncore.chaos.models.earth import TRACK_BANDS  # noqa: E402
 from ncore.chaos.residual import Residual  # noqa: E402
+from ncore.chaos.wide import Wide  # noqa: E402
 
 
 def pairs(m, att, p, idx, batch: int = 32):
@@ -95,11 +97,18 @@ def main():
                     "wavenumber gets the best")
     ap.add_argument("--recent", type=int, default=0, help="the columns' nets learn from the last so many pairs (0: all)")
     ap.add_argument("--hold", type=float, default=0.15, help="the last share of the pairs that is looked at and not learnt")
+    ap.add_argument("--wide", type=int, metavar="STEPS", help="learn first what the neighbours of a place foretell (``ncore.chaos.wide``), its net with so many steps; 0: "
+                    "the linear operator alone, or the net of --go-on as it is")
+    ap.add_argument("--go-on", metavar="FILE", help="with --wide: an errors.npz whose net of the neighbours is learnt further")
+    ap.add_argument("--rate", type=float, default=1.5e-3, help="with --wide: the net's largest rate of learning")
     ap.add_argument("--immortal", action="store_true", help="leave out the deaths")
     ap.add_argument("--pairs", default="", help="a file for the pairs (X, R, idx): read if it is there, written if not")
     ap.add_argument("--remember", help="errors.npz: learn nothing but the memory of its draws")
-    ap.add_argument("--first", type=int, default=0, help="with --remember: the first day that its nets have not learnt")
+    ap.add_argument("--pace", help="errors.npz: learn nothing but the pace of its draws")
+    ap.add_argument("--first", type=int, default=0, help="with --remember and --pace: the first day that the nets have not learnt")
     a = ap.parse_args()
+    if a.whole and a.wide is not None:
+        ap.error("--wide goes with the columns, not with --whole")
     out, t0 = pathlib.Path(a.out), time.time()
     out.mkdir(parents=True, exist_ok=True)
     say = lambda *v: print(f"{time.time() - t0:6.0f}s", *v, flush=True)  # noqa: E731
@@ -108,14 +117,19 @@ def main():
     m, att = task.model, task.attractor
     K = len(m.sigma)
     kind, eddy = np.where(m.part < K, 0, np.where(m.part < 2 * K, 1, np.where(m.part < 3 * K, 2, 3))), np.tile(m.mode_of, 3 * K + 1) > 0  # vorticity, divergence, temperature, surface pressure
-    if a.remember:
-        res, i = Residual.load(a.remember), np.arange(a.first, int(a.share * att.track.shape[0]) - 3, a.every)
-        e = [res.by_chance(*pairs(m, att, task.p_model, j), np.asarray(att.context)[j], m) for j in (i, i + 1)]
-        report = dict(pairs=len(i), **res.remember(*e, 2 * kind + eddy))
-        for q, name in enumerate(("vorticity", "divergence", "temperature", "surface pressure")):
-            say(f"of a day's error in the {name} is there the next day: zonal mean {report['remembers'][2 * q]} waves {report['remembers'][2 * q + 1]}")
+    if a.remember or a.pace:
+        res, i = Residual.load(a.remember or a.pace), np.arange(a.first, int(a.share * att.track.shape[0]) - 3, a.every)
+        of = [(*pairs(m, att, task.p_model, j), np.asarray(att.context)[j]) for j in ((i, i + 1) if a.remember else (i,))]
+        report = dict(pairs=len(i))
+        if a.remember:
+            report.update(res.remember(*(res.by_chance(*q, m) for q in of), 2 * kind + eddy))
+            for q, name in enumerate(("vorticity", "divergence", "temperature", "surface pressure")):
+                say(f"of a day's error in the {name} is there the next day: zonal mean {report['remembers'][2 * q]} waves {report['remembers'][2 * q + 1]}")
+        if a.pace:
+            report.update(res.keep_pace(of[0][0], of[0][2], eddy))
+            say(f"the energy of the draws goes with the pace of the day, which sways by {report['pace_sd']} of its mean")
         res.save(out / "errors.npz")
-        json.dump(report, open(out / "memory.json", "w"), indent=1)
+        json.dump(report, open(out / ("memory.json" if a.remember else "pace.json"), "w"), indent=1)
         return
     if ready:
         f = np.load(a.pairs)
@@ -139,10 +153,14 @@ def main():
     m_learn = int((idx < cut - 1).sum())  # the pairs are in order of time: these first, then the unseen years
     learn, unseen = slice(0, m_learn), slice(m_learn, None)
     say(m_learn, "pairs to learn from,", len(idx) - m_learn, "of the unseen years")
-    res = Residual(m, TRACK_BANDS)
-    report = res.fit(X[learn], R[learn], context[learn], jax.random.key(0), None if a.whole else m, patterns=a.patterns, state_patterns=a.state_patterns, lam=a.lam, hold=a.hold,
-                     recent=a.recent or None, steps=a.steps,
-                     columns=dict(steps=a.steps), log=say)
+    res, wide, report = Residual(m, TRACK_BANDS), None, {}
+    if a.wide is not None:
+        near, last = Wide(m.zonal, m.weight), int(m_learn * (1.0 - a.hold))
+        told, report["neighbours"] = near.fit(m, X[learn], R[learn], context[learn], np.arange(last), np.arange(last, m_learn), jax.random.key(1), log=say, steps=a.wide, lr=a.rate,
+                                              begin=Residual.load(a.go_on).wide.net if a.go_on else None)
+        wide = (near, told)
+    report.update(res.fit(X[learn], R[learn], context[learn], jax.random.key(0), None if a.whole else m, patterns=a.patterns, state_patterns=a.state_patterns, lam=a.lam, hold=a.hold,
+                          recent=a.recent or None, steps=a.steps, columns=dict(steps=a.steps), wide=wide, log=say))
     if not a.immortal:
         held = slice(report["learnt"], m_learn)  # the pairs that were only looked at
         report["deaths"] = res.let_die(X[held], R[held], context[held], m, eddy, kind)

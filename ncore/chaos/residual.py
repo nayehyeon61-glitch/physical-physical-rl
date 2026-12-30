@@ -8,8 +8,8 @@ looking at the second (Leith 1978; Danforth, Kalnay & Miyoshi 2007),
 
     s   the systematic part: the same every year. It is the drift of the model to a climate of its own, which no noise
         and no reward for the attractor can take away;
-    m   the part that the forecast M(x_i) foretells: linear in its leading patterns, and place by place from the column
-        of air above every point (``local.Local.mean``);
+    m   the part that the forecast M(x_i) foretells: linear in its leading patterns, place by place from the column
+        of air above every point (``local.Local.mean``), and from the neighbours of every point (``wide.Wide``);
     r   what is left. It is not a mistake that can be corrected but a density: its patterns are the ones in which the
         real atmosphere leaves the model in a day, and flow matching gives it the shape a Gaussian does not have,
         given the state. The draws from it are the noise of an ensemble (as the archived analysis increments of
@@ -112,11 +112,13 @@ class Residual:
 
     keep = less = None  # [D] the share of the forecast's eddies that does not die, and the size of the draws beside it (``let_die``)
     memory = None  # [D] how much of what the draw of a step starts from is still there a step later (``remember``)
+    paces = None  # [2, D] the two rates of the forecast's waves that the size of a draw goes with (``keep_pace``)
+    wide = None  # what the neighbours foretell (``ncore.chaos.wide.Wide``)
 
     # ---- learning
     def fit(self, x, r, context, key, model=None, patterns: int = 512, state_patterns: int = 256, lam=0.3, hold: float = 0.15, folds: int = 5,
             recent: int | None = None, flow_patterns: int = 48, flow_state: int = 4, steps: int = 3000, check: int = 250, hidden: tuple = (128, 128), weight_decay: float = 1e-2,
-            columns: dict | None = None, log=None):
+            columns: dict | None = None, wide=None, log=None):
         """``x [n, D]`` the model's forecasts of a step, ``r [n, D]`` = what came less the forecast, ``context [n, 2]``
         (or None), in order of time. The last share ``hold`` of the pairs is not learnt but looked at. It sets the size
         of what is left: the errors that were learnt from are smaller than the next ones, by a fifth and more with a
@@ -129,13 +131,17 @@ class Residual:
         Without, the flow is one of the leading ``flow_patterns`` of the error, told the first ``flow_state`` patterns
         of the forecast and the season: every number of a condition is one more by which a small bank can be learnt by
         heart (with 14 of them and 2,500 pairs the flow of the test problem was worse than a Gaussian after 700 steps,
-        with 4 it was better and went on improving). Returns a report."""
+        with 4 it was better and went on improving). ``wide``: what the neighbours foretell, learnt before (``Wide``), and what it says of the pairs (what
+        ``Wide.fit`` returns): everything here is then learnt from what it leaves. Returns a report."""
         n, w = x.shape[0], self.weight
         last = int(n * (1.0 - hold))
         first = 0 if recent is None else max(0, n - int(recent))
         H = np.broadcast_to(np.asarray(harmonics(context), np.float64), (n, 1 if context is None else 3))
         solve = lambda y: np.linalg.lstsq(H[:last], y[:last], rcond=None)[0]  # noqa: E731
         rest, anom = np.asarray(r, np.float64) * w, np.asarray(x, np.float64) * w  # changed in place: with forty years each takes most of a gigabyte
+        alive, self.wide = rest[last:].copy(), None if wide is None else wide[0]
+        if wide is not None:
+            rest -= wide[1] * w
         season, clim = solve(rest), solve(anom)
         rest -= H @ season
         anom -= H @ clim
@@ -153,7 +159,7 @@ class Residual:
         # the part that the forecast's patterns foretell
         Vx, sx = axes(anom, state_patterns)
         z = anom @ Vx.T / sx  # amplitudes of variance 1 on the learnt pairs
-        alive, anom = anom[last:] + rest[last:], None
+        alive, anom = anom[last:] + alive - H[last:] @ season, None  # the truth's departures from the season's mean
         fold, sums = np.minimum(np.arange(last) * folds // last, folds - 1), lambda i: (z[i].T @ z[i], z[i].T @ rest[i])  # noqa: E731
         parts = [sums(np.flatnonzero(fold == f)) for f in range(folds)]
         ZZ, ZR = (sum(v) for v in zip(*parts))
@@ -286,6 +292,27 @@ class Residual:
         self.memory = jnp.asarray(np.clip(both, 0.0, 0.95).ravel()[g], jnp.float32)
         return dict(remembers=np.clip(both, 0.0, 0.95).round(3).tolist())
 
+    def keep_pace(self, x, context, waves) -> dict:
+        """The pace. The density of the draws has the same size on every day, for a net that sees one column knows nothing of the globe's day. In
+        ERA5 all that is born in a day, winds and temperatures of all scales, is large or small together: the energy goes with the rate at
+        which the waves of the day turn and with the rate at which they rise and sink, each with an exponent of 1.0 +- 0.1. So the draws of a day get
+
+            epsilon(t) = sqrt(R D) / its mean,    R, D the rms vorticity and the rms divergence of the travelling waves of the forecast,
+
+        times their energy, and there is no number to fit but the mean. ``x``: the forecasts of the pairs, whose first two kinds of
+        ``part`` are the vorticity and the divergence of the layers; ``waves [D]``: the numbers of the travelling waves. This is what makes the
+        births on the generated attractor a function of time."""
+        layers = int(self.part.max()) // 3  # vorticity, divergence and temperature of every layer, and the surface pressure
+        rate = np.where(np.asarray(waves), self.weight**2 * self.wavenumber * (self.wavenumber + 1.0), 0.0)  # an energy as an enstrophy
+        self.paces = np.stack([np.where(self.part // layers == k, rate, 0.0) for k in (0, 1)])
+        each = np.asarray(jax.vmap(self.pace)(jnp.asarray(np.asarray(x) - np.asarray(harmonics(context)) @ np.asarray(self.clim), jnp.float32)))
+        self.paces = jnp.asarray(self.paces / each.mean() ** 2, jnp.float32)
+        return dict(pace_sd=round(float(each.std() / each.mean()), 4))
+
+    def pace(self, waves):
+        """epsilon(t) of the day with the departures ``waves [D]`` from the season's mean state."""
+        return jnp.sqrt(jnp.sqrt((self.paces @ waves**2).prod() + 1e-30))
+
     def go_on(self, gauss, key):
         """The Gaussian that the next draw starts from, after ``gauss``."""
         new = self._gauss(key)
@@ -323,10 +350,12 @@ class Residual:
         season = H @ np.asarray(self.season)
         z = (x - H @ np.asarray(self.clim)) @ np.asarray(self.to_z)
         mean = z @ np.asarray(self.mean)
+        over = lambda f, n: np.asarray(jax.jit(lambda v, c: jax.lax.map(lambda q: f(q[0], None if context is None else q[1]), (v, c), batch_size=n))(  # noqa: E731
+            jnp.asarray(x, jnp.float32), jnp.zeros((x.shape[0], 0)) if context is None else jnp.asarray(context)))
         if self.local is not None:
-            ctx = jnp.zeros((x.shape[0], 0)) if context is None else jnp.asarray(context)
-            mean = mean + np.asarray(jax.jit(lambda v, c: jax.lax.map(lambda q: model.from_grid(self.local.mean(model.column(
-                model.unflat(q[0]), None if context is None else q[1]))) * self.trust[self.wavenumber], (v, c), batch_size=64))(jnp.asarray(x, jnp.float32), ctx))
+            mean = mean + over(lambda v, c: model.from_grid(self.local.mean(model.column(model.unflat(v), c))) * self.trust[self.wavenumber], 64)
+        if self.wide is not None:
+            mean = mean + over(lambda v, c: self.wide(v, c, model), 16)
         return season, mean, (r - season - mean) @ np.asarray(self.read), z
 
     def by_chance(self, x, r, context, model=None):
@@ -365,6 +394,8 @@ class Residual:
         if self.local is not None:
             column = model.column(model.unflat(x), context)
             mean = mean + model.from_grid(self.local.mean(column, actor)) * self.trust[self.wavenumber]
+        if self.wide is not None:
+            mean = mean + self.wide(x, context, model)
         dx = season * (h @ self.season) + by(learnt) * mean
         dies = dies and self.keep is not None
         if dies:
@@ -380,6 +411,8 @@ class Residual:
             draw = self._gauss(k1, self.flow._sample(self.flow.params, k0, cond[None], flow_steps)[0])
         else:
             draw = start
+        if self.paces is not None:
+            draw = draw * jnp.sqrt(self.pace(x - h @ self.clim))
         return dx + by(noise) * (draw * self.less if dies else draw)
 
     # ---- keeping
@@ -392,6 +425,10 @@ class Residual:
             d.update(keep=np.asarray(self.keep), less=np.asarray(self.less))
         if self.memory is not None:
             d.update(memory=np.asarray(self.memory))
+        if self.paces is not None:
+            d.update(paces=np.asarray(self.paces))
+        if self.wide is not None:
+            d.update(self.wide.arrays())
         if self.flow is not None:
             d.update(k_flow=self.k_flow, k_state=self.k_state)
             nets["flow"] = self.flow.params
@@ -405,8 +442,11 @@ class Residual:
         f, new = np.load(path), cls.__new__(cls)
         new.wavenumber, new.part, new.weight, new.scale = f["wavenumber"], f["part"], f["weight"], f["scale"]
         new.n_scales, new.flow, new.local = int(new.scale.max()) + 1, None, None
-        for k in cls.ARRAYS + tuple(k for k in ("keep", "less", "memory") if k in f.files):
+        for k in cls.ARRAYS + tuple(k for k in ("keep", "less", "memory", "paces") if k in f.files):
             setattr(new, k, jnp.asarray(f[k]))
+        if "wide_zonal" in f.files:
+            from ncore.chaos.wide import Wide
+            new.wide = Wide.load(f)
 
         def net(name):
             layers = sorted({int(k.split(".")[2]) for k in f.files if k.startswith(f"net.{name}.")})

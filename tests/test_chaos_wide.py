@@ -1,0 +1,98 @@
+"""What only the neighbours foretell of a step's error (``ncore.chaos.wide``)."""
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from ncore.chaos.residual import Residual
+from ncore.chaos.wide import Wide
+
+LON, LAT = 16, 8
+
+
+class Belt:
+    """One field on 16 longitudes and 8 latitudes: zonal wavenumbers up to 4 and four shapes in the latitude."""
+    zonal = np.repeat([0, 1, -1, 2, -2, 3, -3, 4, -4], 4)
+    wavenumber = np.abs(zonal) + np.tile(np.arange(4), 9)
+    part = np.zeros(36, int)
+    weight = np.tile([1.0, 0.5, 2.0, 1.0], 9)
+    channel_weight, area = np.ones(1), np.full(LON * LAT, 1.0 / (LON * LAT))
+    mirror_v = np.ones((1, LON * LAT), np.float32)
+    ground = np.broadcast_to(np.linspace(-1.0, 1.0, LAT, dtype=np.float32), (1, LON, LAT))
+    _lon = np.stack([np.sqrt((2 - (k == 0)) / LON) * (np.sin if k < 0 else np.cos)(2 * np.pi * abs(k) * np.arange(LON) / LON) for k in zonal])
+    _lat = np.stack([np.sqrt((2 - (l == 0)) / LAT) * np.cos(np.pi * l * (np.arange(LAT) + 0.5) / LAT) for l in np.tile(np.arange(4), 9)])
+    basis = (_lon[:, :, None] * _lat[:, None, :]).astype(np.float32)  # [D, lon, lat], orthonormal
+
+    def on_map(self, v):
+        return jnp.tensordot(v, self.basis, 1)[None]
+
+    def to_grid(self, v):
+        return self.on_map(v).reshape(1, -1)
+
+    def from_grid(self, f):
+        return self.basis.reshape(36, -1) @ f.reshape(-1)
+
+
+def turn(v, cells: float):
+    """The field moved eastward by so many cells."""
+    out, angle = np.array(v), 2 * np.pi * np.abs(Belt.zonal) * cells / LON
+    for k in range(1, 5):
+        p, q = np.flatnonzero(Belt.zonal == k), np.flatnonzero(Belt.zonal == -k)
+        c, s = np.cos(angle[p]), np.sin(angle[p])
+        out[..., p], out[..., q] = v[..., p] * c - v[..., q] * s, v[..., q] * c + v[..., p] * s
+    return out
+
+
+def world(n=1200, curved=0.0, seed=0):
+    """The model leaves every wave half a cell behind (the truth has moved on) and, with ``curved``, lacks what the slope of the field to the east does to it."""
+    rng = np.random.default_rng(seed)
+    phase = 2 * np.pi * rng.random(n)
+    c = np.stack([np.sin(phase), np.cos(phase)], -1).astype(np.float32)
+    waves = rng.normal(size=(n, 36)) * 3.0 / (1.0 + Belt.wavenumber)
+    season = c[:, :1] * np.eye(36)[0]
+    f = np.tensordot(waves, Belt.basis, 1)
+    bent = (f * (np.roll(f, -1, 1) - np.roll(f, 1, 1))).reshape(n, -1) @ Belt.basis.reshape(36, -1).T
+    r = turn(waves, 0.5) - waves + curved * bent + 2.0 * season + 0.02 * rng.normal(size=(n, 36))
+    return (waves + 3.0 * season).astype(np.float32), r.astype(np.float32), c
+
+
+def test_the_operator_moves_the_waves_on():
+    """Waves that travel too slowly: an error of a column with itself cannot tell it, one complex number for a wavenumber can."""
+    m, (x, r, c) = Belt(), world()
+    learnt, looked = np.arange(1000), np.arange(1000, 1200)
+    wide = Wide(m.zonal, m.weight)
+    told, report = wide.fit(m, x, r, c, learnt, looked, jax.random.key(0), steps=0)
+    assert report["operator"][1] > 0.97 and abs(report["operator"][0] - report["operator"][1]) < 0.02  # a learnt row is foretold by the other folds
+    some = np.random.default_rng(1).normal(size=36).astype(np.float32)
+    np.testing.assert_allclose(turn(np.asarray(wide.operator(some)), 2.7), wide.operator(jnp.asarray(turn(some, 2.7), jnp.float32)), atol=2e-5)
+    np.testing.assert_allclose(wide(jnp.asarray(x[1100]), jnp.asarray(c[1100]), m), told[1100], atol=1e-4)  # the same in use as in learning
+    after = turn(x[1100] - 3.0 * c[1100, 0] * np.eye(36)[0], 0.5) - x[1100] + 3.0 * c[1100, 0] * np.eye(36)[0]
+    assert np.abs((told[1100] - after) * m.weight).max() < 0.1  # the season is not a part of it
+
+
+@pytest.fixture(scope="module")
+def curved():
+    m, (x, r, c) = Belt(), world(curved=0.5)
+    wide = Wide(m.zonal, m.weight)
+    told, report = wide.fit(m, x, r, c, np.arange(1000), np.arange(1000, 1200), jax.random.key(0), steps=300, check=100, width=16, blocks=1, lr=4e-3)
+    return m, wide, told, report, (x, r, c)
+
+
+def test_the_net_sees_the_slope_between_neighbours(curved):
+    m, wide, told, report, (x, r, c) = curved
+    assert report["operator"][1] < 0.85 and report["both"][1] > report["operator"][1] + 0.08 and report["net_step"] > 0
+
+
+def test_it_is_a_part_of_the_errors_that_are_learnt(curved, tmp_path):
+    """The rest is learnt from what the neighbours leave, and saved and loaded it says the same."""
+    m, wide, told, _, (x, r, c) = curved
+    res = Residual(m, ((1, 3), (4, 7)))
+    alone = Residual(m, ((1, 3), (4, 7)))
+    kw = dict(patterns=8, state_patterns=10, flow_patterns=2, flow_state=2, steps=0, hold=200 / 1200 + 1e-6)
+    with_it, without = res.fit(x, r, c, jax.random.key(0), m, wide=(wide, told), **kw), alone.fit(x, r, c, jax.random.key(0), m, **kw)
+    assert min(with_it["taken_off_by_season_and_state"]) > max(without["taken_off_by_season_and_state"]) + 0.1
+    season, mean, _, _ = res.parts(x[1100:1102], r[1100:1102], c[1100:1102], m)
+    np.testing.assert_allclose(res.increment(jnp.asarray(x[1100]), jnp.asarray(c[1100]), model=m), season[0] + mean[0], atol=1e-4)
+    res.save(tmp_path / "errors.npz")
+    again = Residual.load(tmp_path / "errors.npz")
+    np.testing.assert_allclose(again.increment(jnp.asarray(x[1100]), jnp.asarray(c[1100]), model=m), season[0] + mean[0], atol=1e-4)

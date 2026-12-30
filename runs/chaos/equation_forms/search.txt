@@ -1,0 +1,31 @@
+    46s ERA5: 3651 days, 2920 of them to learn from
+    48s errors of one step read by every term
+   472s the density of 24 starts, 8 members, 6 days
+   927s 12 free runs of 120 days
+   967s what the attractor gives birth to at 48 states, 6 draws
+   968s the box's equation on the globe: {"the box's equation as it is": {'z:hyper.one': 0.0151, 'z:renew.8': 0.8, 'T:hyper.one': 0.0151, 'T:renew.8': 0.8}}
+  2222s   free runs: on the attractor 0.810, not lost 1.00; score 4.282 -> 4.282  []
+  2222s   free runs: on the attractor 0.984, not lost 1.00; score 5.361 -> 6.402  ['z:birth.all', 'z:birth.4', 'z:die.8', 'z:born.lean']
+  2222s   free runs: on the attractor 0.918, not lost 1.00; score 5.317 -> 5.965  ['z:birth.all', 'z:birth.4', 'z:die.8']
+  2222s   free runs: on the attractor 0.953, not lost 1.00; score 5.305 -> 6.161  ['z:birth.all', 'z:birth.4', 'z:die.8', 'z:born.hold']
+  2657s round 1: best {z:birth.all, z:birth.4, z:die.8, z:born.lean} score 6.40 (return 5.48); 22 structures scored; children better than their parent: flow nan, random edits 0.00
+  3213s round 2: best {z:birth.all, z:birth.4, z:die.8, z:born.lean} score 6.40 (return 5.48); 30 structures scored; children better than their parent: flow 0.00, random edits 0.00
+  3563s round 3: best {z:birth.all, z:birth.4, z:die.8, z:born.lean} score 6.40 (return 5.48); 38 structures scored; children better than their parent: flow 0.17, random edits 0.00
+  3986s round 4: best {z:birth.all, z:birth.4, z:die.8, z:born.lean} score 6.40 (return 5.48); 46 structures scored; children better than their parent: flow 0.00, random edits 0.00
+  4350s round 5: best {z:birth.all, z:birth.4, z:die.8, z:born.lean} score 6.40 (return 5.48); 54 structures scored; children better than their parent: flow 0.29, random edits 0.00
+  4747s round 6: best {z:birth.all, z:birth.4, z:die.8, z:born.lean} score 6.40 (return 5.48); 62 structures scored; children better than their parent: flow 0.20, random edits 0.00
+  4747s the critic, terms: {'z:birth.all': (0.314, 52), 'z:born.lean': (0.27, 23), 'z:birth.4': (0.254, 54), 'z:die.8': (0.181, 56), 'z:born.hold': (0.105, 15), 'z:birth.2': (0.03, 4), 'z:renew.8': (0.017, 7), 'T:renew.0': (-0.005, 2), 'z:die.2': (-0.007, 6), 'z:fric[f]': (-0.009, 5), 'z:renew.0': (-0.009, 3), 'T:renew.4': (-0.013, 5), 'z:birth.8': (-0.018, 5), 'z:born.even': (-0.018, 13), 'T:renew.2': (-0.019, 4), 'T:visc.fast[s]': (-0.019, 4), 'T:renew.8': (-0.021, 5), 'z:adv[sf]': (-0.022, 2), 'T:fric[e]': (-0.023, 5), 'z:visc.fast[s]': (-0.023, 3), 'z:born.loose': (-0.023, 5), 'z:adv[fs]': (-0.025, 4), 'z:renew.4': (-0.025, 3), 'z:adv[ff]': (-0.025, 4), 'T:adv[fs]': (-0.031, 4), 'z:grad2': (-0.031, 3), 'z:born.memory': (-0.031, 10), 'T:fric[f]': (-0.032, 3), 'T:adv[sf]': (-0.033, 3), 'z:fric[m]': (-0.033, 2), 'z:birth.0': (-0.033, 4), 'T:visc.strain': (-0.035, 6), 'z:born.thin': (-0.039, 6), 'z:die.4': (-0.039, 3), 'z:hyper.one': (-0.041, 5), 'T:grad2': (-0.042, 5), 'T:hyper.one': (-0.048, 3), 'T:adv[ff]': (-0.059, 4), 'z:visc.strain': (-0.059, 4), 'z:kick.strain': (-0.07, 3), 'T:kick.strain': (-0.083, 4)}
+  4747s the critic, pairs: {'z:birth.4 & z:born.lean': 0.039, 'z:birth.all & z:born.lean': 0.038, 'z:die.8 & z:born.lean': 0.038, 'z:birth.4 & z:die.8': 0.036, 'z:birth.all & z:birth.4': 0.036, 'z:birth.all & z:die.8': 0.036, 'z:die.8 & z:born.hold': 0.02, 'z:birth.4 & z:born.hold': 0.02, 'z:birth.all & z:born.hold': 0.02, 'z:renew.8 & z:birth.2': 0.001, 'T:kick.strain & z:birth.4': -0.0, 'T:kick.strain & z:die.8': -0.0}
+  4747s the critic (trusted 0.82) chooses: 
+        6.294 (scored 6.402)  ['z:birth.all', 'z:birth.4', 'z:die.8', 'z:born.lean']
+  4747s best structures: 
+        6.402 (return 5.481)  ['z:birth.all', 'z:birth.4', 'z:die.8', 'z:born.lean'] 
+        6.161 (return 5.425)  ['z:birth.all', 'z:birth.4', 'z:die.8', 'z:born.hold'] 
+        5.965 (return 5.407)  ['z:birth.all', 'z:birth.4', 'z:die.8'] 
+        5.331 (return 5.481)  ['z:birth.all', 'z:birth.4', 'z:die.2', 'z:die.8', 'z:born.lean'] 
+        5.304 (return 5.454)  ['z:birth.all', 'z:birth.4', 'z:die.8', 'z:born.memory', 'z:born.lean'] 
+        5.298 (return 5.418)  ['z:birth.all', 'z:birth.4', 'z:die.8', 'z:born.even'] 
+        5.291 (return 5.411)  ['z:fric[f]', 'z:birth.all', 'z:birth.4', 'z:die.8'] 
+        5.280 (return 5.460)  ['T:visc.fast[s]', 'z:birth.all', 'z:birth.4', 'z:birth.8', 'z:die.8', 'z:born.lean']
+  5398s   tune 0: at the mean 5.440 best 5.481 factors [0.77 1.12 1.11 1.01]
+exit 137

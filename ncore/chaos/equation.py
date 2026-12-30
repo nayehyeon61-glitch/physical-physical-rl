@@ -57,7 +57,8 @@ FORMS = {"memory": "steps of the environment that the births alike at all scales
          "thin": "by how much these births part from layer to layer: those of two layers are as like as exp(-c |d ln sigma|)",
          "loose": "the share of the temperature's random numbers in them that is its own and not the wind's",
          "lean": "the share of all births that lean against the shear, as growing waves do",
-         "hold": "how the attractor holds the births: their energy goes with the power 1 - c of the living waves'",
+         "hold": "how the attractor holds the births: their energy goes with the power 1 - c of the living waves', in every variable and wavenumber",
+         "pace": "epsilon(t): all births are large or small together, as the power c of the rate at which the day's waves turn, rise and sink",
          "even": "the births' energy at a height and a latitude goes with the power 1 - c of the living waves' energy there",
          "place": "the births' energy along a circle of latitude goes with the power c of the living waves' energy there"}
 SHARES = ("loose", "lean", "even")  # those that cannot be more than 1
@@ -86,7 +87,8 @@ class Term(NamedTuple):
         a, b = (self.part * 2)[:2] if len(self.part) == 1 else self.part
         if self.kind == "born":
             return {"memory": "| ξ goes on for {c} steps", "thin": "| ξ of two layers alike as exp(−{c} |Δ ln σ|)", "loose": "| {c} of the temperature's ξ its own",
-                    "lean": f"| {{c}} of {q}̃* leans against the shear", "hold": "| births as (Eₖ/Ēₖ)^(1−{c})", "place": "| births as e(λ, φ)^{c}"}[self.rate]
+                    "lean": f"| {{c}} of {q}̃* leans against the shear", "hold": "| births as (Eₖ/Ēₖ)^(1−{c})", "pace": "| births as (√(ζ*δ*)/usual)^{c}",
+                    "even": "| births as e(σ, φ)^(1−{c})", "place": "| births as e(λ, φ)^{c}"}[self.rate]
         return {"grad2": f"− {{c}} ∇·(Δ²/12 ∂ₖ{sub('u', a)} ∂ₖ{sub(q, b)})", "grad4": f"− {{c}} ∇·(Δ⁴/288 ∂ₖₗu ∂ₖₗ{q})",
                 "visc": f"+ {{c}} ∇·(Δ² {R} ∇{sub(q, b)})", "hyper": f"− {{c}} ∇²(Δ⁴/π² {R} ∇²{q})", "adv": f"− {{c}} {sub('u', a)}·∇{sub(q, b)}",
                 "fric": f"− {{c}} S {sub(q, a)}", "renew": f"− r {q}* + √(2r) |{q}ₖ| ξ,  r = {{c}}² Rₖ (k/k_c)^{self.rate}",

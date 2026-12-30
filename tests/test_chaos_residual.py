@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 from ncore.chaos import attractor as A
-from ncore.chaos.residual import LAW, Residual, law
+from ncore.chaos.residual import LAW, Residual, harmonics, law
 
 
 class Toy:
@@ -198,6 +198,31 @@ def test_draws_that_remember_have_the_density_of_those_that_do_not(learnt, tmp_p
     np.testing.assert_allclose(both(days[0], days[1]), np.asarray(res.memory), atol=0.06)
     np.testing.assert_allclose(both(days[0], days[2]), np.asarray(res.memory) ** 2, atol=0.06)
     np.testing.assert_allclose(days[2].std(0), size, rtol=0.05)
+
+
+def test_draws_are_as_large_as_the_day_is_fast(learnt, tmp_path):
+    """The energy of a draw goes with sqrt(R D), the rates at which the forecast's waves turn and at which they rise and sink, and is what it was in
+    the mean over the days."""
+    import copy
+    res, rng = copy.copy(learnt[0]), np.random.default_rng(0)
+    res.flow, res.memory, res.part = None, None, np.repeat([0, 1, 2, 3], 3)  # one layer: vorticity, divergence, temperature; the surface pressure
+    waves, n = np.ones(12, bool), res.wavenumber
+    waves[0] = False  # a zonal mean, which has no pace
+    context = np.stack([np.sin(np.arange(400.0)), np.cos(np.arange(400.0))], -1).astype(np.float32)
+    clim = np.asarray(harmonics(context)) @ np.asarray(res.clim)
+    away = rng.normal(size=(400, 12)) * np.exp(0.3 * rng.normal(size=(400, 1)))
+    res.keep_pace((clim + away).astype(np.float32), context, waves)
+    rms = lambda k: np.sqrt((((away * res.weight) ** 2 * n * (n + 1.0))[:, (res.part == k) & waves]).sum(1))  # noqa: E731
+    want = np.sqrt(rms(0) * rms(1))
+    pace = np.asarray(jax.vmap(res.pace)(jnp.asarray(away, jnp.float32)))
+    np.testing.assert_allclose(pace, want / want.mean(), rtol=1e-3)
+    res.save(tmp_path / "e.npz")
+    np.testing.assert_allclose(Residual.load(tmp_path / "e.npz").paces, res.paces)
+    plain, key = copy.copy(res), jax.random.key(2)
+    plain.paces = None
+    for i in (3, 7):
+        draw = [r.increment(jnp.asarray(clim[i] + away[i], jnp.float32), jnp.asarray(context[i]), 0.0, 0.0, 1.0, key) for r in (res, plain)]
+        np.testing.assert_allclose(draw[0], np.sqrt(pace[i]) * np.asarray(draw[1]), rtol=1e-3, atol=1e-6)
 
 
 def test_what_the_day_before_has_brought_is_known_at_the_start(learnt):

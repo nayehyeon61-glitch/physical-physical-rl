@@ -670,7 +670,7 @@ flow가 배우는 것이 "어트랙터 위 상태의 밀도"에서 "주어진 �
 
 ```bash
 pip install -e . && pip install -e path/to/hydrogym[jax]      # hydrogym은 kolmogorov 과제에만 필요
-python -m pytest tests/test_chaos_*.py                        # 96개, CPU에서 십여 분 (dinosaur, hydrogym이 없으면 건너뜀)
+python -m pytest tests/test_chaos_*.py                        # 102개, CPU에서 십여 분 (dinosaur, hydrogym이 없으면 건너뜀)
 
 python scripts/chaos/train.py --task lorenz --generations 60
 python scripts/chaos/train.py --task kolmogorov --generations 40
@@ -708,6 +708,7 @@ python scripts/chaos/ensemble.py --data data/era5                               
 | `ncore/chaos/liouville.py` | 리우빌 방정식의 밀도, 구조 함수, 예보 밀도(Hasselmann 바탕 + flow matching)와 검증 |
 | `ncore/chaos/roadmap.py` | 스케일별 조건, 로드맵의 단계, 통과 조건 |
 | `ncore/chaos/residual.py`, `local.py` | 한 걸음의 오차: 계절 부분, 예보가 미리 말해 주는 부분, 지점마다의 flow matching(7.4절) |
+| `ncore/chaos/wide.py` | 이웃을 보아야 예고되는 부분: 경도마다 같은 선형 연산자와 합성곱 신경망(루프 기록의 바퀴 26) |
 | `ncore/chaos/generate.py` | flow matching 모델이 만드는 어트랙터: 선행 시간마다의 분포, 생성과 소멸의 빠르기 |
 | `ncore/chaos/equation.py` | 방정식의 어휘(편미분 항과 짝지은 잡음), 실행기, 한 걸음의 회귀와 우도 |
 | `ncore/chaos/bench.py` | WeatherBench 2의 변수와 점수(RMSE, ACC, CRPS), 모델의 상태를 날씨 변수로 읽는 법 |

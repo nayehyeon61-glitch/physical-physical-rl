@@ -222,6 +222,37 @@ def test_what_stands_still_is_neither_born_nor_dies(earth):
     np.testing.assert_allclose(alike.vorticity * jnp.sqrt(R / R.max()), own.vorticity, rtol=0, atol=1e-4 * float(jnp.abs(own.vorticity).max()))
 
 
+def test_births_have_the_usual_size_at_the_pace_of_the_day(earth):
+    """With hold = 1 what is born does not know how strong the waves of the day are, in no variable and at no scale. With pace = 1 all of it is as
+    large as the day is fast: the rates at which its waves turn and at which they rise and sink, beside a usual day's."""
+    from ncore.chaos.models.earth import WAVE, EarthParams, GlobeOps
+    m, att, _ = earth
+    turn = jnp.linspace(0.0, 6.0, len(att.track))
+    context = jnp.stack([jnp.sin(turn), jnp.cos(turn)], -1)
+    ops = GlobeOps(m, m.substeps).births(waves=40.0, learnt=lambda: (att.states, context))
+    today, key, l = ops.at(EarthParams()._replace(context=context[4])), jax.random.key(1), m.l_axis
+    usual, x = today.now, jax.tree.map(lambda s: s[4], att.states)
+
+    def away(**size):  # the usual state and the day's departure from it, ``size`` times in the variables named
+        return type(x)(**{q: getattr(usual, q) + size.get(q, 1.0) * (getattr(x, q) - getattr(usual, q)) for q in WAVE})
+
+    def like(a, b, times):
+        for q in WAVE:
+            np.testing.assert_allclose(getattr(a, q), times * getattr(b, q), rtol=0, atol=0.02 * float(jnp.abs(getattr(b, q)).max()))
+
+    born = lambda state, **of: today.made(**of).bear(key, state, [(0.8, 2.0)], 0.1)  # noqa: E731
+    other = {q: jnp.exp(0.5 * jnp.sin(3.0 * l + i)) for i, q in enumerate(WAVE)}  # another day's strength of every scale in every variable
+    held = born(away(), hold=1.0)
+    like(born(away(**other), hold=1.0), held, 1.0)
+    assert float(jnp.abs(born(away(**other)).vorticity - born(away()).vorticity).max()) > 0.2 * float(jnp.abs(born(away()).vorticity).max())
+    _, _, rate = ops.usual
+    epsilon = float(ops.pace_of(ops.alive(jax.tree.map(jnp.subtract, x, usual))) / rate)
+    like(born(away(), hold=1.0, pace=1.0), held, np.sqrt(epsilon))
+    # four times the winds: four times the energy born, in the temperature as well; warmer waves: nothing
+    like(born(away(vorticity=4.0, divergence=4.0), hold=1.0, pace=1.0), held, 2.0 * np.sqrt(epsilon))
+    like(born(away(temperature_variation=3.0), hold=1.0, pace=1.0), held, np.sqrt(epsilon))
+
+
 def test_births_that_remember_add_up_over_the_days(earth):
     """Births alike at all scales go on: as many in one step of the environment as without a memory, and more over several. The others stay new."""
     from ncore.chaos import equation as Q
@@ -409,6 +440,23 @@ def test_an_eddy_takes_its_temperature_and_pressure_along(earth):
     assert force[1] < 0.35 * force[0]
     assert np.allclose(whole.vorticity, wind.vorticity) and float(jnp.abs(whole.temperature_variation * (1.0 - m.eddies)).max()) == 0.0
     assert float(jnp.abs(whole.log_surface_pressure).max()) > 0.0
+
+
+def test_the_maps_of_the_neighbours(earth):
+    """``on_map`` and ``to_grid`` are the same winds and temperatures, once out of the mirror; and ``zonal`` tells the cosine from the sine of a wave: moved by a cell
+    to the east with it, all the maps move by a cell."""
+    m = earth[0]
+    K, v = len(m.sigma), jnp.asarray(np.random.default_rng(3).normal(size=len(m.wavenumber)) / m.weight, jnp.float32)
+    maps = np.asarray(m.on_map(v))
+    assert m.ground.shape == (3,) + maps.shape[1:] and maps.shape[0] == 5 * K + 1
+    np.testing.assert_allclose(maps[np.r_[:3 * K, 5 * K]].reshape(3 * K + 1, -1) * m.mirror_v, m.to_grid(v), rtol=1e-4, atol=1e-4)
+    moved, angle = np.array(v), 2 * np.pi / maps.shape[1]
+    for k in range(1, int(m.zonal.max()) + 1):
+        p, q = np.flatnonzero(m.zonal == k), np.flatnonzero(m.zonal == -k)
+        assert (m.wavenumber[p] == m.wavenumber[q]).all() and (m.part[p] == m.part[q]).all()
+        moved[p], moved[q] = v[p] * np.cos(k * angle) - v[q] * np.sin(k * angle), v[q] * np.cos(k * angle) + v[p] * np.sin(k * angle)
+    far = np.asarray(m.on_map(jnp.asarray(moved)))
+    np.testing.assert_allclose(far, np.roll(maps, 1, 1), atol=2e-3 * np.abs(maps).max((1, 2), keepdims=True).max())
 
 
 def test_a_step_with_noise_has_a_derivative(earth):

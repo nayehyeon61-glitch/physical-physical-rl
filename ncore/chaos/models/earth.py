@@ -123,6 +123,7 @@ class Earth(Corrected, Sphere):
         # (m^2/s^2: winds from vorticity and divergence, cp T^2 / T_ref and R T_ref (ln p_s)^2, all over 2)
         self.wavenumber = np.tile(l_mesh.reshape(-1)[self.kept], 3 * layers + 1)
         self.mode_of = np.abs(m_mesh.reshape(-1)[self.kept])  # the zonal wavenumber of one layer's numbers
+        self.zonal = np.tile(m_mesh.reshape(-1)[self.kept], 3 * layers + 1).astype(int)  # and of every number, below 0 for the sines
         self.part = np.repeat(np.arange(3 * layers + 1), self.kept.size)
         el, t_ref, R = np.maximum(l_mesh.reshape(-1)[self.kept], 1.0), float(np.mean(self.ref)), float(self.specs.R)
         wind = np.sqrt(self.dsig)[:, None] / np.sqrt(el * (el + 1.0))[None]
@@ -134,6 +135,8 @@ class Earth(Corrected, Sphere):
         nlon, w = hz.nodal_shape[0], np.asarray(self.globe.w_lat, np.float64)
         self.area = np.tile(w / w.sum() / nlon, nlon)
         self.side = np.where(np.asarray(self.lat) >= 0, 1.0, -1.0).astype(np.float32)  # ``column``: the south is read in the mirror
+        self.mirror_v = np.ones((3 * layers + 1, self.area.size), np.float32)  # what takes the fields of ``to_grid`` out of the mirror, and back into it
+        self.mirror_v[layers:2 * layers] = np.tile(self.side, nlon)
         self.w500 = np.array([np.interp(5.0e4, self.p_read, e) for e in np.eye(layers)], np.float32)
         self.w850 = np.array([np.interp(8.5e4, self.p_read, e) for e in np.eye(layers)], np.float32)
         self.track_sd = np.ones(2, np.float32)  # set by ``bank``: the spread of the anomalies of the two maps
@@ -206,6 +209,19 @@ class Earth(Corrected, Sphere):
         u, w = spherical_harmonic.vor_div_to_uv_nodal(hz, x.vorticity, x.divergence)
         f = jnp.concatenate([u / self.ms, w / self.ms * self.side, hz.to_nodal(x.temperature_variation) / self.K, hz.to_nodal(x.log_surface_pressure)])
         return f.reshape(f.shape[0], -1)
+
+    @property
+    def ground(self):
+        """``[3, lon, lat]`` what does not change from day to day: the sine and the cosine of the latitude and the mountains (``ncore.chaos.wide``)."""
+        shape = self.coords.horizontal.nodal_shape
+        return np.stack([np.broadcast_to(np.asarray(v, np.float32), shape) for v in (self.sin_lat, self.cos_lat, self.rough[0])])
+
+    def on_map(self, v):
+        """``[5 K + 1, lon, lat]`` a vector of ``flat`` as maps, not in the mirror: u, v (m/s), T (K), vorticity and divergence (in the model's units) of every layer and ln p_s."""
+        hz, x = self.coords.horizontal, self.unflat(v)
+        u, w = spherical_harmonic.vor_div_to_uv_nodal(hz, x.vorticity, x.divergence)
+        return jnp.concatenate([u / self.ms, w / self.ms, hz.to_nodal(x.temperature_variation) / self.K, hz.to_nodal(x.vorticity), hz.to_nodal(x.divergence),
+                                hz.to_nodal(x.log_surface_pressure)])
 
     def from_grid(self, f):
         """The vector of ``flat`` of the fields of ``to_grid``."""
@@ -482,9 +498,10 @@ class GlobeOps:
 
         def one(q):
             x, h = q
-            return self.alive(x.vorticity - jnp.tensordot(h, self.still.vorticity, 1)), self.m.turnover(x.vorticity)
+            e = self.alive(jax.tree.map(lambda v, u: v - jnp.tensordot(h, u, 1), x, self.still))
+            return e, self.m.turnover(x.vorticity), self.pace_of(e)
 
-        self.usual = tuple(v.mean(0) for v in jax.lax.map(one, (primitive_equations.State(**{k: getattr(states, k) for k in WAVE}), H), batch_size=64))
+        self.usual = jax.tree.map(lambda v: v.mean(0), jax.lax.map(one, (primitive_equations.State(**{k: getattr(states, k) for k in WAVE}), H), batch_size=64))
 
     def at(self, p):
         """These operators on the day of the year that ``p`` stands for."""
@@ -495,10 +512,10 @@ class GlobeOps:
         return new
 
     # how whole waves are born beside the living ones, the ``FORMS`` of ncore.chaos.equation (numbers, or traced in the search)
-    thin = loose = lean = hold = even = place = 0.0
+    thin = loose = lean = hold = pace = even = place = 0.0
     parts = leans = evens = placing = False  # what the births can do at all: differ from layer to layer, lean the other way, spread, choose their places
-    # what is known of the forms from ERA5's errors of one day (docs/chaos_loop.md, turns 10, 15 to 19 and 22): where the search begins
-    measured = {"memory": 1.0, "thin": 1.0 / 0.55, "loose": 0.5, "lean": 0.6, "hold": 2.0 / 3.0, "even": 0.3, "place": 0.3}
+    # what is known of the forms from ERA5's errors of one day (docs/chaos_loop.md, turns 15 to 19, 22 and 25): where the search begins
+    measured = {"memory": 1.0, "thin": 1.0 / 0.55, "loose": 0.5, "lean": 0.6, "hold": 1.0, "pace": 1.0, "even": 0.3, "place": 0.3}
 
     def able(self, forms):
         """These operators with births that can have the ``forms``."""
@@ -633,26 +650,38 @@ class GlobeOps:
 
         return primitive_equations.State(**{k: one(k) for k in WAVE})
 
-    usual = None  # the energy and the turnover rate of the travelling eddies by total wavenumber in the mean over the attractor (``season``)
+    usual = None  # what the travelling eddies are in the mean over the attractor (``season``): their energy, their turnover rate and their pace
 
-    def alive(self, vorticity):
-        """``[l]`` the eddies' mean square vorticity at every total wavenumber, in the mean over the layers."""
-        return jnp.tensordot(self.m.dsig, (vorticity**2 * self.m.eddies).sum(-2), 1)
+    def alive(self, x):
+        """``{variable: [l]}`` the eddies' mean square in every variable at every total wavenumber, in the mean over the layers."""
+        by = {k: (getattr(x, k) ** 2 * self.m.eddies).sum(-2) for k in WAVE}
+        return {k: v[0] if v.shape[0] == 1 else jnp.tensordot(self.m.dsig, v, 1) for k, v in by.items()}
+
+    @staticmethod
+    def pace_of(e):
+        """The one rate at which the day lives, from the eddies' mean squares ``e`` (``alive``): the geometric mean of the rate at which they turn,
+        the rms of their vorticity, and of the rate at which they rise and sink, the rms of their divergence. All that ERA5 gives birth to in a day,
+        winds and temperatures of all scales, is large or small together, and as large as this rate (the exponent is 1.0 +- 0.1 for each
+        of the two rates, and together they foretell 0.6 of the common size on days not looked at)."""
+        return jnp.sqrt(root(e["vorticity"].sum()) * root(e["divergence"].sum()))
 
     def bear(self, key, x, terms, h, chance=None):
-        """Births without a death: in the time ``h`` the travelling waves get new ones beside them (``rephased``), whose energy at the
-        total wavenumber l is  2 h R (l / l_c)^p E (E(t) / E)^(1 - hold)  for the term of power p, with E and R the usual energy and the
-        usual turnover rate on the attractor. That the living energy enters with a power below 1 is what ERA5 says: from day to day
-        the energy of a day's errors grows as the power 0.3 to 0.4 of the energy of the small eddies, and hardly at all with that of
-        the large ones. With the power 1 or more every storm would breed the next, and a run can leave the attractor for good.
+        """Births without a death: in the time ``h`` the travelling waves get new ones beside them (``rephased``), whose energy in every
+        variable at the total wavenumber l is about  2 h R (l / l_c)^p epsilon(t) E (E(t) / E)^(1 - hold)  for the term of power p, with E and R
+        the usual energy and the usual turnover rate on the attractor, and epsilon(t) = (the pace of the day / the usual one)^pace
+        (``pace_of``). With ``hold`` = ``pace`` = 1, as ERA5 has it, waves of the usual size are born, all together at the rate of the day.
+        It is as well that a wavenumber's own living energy hardly enters: with the power 1 every storm would breed the next, and a run can
+        leave the attractor for good. (About: a wave whose phase is new at every latitude has a part of its energy at the neighbouring l.)
         The power ``None`` is the same share at all wavenumbers, with the rate of the fastest eddies in the place of R (l / l_c)^p: the
         largest waves turn over in weeks, and yet a twentieth of their energy is new every day. ``chance``: these births take the
         random numbers given here, which remember those of the step before (born.memory)."""
         l = self.m.l_axis / self.k_c
         x = primitive_equations.State(**{k: getattr(x, k) - (0.0 if self.now is None else getattr(self.now, k)) for k in WAVE})
-        E, R = self.usual
-        share = (self.alive(x.vorticity) / jnp.maximum(E, 1e-30) + 1e-3) ** -self.hold
-        size = lambda those: root(2.0 * h * sum(jax.nn.relu(c) ** 2 * (R.max() if p is None else R * l**p) for c, p in those) * share)  # noqa: E731
+        E, R, usually = self.usual
+        e = self.alive(x)
+        epsilon = (self.pace_of(e) / usually) ** self.pace
+        x = primitive_equations.State(**{k: getattr(x, k) * (e[k] / jnp.maximum(E[k], 1e-30) + 1e-3) ** (-0.5 * self.hold) for k in WAVE})
+        size = lambda those: root(2.0 * h * epsilon * sum(jax.nn.relu(c) ** 2 * (R.max() if p is None else R * l**p) for c, p in those))  # noqa: E731
         if chance is None and self.parts:
             chance = self.chance(jax.random.fold_in(key, 1))
         kinds = [(terms, None)] if chance is None else [([q for q in terms if q[1] is None], self.tied(chance)), ([q for q in terms if q[1] is not None], None)]
