@@ -251,6 +251,17 @@ def energy_score(track, truth, band=None):
     return err - 0.5 * between, err, between
 
 
+def credits(track, truth, band=None):
+    """``[M, B]`` what every member brings to the ``energy_score`` of its ensemble: its distance from what came less its mean distance from the other
+    members. The score is their mean but for a factor on the second part (the pairs count for both of their members), and if a member alone changes, the
+    score changes by 1 / M of the change of its number. So a member is worth much that is near to what came and not where the others are already: the reward
+    of an actor whose population is to be right as a density, and not each of them alone."""
+    n, D = track.shape
+    w = jnp.ones((1, D)) if band is None else band
+    dist = lambda d2: A.root((w * d2[..., None, :]).sum(-1) / D)  # noqa: E731
+    return dist((track - truth) ** 2) - dist((track[:, None] - track[None]) ** 2).sum(1) / max(n - 1, 1)
+
+
 class EnsState(NamedTuple):
     x: Any  # [M, ..] the members
     t: jnp.ndarray
@@ -263,6 +274,8 @@ class EnsState(NamedTuple):
 
 
 class EnsembleEnv(CorrectionEnv):
+    each = False  # True: ``rollout`` takes parameters of the policy for every member, ``[members, ..]``: the members are a population of actors
+
     def __init__(self, model, p_model, cfg: EnvConfig = EnvConfig(), terms: tuple | None = None, members: int = 4, base: dict | None = None):
         """``members`` runs side by side. The transitions of a rollout are ``[H, members, ..]``: every member's own
         observation and action with the ensemble's reward. With ``noisy`` set to False the members differ by their
@@ -383,6 +396,10 @@ class EnsembleEnv(CorrectionEnv):
                     **({"r_cycle": r["energy"], "r_scale": r["scale"]} if "scale" in r else {}),
                     **({} if att.band is None else {"err_b": err_b / size}),
                     score_b=score / size, spread_b=between / jnp.sqrt(2.0) / size, mean_err_b=mean_err / size, **three)
+        if self.each:
+            info["credit"] = credits(m["track"], truth, att.band) / size
+            if att.density is not None:
+                info["credit_density"] = jax.vmap(lambda y: credits(m["track"], y, att.band))(att.density.track[att.density.row[state.i0], t]).mean(0) / size
         obs = jax.vmap(lambda b: self._obs(att, b, t, state.i0 + t))(m["blocks"])
         return new, obs, reward, ~alive, info
 
@@ -395,7 +412,7 @@ class EnsembleEnv(CorrectionEnv):
 
         def f(carry, _):
             state, obs = self._apart(*carry)
-            act = jax.vmap(lambda o: policy(params, o))(obs)
+            act = jax.vmap(policy, (0 if self.each else None, 0))(params, obs)
             was = state.alive
             state, nxt, rew, done, info = self.step(state, act, att)
             return (state, nxt), (dict(obs=obs, act=act, rew=full(rew), next_obs=nxt, done=full(done), mask=full(was)), info)

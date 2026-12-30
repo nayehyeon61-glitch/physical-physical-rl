@@ -30,7 +30,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
 from ncore.chaos import tasks  # noqa: E402
 from ncore.chaos.models.earth import TRACK_BANDS  # noqa: E402
 from ncore.chaos.residual import Residual  # noqa: E402
-from ncore.chaos.wide import Wide  # noqa: E402
+from ncore.chaos.wide import Versions, Wide  # noqa: E402
 
 
 def pairs(m, att, p, idx, batch: int = 32):
@@ -105,7 +105,9 @@ def main():
     ap.add_argument("--pairs", default="", help="a file for the pairs (X, R, idx): read if it is there, written if not")
     ap.add_argument("--remember", help="errors.npz: learn nothing but the memory of its draws")
     ap.add_argument("--pace", help="errors.npz: learn nothing but the pace of its draws")
-    ap.add_argument("--first", type=int, default=0, help="with --remember and --pace: the first day that the nets have not learnt")
+    ap.add_argument("--own", help="errors.npz: learn nothing but the versions of the physics that --parts of the years teach, for the members of an ensemble; needs --pairs")
+    ap.add_argument("--parts", type=int, default=4)
+    ap.add_argument("--first", type=int, default=0, help="with --remember, --pace and --own: the first day that the nets have not learnt")
     a = ap.parse_args()
     if a.whole and a.wide is not None:
         ap.error("--wide goes with the columns, not with --whole")
@@ -130,6 +132,21 @@ def main():
             say(f"the energy of the draws goes with the pace of the day, which sways by {report['pace_sd']} of its mean")
         res.save(out / "errors.npz")
         json.dump(report, open(out / ("memory.json" if a.remember else "pace.json"), "w"), indent=1)
+        return
+    if a.own:
+        res, f = Residual.load(a.own), np.load(a.pairs)
+        X, R, idx, context, cut = f["X"], f["R"], f["idx"], f["context"], int(a.share * int(f["days"]))
+        learnt, looked, unseen = np.flatnonzero(idx < a.first), np.flatnonzero((idx >= a.first) & (idx < cut)), np.flatnonzero(idx >= cut)
+        res.own = Versions.learn(m, X, R, context, np.array_split(learnt, a.parts), looked)
+        spare = jax.jit(lambda x, c: jax.lax.map(lambda q: res.own(q[0], q[1], q[2]), (x, c, jax.random.normal(jax.random.key(0), (len(x), a.parts))), batch_size=8))
+        apart = np.asarray(spare(jnp.asarray(X[unseen]), jnp.asarray(context[unseen])))
+        season, mean, _, _ = res.parts(X[unseen], R[unseen], context[unseen], m)
+        by = lambda v: np.bincount(res.scale, ((v * res.weight) ** 2).mean(0), minlength=res.n_scales)  # noqa: E731
+        report = dict(parts=[len(v) for v in np.array_split(learnt, a.parts)], unseen=len(unseen), apart_energy=by(apart).round(4).tolist(),
+                      apart_over_left=(by(apart) / by(R[unseen] - season - mean)).round(4).tolist())
+        say("the members' physics differ on unseen days by the share of the energy that none of them foretells (large, middle, small scales):", report["apart_over_left"])
+        res.save(out / "errors.npz")
+        json.dump(report, open(out / "own.json", "w"), indent=1)
         return
     if ready:
         f = np.load(a.pairs)
@@ -163,6 +180,8 @@ def main():
                           recent=a.recent or None, steps=a.steps, columns=dict(steps=a.steps), wide=wide, log=say))
     if not a.immortal:
         held = slice(report["learnt"], m_learn)  # the pairs that were only looked at
+        if wide is not None:
+            report["deaths_foretold"] = res.find_deaths(X[held], context[held], m, eddy, kind)
         report["deaths"] = res.let_die(X[held], R[held], context[held], m, eddy, kind)
     # the years that were not learnt: the energy of a day's error by scale (m2/s2), and the share each part takes off
     r, w = R[unseen], res.weight

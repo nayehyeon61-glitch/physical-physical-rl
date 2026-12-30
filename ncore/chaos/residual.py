@@ -114,6 +114,8 @@ class Residual:
     memory = None  # [D] how much of what the draw of a step starts from is still there a step later (``remember``)
     paces = None  # [2, D] the two rates of the forecast's waves that the size of a draw goes with (``keep_pace``)
     wide = None  # what the neighbours foretell (``ncore.chaos.wide.Wide``)
+    spared = None  # [D] the share of the forecast's waves that the foretold part takes away: deaths too (``find_deaths``)
+    own = None  # by how much the physics of the members of an ensemble depart from the one foretold here (``ncore.chaos.wide.Versions``)
 
     # ---- learning
     def fit(self, x, r, context, key, model=None, patterns: int = 512, state_patterns: int = 256, lam=0.3, hold: float = 0.15, folds: int = 5,
@@ -277,6 +279,22 @@ class Residual:
         self.keep, self.less = (jnp.asarray(np.where(eddies, v[g], 1.0), jnp.float32) for v in (keep, less))
         return dict(dies=(1.0 - keep).reshape(-1, size).round(3).tolist(), draws=less.reshape(-1, size).round(3).tolist())
 
+    def find_deaths(self, x, context, model, waves, kind) -> dict:
+        """What foretells the error best makes every wave smaller that is not to be believed, and the smaller the wave the more: the death of the waves, hidden in the weights
+        of the nets, where nobody can read it. It belongs to the chaos and not to the physics that the given equations lack. So the share of the wave itself in what is foretold,
+        m = -spared X + the rest, is read wavenumber by wavenumber and variable by variable. A wave dies as a whole: its death is the share that all of its variables lose (and what
+        one of them loses beside that, as the divergence at every scale, is physics). It is left out like the other deaths where the given equations get what is foretold
+        (``increment`` without ``dies``), for it is for the equation to find. The generating model stays as it is.
+        ``x``: forecasts that the nets have not learnt; ``waves [D]``: the numbers that can die, ``kind [D]``: the variable. Returns the shares of the variables and what they have in common."""
+        size = int(self.wavenumber.max()) + 1
+        _, mean, _, _ = self.parts(x, np.zeros_like(x), context, model)
+        X = np.asarray(x) - np.asarray(harmonics(context)) @ np.asarray(self.clim)
+        g, w2 = np.asarray(kind) * size + self.wavenumber, self.weight**2 * np.asarray(waves)
+        by = lambda a, b: np.bincount(g, (np.asarray(a, np.float64) * b).mean(0) * w2, minlength=(int(np.max(kind)) + 1) * size)  # noqa: E731
+        share = np.clip(-by(mean, X) / np.maximum(by(X, X), 1e-30), 0.0, 1.0).reshape(-1, size)
+        self.spared = jnp.asarray(np.where(waves, share.min(0)[self.wavenumber], 0.0), jnp.float32)
+        return dict(variables=share.round(3).tolist(), spared=share.min(0).round(3).tolist())
+
     def remember(self, first, then, kind) -> dict:
         """The memory. Two draws of the density have nothing to do with each other, and the errors of two days in ERA5 do: a process that the
         model does not have goes on for some days. An ensemble without it is too sure of itself in the second week, for errors that go the same way
@@ -381,12 +399,13 @@ class Residual:
         a = jax.random.normal(k1, (self.draws.shape[0],))
         return (a if y is None else a.at[: y.shape[0]].set(y)) @ self.draws + self.rough * jax.random.normal(k2, self.rough.shape)
 
-    def increment(self, x, context=None, season=1.0, learnt=1.0, noise=None, key=None, model=None, flow_steps: int = 8, actor=None, dies: bool = True, gauss=None):
+    def increment(self, x, context=None, season=1.0, learnt=1.0, noise=None, key=None, model=None, flow_steps: int = 8, actor=None, dies: bool = True, gauss=None, own=None):
         """The change of the state ``[D]`` at the end of a step, from the forecast's vector ``x``: ``season`` times the
         season's part, ``learnt`` times the part that the forecast foretells and, with a ``key``, a draw of what is left
         with the strength ``noise``. The strengths are numbers or one for every wavenumber ``[l]``. ``actor``: other
-        weights for the column's mean net; ``dies``: False leaves out the deaths (``let_die``); ``gauss``: what the draw starts from
-        (``go_on``; not with a flow of the globe's patterns, which has a start of its own)."""
+        weights for the column's mean net; ``dies``: False leaves out the deaths (``let_die``, ``find_deaths``); ``gauss``: what the draw starts from
+        (``go_on``; not with a flow of the globe's patterns, which has a start of its own); ``own``: the numbers of a member that has a physics of its own
+        (``Versions``)."""
         by = lambda v: jnp.asarray(v)[self.wavenumber] if jnp.ndim(v) else v  # noqa: E731
         h = harmonics(context)
         z = (x - h @ self.clim) @ self.to_z
@@ -396,6 +415,10 @@ class Residual:
             mean = mean + model.from_grid(self.local.mean(column, actor)) * self.trust[self.wavenumber]
         if self.wide is not None:
             mean = mean + self.wide(x, context, model)
+        if not dies and self.spared is not None:
+            mean = mean + self.spared * (x - h @ self.clim)
+        if own is not None and self.own is not None:
+            mean = mean + self.own(x, context, own)
         dx = season * (h @ self.season) + by(learnt) * mean
         dies = dies and self.keep is not None
         if dies:
@@ -423,12 +446,10 @@ class Residual:
         nets = {}
         if self.keep is not None:
             d.update(keep=np.asarray(self.keep), less=np.asarray(self.less))
-        if self.memory is not None:
-            d.update(memory=np.asarray(self.memory))
-        if self.paces is not None:
-            d.update(paces=np.asarray(self.paces))
-        if self.wide is not None:
-            d.update(self.wide.arrays())
+        d.update({k: np.asarray(getattr(self, k)) for k in ("memory", "paces", "spared") if getattr(self, k) is not None})
+        for part in (self.wide, self.own):
+            if part is not None:
+                d.update(part.arrays())
         if self.flow is not None:
             d.update(k_flow=self.k_flow, k_state=self.k_state)
             nets["flow"] = self.flow.params
@@ -442,11 +463,14 @@ class Residual:
         f, new = np.load(path), cls.__new__(cls)
         new.wavenumber, new.part, new.weight, new.scale = f["wavenumber"], f["part"], f["weight"], f["scale"]
         new.n_scales, new.flow, new.local = int(new.scale.max()) + 1, None, None
-        for k in cls.ARRAYS + tuple(k for k in ("keep", "less", "memory", "paces") if k in f.files):
+        for k in cls.ARRAYS + tuple(k for k in ("keep", "less", "memory", "paces", "spared") if k in f.files):
             setattr(new, k, jnp.asarray(f[k]))
         if "wide_zonal" in f.files:
             from ncore.chaos.wide import Wide
             new.wide = Wide.load(f)
+        if "own_seasons" in f.files:
+            from ncore.chaos.wide import Versions
+            new.own = Versions.load(f)
 
         def net(name):
             layers = sorted({int(k.split(".")[2]) for k in f.files if k.startswith(f"net.{name}.")})

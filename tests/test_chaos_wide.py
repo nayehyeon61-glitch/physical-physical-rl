@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 from ncore.chaos.residual import Residual
-from ncore.chaos.wide import Wide
+from ncore.chaos.wide import Versions, Wide
 
 LON, LAT = 16, 8
 
@@ -54,6 +54,32 @@ def world(n=1200, curved=0.0, seed=0):
     bent = (f * (np.roll(f, -1, 1) - np.roll(f, 1, 1))).reshape(n, -1) @ Belt.basis.reshape(36, -1).T
     r = turn(waves, 0.5) - waves + curved * bent + 2.0 * season + 0.02 * rng.normal(size=(n, 36))
     return (waves + 3.0 * season).astype(np.float32), r.astype(np.float32), c
+
+
+def test_every_member_of_an_ensemble_has_a_physics_of_its_own(tmp_path):
+    """Four parts of the years that leave the waves behind by different distances: the members' physics differ as much as the parts', and in the mean over
+    the members nothing is added."""
+    m, left = Belt(), (0.2, 0.4, 0.6, 0.8)
+    rng = np.random.default_rng(3)
+    waves = (rng.normal(size=(1500, 36)) * 3.0 / (1.0 + Belt.wavenumber)).astype(np.float32)
+    r = np.concatenate([turn(v, d) - v for v, d in zip(np.split(waves, 5), left + (0.5,))]).astype(np.float32)
+    own = Versions.learn(m, waves, r, None, np.split(np.arange(1200), 4), np.arange(1200, 1500))
+    x = jnp.asarray(waves[1300])
+    each = np.stack([np.asarray(of(x)) + np.asarray(season[0]) for of, season in zip(own.operators, own.seasons)])
+    behind = np.stack([turn(waves[1300], d) - waves[1300] for d in left])
+    assert min(np.corrcoef(u, v)[0, 1] for u, v in zip(each, behind)) > 0.97
+    g = jnp.asarray(rng.normal(size=(4000, 4)), jnp.float32)
+    made = np.asarray(jax.vmap(lambda q: own(x, None, q))(g))
+    assert own.count == 4 and np.abs(made.mean(0)).max() < 0.05
+    np.testing.assert_allclose(np.cov(made.T), np.cov(each.T), atol=0.12 * np.cov(each.T).max())
+    np.testing.assert_allclose(own(x, None, jnp.ones(4)), 0.0, atol=1e-6)  # what all of them say is in the physics that they share
+    res = Residual(m, ((1, 3), (4, 7)))
+    res.fit(waves[:300], r[:300], None, jax.random.key(0), None, patterns=8, state_patterns=10, flow_patterns=2, flow_state=2, steps=0)
+    alone = res.increment(x, None, model=m)
+    res.own = own
+    np.testing.assert_allclose(res.increment(x, None, model=m, own=0.5 * g[0]), alone + 0.5 * made[0], atol=1e-4)
+    res.save(tmp_path / "errors.npz")
+    np.testing.assert_allclose(Residual.load(tmp_path / "errors.npz").increment(x, None, model=m, own=0.5 * g[0]), alone + 0.5 * made[0], atol=1e-4)
 
 
 def test_the_operator_moves_the_waves_on():

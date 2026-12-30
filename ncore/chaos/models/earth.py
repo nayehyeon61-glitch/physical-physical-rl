@@ -515,7 +515,7 @@ class GlobeOps:
     thin = loose = lean = hold = pace = even = place = 0.0
     parts = leans = evens = placing = False  # what the births can do at all: differ from layer to layer, lean the other way, spread, choose their places
     # what is known of the forms from ERA5's errors of one day (docs/chaos_loop.md, turns 15 to 19, 22 and 25): where the search begins
-    measured = {"memory": 1.0, "thin": 1.0 / 0.55, "loose": 0.5, "lean": 0.6, "hold": 1.0, "pace": 1.0, "even": 0.3, "place": 0.3}
+    measured = {"memory": 1.0, "thin": 1.0 / 0.55, "loose": 0.5, "lean": 0.6, "hold": 1.0, "pace": 1.0, "even": 0.3, "place": 0.3, "physics": 0.5, "chaos": 0.2}
 
     def able(self, forms):
         """These operators with births that can have the ``forms``."""
@@ -736,17 +736,24 @@ class GlobeOps:
         f = time_integration.step_with_filters(time_integration.imex_rk_sil3(m._equation(p, None), m.dt), m.filters)
         return jax.lax.scan(lambda u, _: (f(u), None), x, None, length=self.every)[0]
 
-    def finish(self, x, p):
+    @property
+    def versions(self) -> int:
+        """How many versions of the learnt physics a member can be made of (0: all members have the same)."""
+        r = self.m.given
+        return 0 if r is None or r.own is None or not self.m.physics else r.own.count
+
+    def finish(self, x, p, own=None):
         """What the given equations miss in the same way every year (heating, water, the mountains the grid does not have): the
         season's part of the learnt errors (``residual``). It is no effect of chaos, so it is given and not looked for. With
         ``Earth.physics`` also what the state of the air foretells of the errors, column by column: a small learnt physics N(x)
         beside the primitive equations, so that what is left to the equation of the chaos is nearer to chaos. The deaths that the
-        generating model has (``Residual.let_die``) are not given: they are for the equation to find."""
+        generating model has (``Residual.let_die``) are not given: they are for the equation to find. ``own [versions]``: the numbers of a member with a physics
+        of its own (own.physics)."""
         m, r = self.m, self.m.given
         if r is None:
             return x
         if m.physics:
-            return jax.tree.map(jnp.add, x, m.unflat(r.increment(m.flat(x), p.context, model=m, dies=False)))
+            return jax.tree.map(jnp.add, x, m.unflat(r.increment(m.flat(x), p.context, model=m, dies=False, own=own)))
         return jax.tree.map(jnp.add, x, m.unflat(harmonics(p.context) @ r.season))
 
 

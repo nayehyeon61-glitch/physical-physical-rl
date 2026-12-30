@@ -8,8 +8,8 @@ import pytest
 
 from ncore.chaos import attractor as A
 from ncore.chaos import equation as Q
-from ncore.chaos import generate
-from ncore.chaos.env import DENSITY, EnsembleEnv, EnvConfig, on_attractor
+from ncore.chaos import generate, population
+from ncore.chaos.env import DENSITY, EnsembleEnv, EnvConfig, credits, energy_score, on_attractor
 from ncore.chaos.models.kolmogorov import BoxOps, KolmoParams, Kolmogorov, local_bank
 from ncore.chaos.structure import search
 
@@ -236,3 +236,52 @@ def test_the_critic_finds_two_terms_that_help_only_together():
 
     archive, flow, history = search(score, K, jax.random.key(0), rounds=4, children=8, max_len=5, train_steps=100, log=None, begin=[(i,) for i in range(K)], critic=True)
     assert set((1, 3, 5)) <= set(max(archive, key=lambda s: archive[s].score))
+
+
+def test_a_member_has_an_epsilon_of_its_own(box):
+    """One factor of the mean 1 on the rate of all that dies and is born, kept for the whole run; what is no part of the chaos stays as it is."""
+    m, _, states = box
+    eq = Q.WithEquation(m, BoxOps(m, 3), Q.vocabulary(("z",)) + (Q.Term("die", "8", "e"), Q.Term("own", "chaos", "a")), tau=2.0, every=3)
+    n, s = 512, Q.Pair(states[7], states[7])
+    c = law(eq, renew_8=0.8, die_8=0.3, visc_strain=0.02, own_chaos=0.4)
+    woken = jax.vmap(lambda k: eq.wake(k, s))(jax.random.split(jax.random.key(5), n))
+    mine = np.asarray(jax.vmap(lambda o: eq.mine(c, o))(woken.own))
+    at = {k: eq.term_names.index("z:" + k) for k in ("renew.8", "die.8", "visc.strain")}
+    rate = mine[:, at["die.8"]] / 0.3
+    assert abs(rate.mean() - 1.0) < 0.06 and abs(np.log(rate).std() - 0.4) < 0.04
+    np.testing.assert_allclose(mine[:, at["renew.8"]] ** 2 / 0.64, rate, rtol=1e-4)  # the strength of a noise is the root of its rate
+    np.testing.assert_allclose(mine[:, at["visc.strain"]], 0.02, rtol=1e-6)
+    eq = Q.WithEquation(m, BoxOps(m, 3), Q.vocabulary(("z",)) + (Q.Term("own", "chaos", "a"),), tau=2.0, every=3)  # the box has no deaths by themselves
+    one, c = jax.tree.map(lambda v: v[0], woken), law(eq, renew_8=0.8, visc_strain=0.02, own_chaos=0.4)
+    mine = np.asarray(eq.mine(c, one.own))[None]
+    after = eq.step(one, P, c, jax.random.key(6))
+    np.testing.assert_allclose(after.own, one.own)
+    same = eq.step(one, P, jnp.asarray(mine[0]).at[eq.owns["chaos"]].set(0.0), jax.random.key(6))
+    np.testing.assert_allclose(after.x, same.x)
+    assert "own" not in {t.kind for t in Q.vocabulary(("z",))} and Q.vocabulary(("z",), births=True)[-1].kind == "own"
+
+
+def test_an_actor_is_worth_what_it_brings_to_its_ensemble(box):
+    m, _, _ = box
+    rng = np.random.default_rng(0)
+    x, y, band = jnp.asarray(rng.normal(size=(5, 12)), jnp.float32), jnp.asarray(rng.normal(size=12), jnp.float32), jnp.asarray(np.repeat(np.eye(2), 6, 1), jnp.float32)
+    c, s = credits(x, y, band), energy_score(x, y, band)[0]
+    assert c.shape == (5, 2)
+    moved = x.at[2].add(0.3 * jnp.asarray(rng.normal(size=12), jnp.float32))
+    np.testing.assert_allclose((credits(moved, y, band) - c)[2] / 5, energy_score(moved, y, band)[0] - s, atol=1e-6)  # its own change is that of the ensemble
+    twin = x.at[1].set(x[0])
+    assert (credits(twin, y, band)[0] > c[0]).all()  # where another one is already it brings less (the smaller the better)
+
+
+def test_actors_that_are_alike_are_an_ensemble_of_one_equation(box):
+    m, eq, states = box
+    apart = np.tile(np.exp(0.2 * np.arange(41))[:, None] * 1e-3, (1, m.shell.max() + 1))
+    att = A.sized(local_bank(m, np.asarray(states), apart, 1, 6))._replace(states=eq.pairs(states, m.step_time))
+    noisy, starts, keys = law(eq, renew_0=0.4, hyper_one=0.01), np.array([20, 60, 100, 140]), jax.random.split(jax.random.key(6), 4)
+    gen = generate.generated(att, generate.density(eq, P, att, starts, 12, 6, jax.random.key(5), a=noisy))
+    run = population.runner(eq, P, gen, 4, 6, (0, 3))
+    worth, ret = run(np.stack([np.tile(c, (4, 4, 1)) for c in (noisy, np.zeros(eq.n_terms))]), keys, starts)
+    env = EnsembleEnv(eq, P, EnvConfig(horizon=6, clip=5.0, marks=(0, 3), **DENSITY), None, 4)
+    same = jax.jit(jax.vmap(lambda k, i: env.rollout(lambda q, o: q, noisy, k, gen, i)[2]))(keys, jnp.asarray(starts))
+    np.testing.assert_allclose(ret[0], same, rtol=1e-4)
+    assert worth.shape == (2, 4, 4) and worth[0].mean() > worth[1].mean() + 0.1  # an actor that is alone in making no noise brings nothing

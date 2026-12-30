@@ -240,3 +240,61 @@ class Wide:
             like = net_init(jax.random.key(0), 1, 1, (1, 1), 1, int(f["wide_blocks"]))
             new.net = jax.tree.unflatten(jax.tree.structure(like), [jnp.asarray(f[f"wide_net_{i}"]) for i in range(len(jax.tree.leaves(like)))])
         return new
+
+
+class _Of:
+    """The arrays of an open file whose names begin with ``prefix``, under the rest of their names; ``weight`` is the file's own."""
+
+    def __init__(self, f, prefix):
+        self.f, self.prefix = f, prefix
+        self.files = [k[len(prefix):] for k in f.files if k.startswith(prefix)]
+
+    def __getitem__(self, k):
+        return self.f[self.prefix + k if k in self.files else k]
+
+
+class Versions:
+    """What separate parts of the years teach about the given equations' errors: ``versions(x, context, g [V])`` is by how much the physics of one
+    member of an ensemble departs from the physics that all of them share,
+
+        sum_v (g_v - mean g) N_v(x) / sqrt(V - 1),        N_v(x) = the season's error and the operator that the v-th part alone teaches.
+
+    With random numbers g of variance 1 the members' physics differ as the versions do. Where the years agree about the error of a state the members
+    go on alike, and where they do not the ensemble opens, the zonal mean too. Each of them keeps its numbers for the whole of its run, as each trajectory
+    of Alet et al. (2025) has one of four separately learnt models: an error of the physics does not change from day to day by chance."""
+
+    def __init__(self, seasons, operators):
+        self.seasons, self.operators = jnp.asarray(seasons, jnp.float32), list(operators)  # [V, 1 or 3, D]; ``Wide`` without a net
+
+    @property
+    def count(self) -> int:
+        return len(self.operators)
+
+    def __call__(self, x, context, g):
+        g = (g - g.mean()) / np.sqrt(self.count - 1.0)
+        return sum(g[v] * self.version(v, x, context) for v in range(self.count))
+
+    def version(self, v: int, x, context=None):
+        """``N_v(x)`` ``[D]``."""
+        return harmonics(context) @ self.seasons[v] + self.operators[v](x, context)
+
+    @classmethod
+    def learn(cls, model, x, r, context, groups, looked, lams=(0.03, 0.1, 0.3, 1.0, 3.0), log=None):
+        """``groups``: the rows of every part of the years; ``looked``: the rows that choose the penalties of all."""
+        seasons, operators = [], []
+        for rows in groups:
+            take, n = np.concatenate([rows, looked]), len(rows)
+            of, c = Wide(model.zonal, model.weight), None if context is None else np.asarray(context)[take]
+            of.fit(model, x[take], r[take], c, np.arange(n), np.arange(n, len(take)), None, lams=lams, steps=0, log=log)
+            H = np.broadcast_to(np.asarray(harmonics(None if c is None else c[:n]), np.float64), (n, 1 if c is None else 3))
+            seasons.append(np.linalg.lstsq(H, np.asarray(r[rows], np.float64), rcond=None)[0])
+            operators.append(of)
+        return cls(np.stack(seasons), operators)
+
+    # ---- keeping
+    def arrays(self) -> dict:
+        return dict(own_seasons=np.asarray(self.seasons), **{f"own{v}_{k}": a for v, of in enumerate(self.operators) for k, a in of.arrays().items()})
+
+    @classmethod
+    def load(cls, f):
+        return cls(f["own_seasons"], [Wide.load(_Of(f, f"own{v}_")) for v in range(len(f["own_seasons"]))])

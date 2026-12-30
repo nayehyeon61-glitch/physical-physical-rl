@@ -97,6 +97,26 @@ def test_eddies_that_the_truth_does_not_have_die(tmp_path):
     assert energy(step(Residual.load(tmp_path / "e.npz"))) == pytest.approx(truth, rel=0.06)
 
 
+def test_the_deaths_in_what_is_foretold_are_not_given(tmp_path):
+    """The same world, and now a mean that reads all of the state: it has the deaths in its weights. The generating model keeps them; the given equations, which get what is
+    foretold without the deaths, have the whole waves, and only what comes from other waves is made good."""
+    rng, n, m = np.random.default_rng(1), 4000, 3000
+    x = rng.normal(size=(n, 12)) / Toy.weight
+    keep = np.r_[np.ones(8), np.full(4, 0.6)]
+    fed = 0.3 * x[:, [3]] * Toy.weight[3] * np.r_[np.zeros(4), np.ones(8)] / Toy.weight
+    r = (keep - 1.0) * x + fed + 0.1 * rng.normal(size=(n, 12)) / Toy.weight
+    r[:, 5] -= 0.5 * x[:, 5]  # one of the variables of the second scale loses something alone: that is no death
+    res = Residual(Toy, ((1, 1), (2, 2), (3, 3)))
+    res.fit(x[:m], r[:m], None, jax.random.key(0), patterns=10, state_patterns=12, flow_patterns=2, flow_state=1, lam=1e-3, steps=0)
+    found = res.find_deaths(x[m:], None, None, np.ones(12, bool), Toy.part)
+    assert found["spared"][3] == pytest.approx(0.4, abs=0.03) and max(found["spared"][1:3]) < 0.02 and found["variables"][1][2] > 0.2
+    res.save(tmp_path / "e.npz")
+    again = Residual.load(tmp_path / "e.npz")
+    off = lambda y, truth: float(np.sqrt((((np.asarray(y) - truth) * Toy.weight) ** 2).mean()))  # noqa: E731
+    made = lambda **kw: jax.vmap(lambda v: again.increment(v, **kw))(jnp.asarray(x[m:], jnp.float32))  # noqa: E731
+    assert off(made(), r[m:]) < 0.12 and off(made(dies=False), (r - (keep - 1.0) * x)[m:]) < 0.12
+
+
 def test_the_law_is_one_at_rest_and_sees_scales_only_by_numbers_without_units():
     turn, size = jnp.asarray([0.1, 0.7, 0.7]), jnp.asarray([0.3, 0.3, 0.6])
     season, noise, mean = law(jnp.zeros(len(LAW)), turn, size)

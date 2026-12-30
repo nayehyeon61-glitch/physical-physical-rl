@@ -307,7 +307,7 @@ def box(a, say):
 # the globe's vocabulary: what a run of a day per term and pair can pay for
 GLOBE = ("grad2", "visc.strain", "visc.fast[s]", "hyper.one", "adv[ff]", "adv[fs]", "adv[sf]", "fric[m]", "fric[e]", "fric[f]", "renew.0", "renew.2", "renew.4", "kick.strain")
 FOLLOW = ("renew.8", "birth.all", "birth.0", "birth.2", "birth.4", "birth.8", "die.2", "die.4", "die.8",
-          "born.memory", "born.thin", "born.loose", "born.lean", "born.hold", "born.pace", "born.even")  # read from the renewal with the same or the next lower power (``Fit.with_power``)
+          "born.memory", "born.thin", "born.loose", "born.lean", "born.hold", "born.pace", "born.even", "own.physics", "own.chaos")  # read from the renewal with the same or the next lower power (``Fit.with_power``)
 
 
 def globe(a, say):
@@ -404,7 +404,7 @@ def globe(a, say):
     return pb, truth, known, gen
 
 
-def main():
+def options():
     ap = argparse.ArgumentParser()
     ap.add_argument("where", choices=("box", "globe"))
     ap.add_argument("--truth", help="box: the truth's run (scripts/chaos/law.py --truth)")
@@ -475,8 +475,17 @@ def main():
     ap.add_argument("--brief", action="store_true", help="test only the given equations and what was found; with --only-test: only on the days that nothing was learnt from")
     ap.add_argument("--no-flow", action="store_true", help="do not test the flow matching model once more")
     ap.add_argument("--known", nargs="*", help="with --only-test: which of the known equations beside the given one alone (all if not given)")
+    return ap
+
+
+def parsed(ap):
     a = ap.parse_args()
     a.marks = tuple(a.marks if a.marks is not None else {"box": (0, 3, 6, 9), "globe": (0, 1, 2, 4, 7)}[a.where])
+    return a
+
+
+def main():
+    a = parsed(options())
     out, t0 = pathlib.Path(a.out), time.time()
     out.mkdir(parents=True, exist_ok=True)
     say = lambda *v: print(f"{time.time() - t0:6.0f}s", *v, flush=True)  # noqa: E731

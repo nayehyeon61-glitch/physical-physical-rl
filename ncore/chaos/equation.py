@@ -24,6 +24,9 @@ and times with the rate S at which the flow strains itself. So an equation found
                  birth.all: the same share at every wavenumber, at the rate of the fastest eddies
     born.*       how the whole waves are made that ``birth`` puts into the flow (``FORMS``). They add nothing of their own; without them a
                  newborn wave is a living one with a new phase, the same in all layers, new at every step, as strong as the living ones
+    own.*        what every member i of an ensemble has of its own and keeps for the whole of a run (``OWN``): a physics N_i(x) beside the given
+                 equations and a strength epsilon_i of all the terms that let eddies die and be born. An ensemble is then not one equation with
+                 many random numbers but a draw from a density of equations; the coefficient is how wide that density is
     kick.R        div( Delta^2 / 12 R |grad q| xi ) sqrt(dt / S)   a random stress, strong where the flow strains itself
 
 Parts of the flow: a all of it, s slow, f fast, m the zonal mean, e the eddies. Rates R: ``one`` the domain's rms strain S,
@@ -62,17 +65,20 @@ FORMS = {"memory": "steps of the environment that the births alike at all scales
          "even": "the births' energy at a height and a latitude goes with the power 1 - c of the living waves' energy there",
          "place": "the births' energy along a circle of latitude goes with the power c of the living waves' energy there"}
 SHARES = ("loose", "lean", "even")  # those that cannot be more than 1
+# what the members of an ensemble have of their own: the coefficient of own.*, 0 for all alike
+OWN = {"physics": "the members' learnt physics differ by c times as much as those that separate parts of the years teach (``ncore.chaos.wide.Versions``)",
+       "chaos": "the members' epsilon_i, one factor on the rate of all that dies and is born, are log-normal with the mean 1 and the spread c of the logarithm"}
 
 
 class Term(NamedTuple):
-    kind: str  # grad2, grad4, visc, hyper, adv, fric, die | renew, kick, birth | born
-    rate: str = ""  # one, strain, leith, fast, or the power of ``renew``, ``birth`` and ``die``, or one of the ``FORMS``
+    kind: str  # grad2, grad4, visc, hyper, adv, fric, die | renew, kick, birth | born, own
+    rate: str = ""  # one, strain, leith, fast, or the power of ``renew``, ``birth`` and ``die``, or one of the ``FORMS`` or of ``OWN``
     part: str = "a"  # of the flow; two letters where a wind meets a gradient
     of: str = "z"  # the field whose equation it stands in: z vorticity, T temperature
 
     @property
     def name(self):
-        return f"{self.of}:{self.kind}" + (f".{self.rate}" if self.rate else "") + ("" if self.part in ("a", "aa") or self.kind in ("renew", "birth", "die", "born") else f"[{self.part}]")
+        return f"{self.of}:{self.kind}" + (f".{self.rate}" if self.rate else "") + ("" if self.part in ("a", "aa") or self.kind in ("renew", "birth", "die", "born", "own") else f"[{self.part}]")
 
     @property
     def random(self):
@@ -89,6 +95,8 @@ class Term(NamedTuple):
             return {"memory": "| ξ goes on for {c} steps", "thin": "| ξ of two layers alike as exp(−{c} |Δ ln σ|)", "loose": "| {c} of the temperature's ξ its own",
                     "lean": f"| {{c}} of {q}̃* leans against the shear", "hold": "| births as (Eₖ/Ēₖ)^(1−{c})", "pace": "| births as (√(ζ*δ*)/usual)^{c}",
                     "even": "| births as e(σ, φ)^(1−{c})", "place": "| births as e(λ, φ)^{c}"}[self.rate]
+        if self.kind == "own":
+            return {"physics": "+ {c} Nᵢ(x)", "chaos": "| εᵢ = exp({c} ηᵢ − {c}²/2)"}[self.rate]
         return {"grad2": f"− {{c}} ∇·(Δ²/12 ∂ₖ{sub('u', a)} ∂ₖ{sub(q, b)})", "grad4": f"− {{c}} ∇·(Δ⁴/288 ∂ₖₗu ∂ₖₗ{q})",
                 "visc": f"+ {{c}} ∇·(Δ² {R} ∇{sub(q, b)})", "hyper": f"− {{c}} ∇²(Δ⁴/π² {R} ∇²{q})", "adv": f"− {{c}} {sub('u', a)}·∇{sub(q, b)}",
                 "fric": f"− {{c}} S {sub(q, a)}", "renew": f"− r {q}* + √(2r) |{q}ₖ| ξ,  r = {{c}}² Rₖ (k/k_c)^{self.rate}",
@@ -99,8 +107,8 @@ class Term(NamedTuple):
 
 def vocabulary(of=("z",), second: bool = True, births: bool = False) -> tuple:
     """All the terms for the equations of the fields ``of``. ``second``: also the one with second derivatives of the wind.
-    ``births``: also the deaths and the births of whole waves, each without the other (they stand in the equation of the vorticity), and how
-    the births are made."""
+    ``births``: also the deaths and the births of whole waves, each without the other (they stand in the equation of the vorticity), how
+    the births are made, and what the members of an ensemble have of their own."""
     out = []
     for q in of:
         t = lambda *a: Term(*a, of=q)  # noqa: E731
@@ -110,7 +118,7 @@ def vocabulary(of=("z",), second: bool = True, births: bool = False) -> tuple:
         out += [t("adv", "", p) for p in ("ff", "fs", "sf")]
         out += [t("fric", "", p) for p in ("m", "e", "s", "f")]
         out += [t("renew", p, "e") for p in ("0", "2", "4", "8")] + [t("kick", "one", "a"), t("kick", "strain", "a")]
-    return tuple(out) + ((Term("birth", "all", "e"),) + tuple(Term(kind, p, "e") for kind in ("birth", "die") for p in ("0", "2", "4", "8")) + tuple(Term("born", f, "e") for f in FORMS) if births else ())
+    return tuple(out) + ((Term("birth", "all", "e"),) + tuple(Term(kind, p, "e") for kind in ("birth", "die") for p in ("0", "2", "4", "8")) + tuple(Term("born", f, "e") for f in FORMS) + tuple(Term("own", f, "a") for f in OWN) if births else ())
 
 
 def recorded(found: dict) -> dict:
@@ -131,6 +139,7 @@ class Pair(NamedTuple):
     sway: Any = None  # [fields] where the strength of the chaos terms stands in its own random walk (``WithEquation.sway``)
     born: Any = None  # the random numbers of the births, if they may have a memory (born.memory)
     last: Any = None  # [numbers of a state] what the last step has brought that nothing had foretold, if it is known (``Residual.yesterday``)
+    own: Any = None  # [1 + versions] the random numbers of a member that has an equation of its own (own.*): that of its epsilon and those of its physics
 
 
 def moved(s, x, model):
@@ -164,7 +173,8 @@ class WithEquation:
                        ``measured`` {form: coefficient} what is known of the forms before the search
         advance(x, p)  the given equations over the time ``h``
         at(p)          (if it is there) the same operators for the time of the year of ``p``
-        finish(x, p)   (if it is there) what the given equations add at the end of a step
+        finish(x, p)   (if it is there) what the given equations add at the end of a step; finish(x, p, own) for a member with a physics of its own,
+                       which is made of ``versions`` numbers
     """
     stochastic = True
     lasts = None  # [numbers of a state] the share of ``Pair.last`` that comes again in the next step (``Residual.memory``)
@@ -185,7 +195,9 @@ class WithEquation:
         self.term_scale = np.ones(self.n_terms, np.float32)
         self.random = np.array([t.random for t in self.terms])
         self.forms = {t.rate: i for i, t in enumerate(self.terms) if t.kind == "born"}
-        self.form = np.array([t.kind == "born" for t in self.terms])
+        self.owns = {t.rate: i for i, t in enumerate(self.terms) if t.kind == "own"}
+        self.form = np.array([t.kind in ("born", "own") for t in self.terms])  # what makes no change of the state by itself
+        self.rates = np.array([t.kind == "die" for t in self.terms])  # the deterministic terms whose rate is that of the chaos
         if self.forms:
             self.ops = ops.able(self.forms)
         self.needs_prev = getattr(model, "needs_prev", False)
@@ -221,6 +233,8 @@ class WithEquation:
         the births that it stands for are not drawn again (``unknown``)."""
         if self.sway is not None:
             s = s._replace(sway=jax.random.normal(jax.random.fold_in(key, 10**7), (len(self.fields),)))
+        if self.owns:
+            s = s._replace(own=jax.random.normal(jax.random.fold_in(key, 10**7 + 2), (1 + getattr(self.ops, "versions", 0),)))
         if "memory" not in self.forms:
             return s
         known = s.last is not None and self.lasts is not None
@@ -230,6 +244,14 @@ class WithEquation:
         """The coefficients ``c [.., K]`` within what they can mean: the forms of the births are not below 0, and a share is not above 1."""
         most = np.array([1.0 if t.kind == "born" and t.rate in SHARES else np.inf for t in self.terms])
         return np.where(self.form, np.clip(c, 0.0, most), c)
+
+    def mine(self, c, own):
+        """The coefficients ``c`` as the member with the numbers ``own`` has them: all that dies and is born goes at epsilon_i times the rate."""
+        if own is None or "chaos" not in self.owns:
+            return c
+        wide = c[self.owns["chaos"]]
+        epsilon = jnp.exp(wide * own[0] - 0.5 * wide**2)
+        return jnp.where(jnp.asarray(self.random), c * jnp.sqrt(epsilon), jnp.where(jnp.asarray(self.rates), c * epsilon, c))
 
     def pairs(self, states, step_time: float, past: int = 0):
         """The states of a bank (consecutive, ``step_time`` apart) with their slow parts."""
@@ -336,7 +358,7 @@ class WithEquation:
 
     def newborn(self, s, p, a, key):
         """What the random terms with the strengths ``a`` put into the state ``s`` in a whole step, before the given equations move it: a draw."""
-        c = jnp.asarray(a) * self.term_scale
+        c = self.mine(jnp.asarray(a) * self.term_scale, s.own)
         day = copy.copy(self.today(p, c)[0])
         day.h, day.kinds = self.h * self.n_eq, ("kick", "renew", "birth")
         d = day.change(s.x, s.slow, c, key)
@@ -347,7 +369,7 @@ class WithEquation:
 
     def step(self, s, p, a=None, key=None):
         """One step of the environment: the terms and the given equations by turns, each for the time ``h``."""
-        c = jnp.zeros(self.n_terms) if a is None else jnp.asarray(a) * self.term_scale
+        c = jnp.zeros(self.n_terms) if a is None else self.mine(jnp.asarray(a) * self.term_scale, s.own)
         today, how = self.today(p, c)
         forget = float(np.exp(-self.h / self.tau))
         keys = jax.random.split(jax.random.key(0) if key is None else key, self.n_eq)
@@ -357,7 +379,7 @@ class WithEquation:
             even = root(self.n_eq / jnp.where(apart == 0, 1.0, stays**apart).sum())  # numbers that are alike add up: with this a step has as many births as without a memory
 
         def one(s, k):
-            x, slow, eta, nu, _ = s
+            x, slow, eta, nu = s[:4]
             ck = c
             if nu is not None and key is not None:
                 nu = stays * nu + root(1.0 - stays**2) * self.ops.chance(jax.random.fold_in(k, 10**7 + 1))
@@ -369,12 +391,13 @@ class WithEquation:
             x = self.ops.advance(jax.tree.map(jnp.add, x, dx), p)
             return Pair(x, jax.tree.map(lambda u, v: forget * u + (1.0 - forget) * v, slow, x), eta, nu), None
 
-        last, s = s.last, jax.lax.scan(one, Pair(s.x, s.slow, s.sway, s.born), keys)[0]
-        x = self.ops.finish(s.x, p) if hasattr(self.ops, "finish") else s.x
+        last, own, s = s.last, s.own, jax.lax.scan(one, Pair(s.x, s.slow, s.sway, s.born), keys)[0]
+        physics = () if own is None or own.shape[0] < 2 or "physics" not in self.owns else (c[self.owns["physics"]] * own[1:],)
+        x = self.ops.finish(s.x, p, *physics) if hasattr(self.ops, "finish") else s.x
         if last is not None and self.lasts is not None:  # what goes on of the errors that were there at the start
             last = self.lasts * last
             x = jax.tree.map(jnp.add, x, self.model.unflat(last))
-        return s._replace(x=x, last=last)
+        return s._replace(x=x, last=last, own=own)
 
 
 # ---- the strengths of a structure from the errors of one step
