@@ -862,10 +862,7 @@ class GlobeOps:
         return self._state(**out)
 
     def advance(self, x, p):
-        from dinosaur import time_integration
-        m = self.m
-        f = time_integration.step_with_filters(time_integration.imex_rk_sil3(m._equation(p, None), m.dt), m.filters)
-        return jax.lax.scan(lambda u, _: (f(u), None), x, None, length=self.every)[0]
+        return self.m.march(x, p, None, self.every)
 
     @property
     def versions(self) -> int:
@@ -940,12 +937,13 @@ def load(data: str, every_hours: int | None = 24):
 
 
 def make_task(data: str, grid: str = "T21", layers: int = 8, horizon: int = 16, days: int = 0, by_scale: bool = True, residual: str | None = None,
-              alike: bool = True, **kw):
+              alike: bool = True, drain: float = 0.0, lives: float = 0.0, **kw):
     """Stage 2 against the reanalysis in the directory ``data``: the dry core with Held & Suarez' forcing is corrected,
     ERA5 is the bank, the trajectory and the attractor. ``days``: use only the first so many days. ``by_scale``: read
     the state by total wavenumber as well (see the top of this file). ``residual``: the file of the model's errors
     learnt from the data (``scripts/chaos/learn_errors.py``), which are then made good under the agent's terms.
-    ``alike``: read the data's vertical velocity as the model's (see the top of this file)."""
+    ``alike``: read the data's vertical velocity as the model's (see the top of this file). ``drain``, ``lives``: above 0 the
+    core runs without its filter (``Sphere.cut``); learnt errors know the core that they are the errors of."""
     from ncore.chaos.tasks import Task
     fields, meta = load(data)
     if days:
@@ -958,6 +956,9 @@ def make_task(data: str, grid: str = "T21", layers: int = 8, horizon: int = 16, 
     if residual:
         from ncore.chaos.residual import Residual
         m.residual = Residual.load(residual)
+        drain, lives = m.residual.drain, m.residual.lives
+    if drain:
+        m.cut(drain, lives)
     # the agent's terms are the deterministic ones; the noise terms are for an ensemble (``env.EnsembleEnv``), and the
     # strengths of the learnt errors for a model that has them
     learnt = () if m.residual is None else tuple(n for n, _ in LAW if n not in m.noise_terms)

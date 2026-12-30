@@ -56,6 +56,7 @@ class _Forcing(time_integration.ExplicitODE):
 
 class Sphere:
     TERMS = TERMS
+    drain, lives = 0.0, 0.0  # above 0: the core without its filter (``cut``)
     remat = False  # True: a gradient through a step computes its short steps again instead of keeping them
 
     def __init__(self, grid: str = "T21", layers: int = 8, dt_minutes: float = 30.0, step_hours: float = 24.0, sigma_b: float = 0.7):
@@ -87,6 +88,40 @@ class Sphere:
         self.term_names, self.n_terms = tuple(t[0] for t in self.TERMS), len(self.TERMS)
         self.term_scale = np.array([t[1] for t in self.TERMS], np.float32)
 
+    def cut(self, drain: float, lives: float = 0.0, power: float = 8.0, beyond: str = "T31"):
+        """Takes the core's own filter away, which clears every wave beyond ``held`` at every short step. The equations are then cut at the last wavenumber n_c of the grid and nowhere
+        before, and what the flow sends beyond it goes as the waves' deaths do: at the rate drain S(t) (n / n_c)^power, S(t) the rms vorticity (turns 42 and 43 of the loop).
+
+        ``lives``: above 0 a part of it comes back. The waves n > n_c that the equations F make out of those of the grid live on for the time tau_n = lives (n_c / n)^2 / S(t), and
+
+            C(X) = P_<[F'(X) tau P_>F(X)]
+
+        is what they do meanwhile to the waves of the grid (stage 1's back.2). It is read on the finer grid ``beyond`` (:meth:`reply`)."""
+        m, l = (np.asarray(v) for v in self.coords.horizontal.modal_axes)
+        top = int(l[-1]) - 1  # the last total wavenumber is cut by the grid's own operators
+        kept, rate = jnp.asarray((np.abs(m)[:, None] <= top) & (l[None] <= top), jnp.float32), jnp.asarray(drain * self.dt * (l / top) ** power, jnp.float32)
+
+        def lose(_, x):
+            strain = jnp.sqrt((x.vorticity**2).sum((-1, -2)).mean() / (4.0 * np.pi))
+            return jax.tree.map(lambda q: q * kept * jnp.exp(-strain * rate), x)
+
+        self.filters, self.drain, self.lives = [lose], float(drain), float(lives)
+        if lives:
+            c = coordinate_systems.CoordinateSystem(getattr(spherical_harmonic.Grid, beyond)(), self.coords.vertical)
+            m2, l2 = (np.asarray(v) for v in c.horizontal.modal_axes)
+            M, L = self.coords.horizontal.modal_shape
+            self._up = lambda v: jnp.zeros(v.shape[:-2] + c.horizontal.modal_shape, v.dtype).at[..., :M, :L].set(v * kept)
+            self._down = lambda v: v[..., :M, :L] * kept
+            hidden = ~((np.abs(m2)[:, None] <= top) & (l2[None] <= top)) & (l2[None] < l2[-1])
+            self._life = jnp.asarray(np.where(hidden, lives * (top / np.maximum(l2[None], 1.0)) ** 2, 0.0), jnp.float32)
+            self._finer = primitive_equations.PrimitiveEquations(self.ref, self._up(self.primitive.orography), c, self.specs)
+
+    def reply(self, x):
+        """The tendency by the waves beyond the grid that live on (:meth:`cut`)."""
+        strain, X = jnp.sqrt((x.vorticity**2).sum((-1, -2)).mean() / (4.0 * np.pi)), jax.tree.map(self._up, x)
+        hidden = jax.tree.map(lambda v: v * self._life / strain, self._finer.explicit_terms(X))
+        return jax.tree.map(self._down, jax.jvp(self._finer.explicit_terms, (X,), (hidden,))[1])
+
     # ---- the forcing: Held & Suarez' with the parameters ``p`` and the correction ``a``
     def _nodal(self, state):
         c, hz = self.coords, self.coords.horizontal
@@ -117,10 +152,20 @@ class Sphere:
     def _equation(self, p, a):
         return time_integration.compose_equations([self.primitive, _Forcing(self, p, a)])
 
-    def step(self, x, p: SphereParams, a=None):
+    def march(self, x, p: SphereParams, a, n: int, every: int = 4):
+        """``n`` short steps; the reply of the waves beyond the grid is read anew every ``every`` of them."""
         f = time_integration.step_with_filters(time_integration.imex_rk_sil3(self._equation(p, a), self.dt), self.filters)
-        one = lambda u, _: (f(u), None)  # noqa: E731
-        return jax.lax.scan(jax.checkpoint(one) if self.remat else one, x, None, length=self.substeps)[0]
+
+        def some(u, _):
+            push = self.reply(u) if self.lives else None
+            one = lambda v, _: (f(v) if push is None else jax.tree.map(lambda q, r: q + self.dt * r, f(v), push), None)  # noqa: E731
+            return jax.lax.scan(jax.checkpoint(one) if self.remat else one, u, None, length=every if self.lives else n)[0], None
+
+        assert not self.lives or n % every == 0, "the short steps come in parts of ``every``"
+        return jax.lax.scan(some, x, None, length=n // every if self.lives else 1)[0]
+
+    def step(self, x, p: SphereParams, a=None):
+        return self.march(x, p, a, self.substeps)
 
     # ---- states
     def rest(self, key, p):

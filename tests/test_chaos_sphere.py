@@ -100,6 +100,50 @@ def test_the_reanalysis_and_the_model_are_read_alike(earth):
     assert float(jnp.sqrt(((m.track(y) - m.track(x)) ** 2).mean())) == pytest.approx(0.3, rel=1e-2)
 
 
+def test_the_core_can_be_cut_at_the_edge_of_the_grid_alone():
+    """Without its filter the core keeps the waves up to the last one of the grid; they lose at the rate drain S (n / n_c)^8, S the rms vorticity, and nothing else is taken."""
+    core = S.Sphere("T21", layers=3, step_hours=1.0)
+    hz, p = core.coords.horizontal, S.SphereParams()
+    m, n = (np.asarray(v) for v in hz.modal_axes)
+    x = core.rest(jax.random.key(0), p)
+    waves = hz.to_modal(jax.random.normal(jax.random.key(1), (3,) + hz.nodal_shape)) * 0.02
+    x = x.replace(vorticity=waves) if hasattr(x, "replace") else type(x)(waves, x.divergence, x.temperature_variation, x.log_surface_pressure)
+    filtered = np.asarray(core.step(x, p).vorticity)
+    core.cut(0.7)
+    y = np.asarray(core.filters[0](None, x).vorticity)
+    w = np.asarray(hz.quadrature_weights)
+    strain = float(np.sqrt((np.asarray(hz.to_nodal(waves)) ** 2 * w).sum((-1, -2)).mean() / (w.sum() * (hz.nodal_shape[0] if w.shape[0] == 1 else 1))))
+    top, some = int(n[-1]) - 1, np.abs(np.asarray(waves)) > 1e-4
+    keep = np.broadcast_to(np.where((np.abs(m)[:, None] <= top) & (n[None] <= top), np.exp(-0.7 * strain * core.dt * (n / top) ** 8), 0.0), waves.shape)
+    np.testing.assert_allclose((y / np.where(some, waves, 1.0))[some], keep[some], rtol=2e-3)
+    cut = np.asarray(core.step(x, p).vorticity)
+    last = lambda v: float((v[..., (n >= 20) & (n <= top)] ** 2).sum())  # noqa: E731
+    assert last(filtered) < 1e-3 * last(np.asarray(waves)) < 0.5 * last(cut)  # the filter leaves nothing there, the cut leaves nearly all
+
+
+def test_the_waves_beyond_the_grid_live_on_and_act_back():
+    """The memory of the core (``Sphere.reply``): waves of the grid alone, in proportion to the life of the hidden ones, the same on a finer grid still, and taking from the smallest waves."""
+    core = S.Sphere("T21", layers=3, step_hours=2.0)
+    hz, p = core.coords.horizontal, S.SphereParams()
+    n = np.asarray(hz.modal_axes[1])
+    x = core.rest(jax.random.key(0), p)
+    x = type(x)(hz.to_modal(jax.random.normal(jax.random.key(1), (3,) + hz.nodal_shape)) * (n < 22) * 0.02, x.divergence, x.temperature_variation, x.log_surface_pressure)
+    replies = []
+    for lives, beyond in ((0.13, "T31"), (0.26, "T31"), (0.13, "T42")):
+        core.cut(0.5, lives, beyond=beyond)
+        replies.append(np.asarray(core.reply(x).vorticity))
+    one, twice, finer = replies
+    np.testing.assert_allclose(twice, 2.0 * one, atol=1e-5 * np.abs(one).max())
+    assert np.abs(one[..., n > 21]).max() == 0.0 and np.sqrt(((one - finer) ** 2).sum() / (finer**2).sum()) < 0.1
+    assert float((np.asarray(x.vorticity) * one)[..., n > 10].sum()) < 0.0
+    core.cut(0.5, 0.13)
+    with_it = core.step(x, p)
+    core.cut(0.5)
+    without = core.step(x, p)
+    push = np.asarray(with_it.vorticity - without.vorticity) / (4 * core.dt)  # over two hours nearly the reply at their beginning
+    assert np.corrcoef(push.ravel(), one.ravel())[0, 1] > 0.9
+
+
 def test_condensation_heats_only_rising_air(earth):
     m, att, _ = earth
     x = jax.tree.map(lambda s: s[5], att.states)

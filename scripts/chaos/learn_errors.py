@@ -111,6 +111,8 @@ def main():
     ap.add_argument("--go-on", metavar="FILE", help="with --wide: an errors.npz whose net of the neighbours is learnt further")
     ap.add_argument("--rate", type=float, default=1.5e-3, help="with --wide: the net's largest rate of learning")
     ap.add_argument("--immortal", action="store_true", help="leave out the deaths")
+    ap.add_argument("--drain", type=float, default=0.0, help="above 0: the core without its filter, cut at the grid's last wavenumber, where the waves die at this share of the strain (Sphere.cut)")
+    ap.add_argument("--lives", type=float, default=0.0, help="with --drain: how long the waves beyond the grid live on and act back, in units of the strain (Sphere.cut)")
     ap.add_argument("--pairs", default="", help="a file for the pairs (X, R, idx): read if it is there, written if not")
     ap.add_argument("--remember", help="errors.npz: learn nothing but the memory of its draws")
     ap.add_argument("--pace", help="errors.npz: learn nothing but the pace of its draws")
@@ -127,7 +129,10 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     say = lambda *v: print(f"{time.time() - t0:6.0f}s", *v, flush=True)  # noqa: E731
     ready = bool(a.pairs) and os.path.exists(a.pairs)
-    task = tasks.make("earth", data=a.data, **(dict(days=400) if ready else {}))  # with the pairs at hand only the model is needed
+    core = dict(drain=a.drain, lives=a.lives)
+    for made in (a.remember, a.pace, a.fade, a.give_back, a.own):  # errors that are learnt already know their core
+        core = {k: getattr(Residual.load(made), k) for k in core} if made else core
+    task = tasks.make("earth", data=a.data, **core, **(dict(days=400) if ready else {}))  # with the pairs at hand only the model is needed
     m, att = task.model, task.attractor
     K = len(m.sigma)
     kind, eddy = np.where(m.part < K, 0, np.where(m.part < 2 * K, 1, np.where(m.part < 3 * K, 2, 3))), np.tile(m.mode_of, 3 * K + 1) > 0  # vorticity, divergence, temperature, surface pressure
@@ -186,6 +191,7 @@ def main():
         f = np.load(a.pairs)
         idx, X, R, context, n = f["idx"], f["X"], f["R"], f["context"], int(f["days"])
         cut = int(a.share * n)
+        assert all(abs((float(f[k]) if k in f.files else 0.0) - v) < 1e-6 for k, v in core.items()), "these pairs are of another core"
     else:
         n = att.track.shape[0]
         cut = int(a.share * n)
@@ -194,17 +200,18 @@ def main():
         context = np.asarray(att.context)[idx]
         before = []
         for d in a.more:  # the bank of ten years at a time
-            far = tasks.make("earth", data=d)
+            far = tasks.make("earth", data=d, **core)
             i = np.arange(2, far.attractor.track.shape[0] - 2, a.every)
             before.append((*pairs(m, far.attractor, far.p_model, i), np.asarray(far.attractor.context)[i], i - 10**6))
             say(d, len(i), "pairs")
         X, R, context, idx = (np.concatenate(v) for v in zip(*before, (X, R, context, idx)))
         if a.pairs:
-            np.savez(a.pairs, X=X, R=R, idx=idx, context=context, days=n)
+            np.savez(a.pairs, X=X, R=R, idx=idx, context=context, days=n, **core)
     m_learn = int((idx < cut - 1).sum())  # the pairs are in order of time: these first, then the unseen years
     learn, unseen = slice(0, m_learn), slice(m_learn, None)
     say(m_learn, "pairs to learn from,", len(idx) - m_learn, "of the unseen years")
     res, wide, report = Residual(m, TRACK_BANDS), None, {}
+    res.drain, res.lives = core["drain"], core["lives"]
     if a.wide is not None:
         near, last = Wide(m.zonal, m.weight), int(m_learn * (1.0 - a.hold))
         told, report["neighbours"] = near.fit(m, X[learn], R[learn], context[learn], np.arange(last), np.arange(last, m_learn), jax.random.key(1), log=say, steps=a.wide, lr=a.rate,
