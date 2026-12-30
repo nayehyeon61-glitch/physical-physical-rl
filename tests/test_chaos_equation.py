@@ -119,18 +119,18 @@ def test_the_forms_of_the_births_are_terms_that_no_spectrum_tells(box):
     terms is read as the same law."""
     m, eq, states = box
     ops = copy.copy(eq.ops)
-    ops.able, ops.measured = lambda forms: ops, {"thin": 1.8, "lean": 0.6}
+    ops.able, ops.measured = lambda forms: ops, {"thin": 1.8, "lean": 0.6, "mean": 0.27}
     pairs = jax.tree.map(lambda v: v[20::16], eq.pairs(states, m.step_time))
     nxt = states[21::16][: pairs.x.shape[0]]
     plain = [t for t in Q.vocabulary(("z",)) if t.name in ("z:hyper.one", "z:renew.2")]
     one = Q.WithEquation(m, ops, plain, eq.tau, eq.every)
-    both = Q.WithEquation(m, ops, plain + [t for t in Q.vocabulary(("z",), births=True) if t.name in ("z:born.thin", "z:born.lean")], eq.tau, eq.every)
+    both = Q.WithEquation(m, ops, plain + [t for t in Q.vocabulary(("z",), births=True) if t.name in ("z:born.thin", "z:born.lean", "z:birth.mean")], eq.tau, eq.every)
     fit = Q.Fit(one, jax.tree.map(lambda v: v[: nxt.shape[0]], pairs), nxt, P, jax.random.key(7))
     more = fit.with_power(both, np.arange(fit.G), eq.ops.k_c)
-    c = more.strengths([0, 1, 2, 3])
-    np.testing.assert_allclose(c, np.r_[fit.strengths([0, 1]), 1.8, 0.6], rtol=1e-6)
+    c = more.strengths([0, 1, 2, 3, 4])
+    np.testing.assert_allclose(c, np.r_[fit.strengths([0, 1]), 1.8, 0.6, 0.27], rtol=1e-6)  # nor do births on the zonal mean, which is no eddy
     np.testing.assert_allclose(more.score(c), fit.score(c[:2]), rtol=1e-6)
-    np.testing.assert_allclose(both.legal(np.array([-1.0, 2.0, 3.0, 4.0])), [-1.0, 2.0, 3.0, 1.0])
+    np.testing.assert_allclose(both.legal(np.array([-1.0, 2.0, 3.0, 4.0, 5.0])), [-1.0, 2.0, 3.0, 1.0, 5.0])
 
     old = dict(terms=["z:birth.all", "z:die.8", "z:grad2"], strengths=[0.2, 1.4, 0.0], args=dict(thin=0.5, lean=0.6, memory=1.0))
     law = Q.recorded(old)
@@ -258,7 +258,7 @@ def test_a_member_has_an_epsilon_of_its_own(box):
     np.testing.assert_allclose(after.own, one.own)
     same = eq.step(one, P, jnp.asarray(mine[0]).at[eq.owns["chaos"]].set(0.0), jax.random.key(6))
     np.testing.assert_allclose(after.x, same.x)
-    assert "own" not in {t.kind for t in Q.vocabulary(("z",))} and Q.vocabulary(("z",), births=True)[-1].kind == "own"
+    assert "own" not in {t.kind for t in Q.vocabulary(("z",))} and Q.vocabulary(("z",), births=True)[-2].kind == "own"
 
 
 def test_an_actor_is_worth_what_it_brings_to_its_ensemble(box):
@@ -280,8 +280,10 @@ def test_actors_that_are_alike_are_an_ensemble_of_one_equation(box):
     noisy, starts, keys = law(eq, renew_0=0.4, hyper_one=0.01), np.array([20, 60, 100, 140]), jax.random.split(jax.random.key(6), 4)
     gen = generate.generated(att, generate.density(eq, P, att, starts, 12, 6, jax.random.key(5), a=noisy))
     run = population.runner(eq, P, gen, 4, 6, (0, 3))
-    worth, ret = run(np.stack([np.tile(c, (4, 4, 1)) for c in (noisy, np.zeros(eq.n_terms))]), keys, starts)
+    loud = law(eq, renew_0=1.6, hyper_one=0.01)
+    worth, ret, team = run(np.stack([np.tile(c, (4, 4, 1)) for c in (noisy, np.zeros(eq.n_terms), loud)]), keys, starts)
     env = EnsembleEnv(eq, P, EnvConfig(horizon=6, clip=5.0, marks=(0, 3), **DENSITY), None, 4)
     same = jax.jit(jax.vmap(lambda k, i: env.rollout(lambda q, o: q, noisy, k, gen, i)[2]))(keys, jnp.asarray(starts))
     np.testing.assert_allclose(ret[0], same, rtol=1e-4)
-    assert worth.shape == (2, 4, 4) and worth[0].mean() > worth[1].mean() + 0.1  # an actor that is alone in making no noise brings nothing
+    assert worth.shape == (3, 4, 4) and worth[0].mean() > worth[1].mean() + 0.1  # members that make no noise are all in one place
+    assert team[0].mean() > team[1:].mean(1).max() + 0.1  # the ensemble that is like the attractor's has the best score, one with less or more noise a lower one

@@ -251,15 +251,22 @@ def energy_score(track, truth, band=None):
     return err - 0.5 * between, err, between
 
 
-def credits(track, truth, band=None):
-    """``[M, B]`` what every member brings to the ``energy_score`` of its ensemble: its distance from what came less its mean distance from the other
-    members. The score is their mean but for a factor on the second part (the pairs count for both of their members), and if a member alone changes, the
-    score changes by 1 / M of the change of its number. So a member is worth much that is near to what came and not where the others are already: the reward
-    of an actor whose population is to be right as a density, and not each of them alone."""
+def shares(track, truth, band=None):
+    """``[M, B], [M, B]``: how far every member is from what came, and how far from the other members in the mean. The ``energy_score`` of the ensemble is the
+    mean of the first less half that of the second."""
     n, D = track.shape
     w = jnp.ones((1, D)) if band is None else band
     dist = lambda d2: A.root((w * d2[..., None, :]).sum(-1) / D)  # noqa: E731
-    return dist((track - truth) ** 2) - dist((track[:, None] - track[None]) ** 2).sum(1) / max(n - 1, 1)
+    return dist((track - truth) ** 2), dist((track[:, None] - track[None]) ** 2).sum(1) / max(n - 1, 1)
+
+
+def credits(track, truth, band=None):
+    """``[M, B]`` what every member brings to the ``energy_score`` of its ensemble: its distance from what came less its mean distance from the other
+    members. If a member alone changes, the score changes by 1 / M of the change of its number (a pair counts for both of its members). So a member is worth
+    much that is near to what came and not where the others are already: the reward of an actor whose population is to be right as a density, and not each of
+    them alone. Only what it changes by means something: the numbers of two whole ensembles are not to be compared, for the wider one has the lower ones."""
+    far, near = shares(track, truth, band)
+    return far - near
 
 
 class EnsState(NamedTuple):
@@ -397,9 +404,11 @@ class EnsembleEnv(CorrectionEnv):
                     **({} if att.band is None else {"err_b": err_b / size}),
                     score_b=score / size, spread_b=between / jnp.sqrt(2.0) / size, mean_err_b=mean_err / size, **three)
         if self.each:
-            info["credit"] = credits(m["track"], truth, att.band) / size
+            both = lambda far, near: ((far - near) / size, (far - 0.5 * near).mean(0) / size)  # what the members bring, and the ensemble's score  # noqa: E731
+            info["credit"], info["team"] = both(*shares(m["track"], truth, att.band))
             if att.density is not None:
-                info["credit_density"] = jax.vmap(lambda y: credits(m["track"], y, att.band))(att.density.track[att.density.row[state.i0], t]).mean(0) / size
+                far, near = jax.vmap(lambda y: shares(m["track"], y, att.band))(att.density.track[att.density.row[state.i0], t])
+                info["credit_density"], info["team_density"] = both(far.mean(0), near.mean(0))
         obs = jax.vmap(lambda b: self._obs(att, b, t, state.i0 + t))(m["blocks"])
         return new, obs, reward, ~alive, info
 

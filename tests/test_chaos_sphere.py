@@ -290,6 +290,53 @@ def test_births_that_remember_add_up_over_the_days(earth):
     np.testing.assert_allclose(born(red, 4, (0.0, 0.01))[0], born(white, 4, (0.0, 0.01))[0], rtol=0.12)
 
 
+def test_new_waves_push_the_zonal_mean(earth):
+    """What new waves do beside the living ones to the zonal mean: nothing but the convergence of their fluxes of vorticity and heat, with a sign
+    of chance, as large as c steps of it in a step, and nothing that the births of the waves themselves would tell."""
+    from dinosaur import spherical_harmonic
+    from ncore.chaos import equation as Q
+    from ncore.chaos.models.earth import WAVE, EarthParams, GlobeOps
+    m, att, _ = earth
+    ops, hz, x, key = GlobeOps(m, 1), m.coords.horizontal, jax.tree.map(lambda s: s[4], att.states), jax.random.key(8)
+    ops.waves, lat = 40.0, np.arcsin(np.asarray(m.sin_lat, np.float64))
+    push = ops.on_the_mean(key, x)
+    for q in WAVE:
+        v = np.asarray(getattr(push, q))
+        assert (np.abs(v[:, ops.mode > 0]).max() == 0.0) and (np.abs(v).max() > 0.0) == (q in ("vorticity", "temperature_variation"))
+    # by hand: - d(cos F) / (cos d lat) of the flux F between the living waves and these new ones
+    y = ops.rephased(key, x)
+    air = lambda s, q: (np.asarray(hz.to_nodal(getattr(s, q) * m.eddies), np.float64), np.asarray(spherical_harmonic.vor_div_to_uv_nodal(hz, s.vorticity * m.eddies, s.divergence * m.eddies)[1], np.float64))  # noqa: E731
+    for q in ("vorticity", "temperature_variation"):
+        (a, va), (b, vb) = air(x, q), air(y, q)
+        F = (va * b + vb * a).mean(-2)
+        hand, now = -np.gradient(np.cos(lat) * F, lat, axis=-1) / np.cos(lat), np.asarray(hz.to_nodal(getattr(push, q)), np.float64).mean(-2)
+        w = np.cos(lat)
+        assert (w * hand * now).sum() / np.sqrt((w * hand**2).sum() * (w * now**2).sum()) > 0.97 and 0.85 < (w * hand * now).sum() / (w * hand**2).sum() < 1.35  # differences over 5.6 degrees see less than all of it
+    # in the equation: c days a day, and nothing in common with the push that the new waves of the other births give
+    turn = jnp.linspace(0.0, 6.0, len(att.track))
+    context = jnp.stack([jnp.sin(turn), jnp.cos(turn)], -1)
+    eq = Q.WithEquation(m, GlobeOps(m, 1), [t for t in Q.vocabulary(("z", "T"), second=False, births=True) if t.name in ("z:birth.all", "z:birth.mean")], 5 * m.day, 1)
+    eq.ops.births(waves=40.0, learnt=lambda: (att.states, context))
+    eq.ops.advance = eq.ops.finish = lambda s, p: s  # an air that does nothing by itself
+    p, s0, keys = EarthParams()._replace(context=context[4]), jax.tree.map(lambda v: v[4], eq.pairs(att.states, m.day)), jax.random.split(jax.random.key(9), 300)
+    today = eq.ops.at(p)
+    away = type(s0.x)(**{q: (getattr(s0.x, q) - getattr(today.now, q)) * m.eddies for q in WAVE})
+
+    def one(k):
+        both = eq.step(s0, p, jnp.asarray((0.01, 0.3)), k).x
+        waves = eq.step(s0, p, jnp.asarray((0.01, 0.0)), k).x
+        born = jax.tree.map(jnp.subtract, waves, s0.x)
+        own = -hz.div_cos_lat((jnp.zeros_like(born.vorticity), hz.to_modal(eq.ops.sec * (
+            spherical_harmonic.vor_div_to_uv_nodal(hz, away.vorticity, away.divergence)[1] * hz.to_nodal(born.vorticity)
+            + spherical_harmonic.vor_div_to_uv_nodal(hz, born.vorticity, born.divergence)[1] * hz.to_nodal(away.vorticity))))) * eq.ops.means
+        return both.vorticity - waves.vorticity, own, m.day * eq.ops.on_the_mean(jax.random.fold_in(k, 3), away).vorticity
+    d, own, day = (np.asarray(v, np.float64) for v in jax.lax.map(one, keys, batch_size=50))
+    size = lambda v: np.sqrt((v**2).sum((1, 2, 3)).mean())  # noqa: E731
+    assert np.abs(d[:, :, eq.ops.mode > 0]).max() == 0.0 and np.abs(d.mean(0)).max() < 0.3 * d.std(0).max()
+    np.testing.assert_allclose(size(d) / size(day), 0.3, rtol=0.15)
+    assert abs((d * own).sum((1, 2, 3)).mean()) < 0.15 * size(d) * size(own)
+
+
 def test_births_are_put_where_the_living_eddies_are_strong(earth):
     """Along a circle of latitude the energy born at a place grows with the living eddies' energy there, with about the power asked for; its mean
     along the circle stays, and no divergence comes out of it."""

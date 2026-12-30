@@ -354,7 +354,8 @@ class GlobeOps:
         self.m, self.hz, self.every = model, model.coords.horizontal, int(every)
         self.k_c = float(model.wavenumber.max())
         self.delta = np.pi / self.k_c
-        self.mode = np.abs(np.asarray(self.hz.modal_mesh[0]))
+        self.mode, l = (np.abs(np.asarray(q)) for q in self.hz.modal_mesh)
+        self.means = ((self.mode == 0) & (l > 0) & (l < l.max())).astype(np.float32)  # the zonal mean, without that of the globe
         self.w = np.asarray(model.w_lat, np.float32)
         n = self.hz.nodal_shape[0]
         self.im = 1j * np.arange(n // 2 + 1, dtype=np.float32)[:, None]
@@ -515,7 +516,7 @@ class GlobeOps:
     thin = loose = lean = hold = pace = even = place = 0.0
     parts = leans = evens = placing = False  # what the births can do at all: differ from layer to layer, lean the other way, spread, choose their places
     # what is known of the forms from ERA5's errors of one day (docs/chaos_loop.md, turns 15 to 19, 22 and 25): where the search begins
-    measured = {"memory": 1.0, "thin": 1.0 / 0.55, "loose": 0.5, "lean": 0.6, "hold": 1.0, "pace": 1.0, "even": 0.3, "place": 0.3, "physics": 0.5, "chaos": 0.2}
+    measured = {"memory": 1.0, "thin": 1.0 / 0.55, "loose": 0.5, "lean": 0.6, "hold": 1.0, "pace": 1.0, "even": 0.3, "place": 0.3, "physics": 0.5, "chaos": 0.2, "mean": 0.27}
 
     def able(self, forms):
         """These operators with births that can have the ``forms``."""
@@ -673,8 +674,10 @@ class GlobeOps:
         It is as well that a wavenumber's own living energy hardly enters: with the power 1 every storm would breed the next, and a run can
         leave the attractor for good. (About: a wave whose phase is new at every latitude has a part of its energy at the neighbouring l.)
         The power ``None`` is the same share at all wavenumbers, with the rate of the fastest eddies in the place of R (l / l_c)^p: the
-        largest waves turn over in weeks, and yet a twentieth of their energy is new every day. ``chance``: these births take the
-        random numbers given here, which remember those of the step before (born.memory)."""
+        largest waves turn over in weeks, and yet a twentieth of their energy is new every day. The power "mean" is for what new waves do to
+        the zonal mean (``on_the_mean``), as much in a step of the environment as their flux does in c steps. ``chance``: the births at all wavenumbers and
+        those of the mean take the random numbers given here, which remember those of the step before (born.memory)."""
+        means, terms = [c for c, p in terms if p == "mean"], [q for q in terms if q[1] != "mean"]
         l = self.m.l_axis / self.k_c
         x = primitive_equations.State(**{k: getattr(x, k) - (0.0 if self.now is None else getattr(self.now, k)) for k in WAVE})
         E, R, usually = self.usual
@@ -686,8 +689,29 @@ class GlobeOps:
             chance = self.chance(jax.random.fold_in(key, 1))
         kinds = [(terms, None)] if chance is None else [([q for q in terms if q[1] is None], self.tied(chance)), ([q for q in terms if q[1] is not None], None)]
         new = [jax.tree.map(lambda v: size(those) * v, self.rephased(key, x, nu)) for those, nu in kinds if those]  # noqa: B023
-        new = jax.tree.map(lambda *v: sum(v), *new)
-        return self.placed(new, x) if self.placing else new
+        new = [self.placed(jax.tree.map(lambda *v: sum(v), *new), x)] if new and self.placing else new
+        if means:
+            push = sum(jax.nn.relu(c) for c in means) * root(h * self.m.step_time * epsilon)
+            new.append(jax.tree.map(lambda v: push * v, self.on_the_mean(jax.random.fold_in(key, 2), x, chance)))
+        return jax.tree.map(lambda *v: sum(v), *new)
+
+    def on_the_mean(self, key, x, chance=None):
+        """What waves of a new phase beside the travelling waves ``x`` do to the zonal mean per unit of time: -div([v* q~] + [v~ q*]) for the vorticity
+        and the temperature, that is the divergence of an EP flux whose sign is chance. The eddies' flux of a day is the work of a few waves and never
+        the flux of the climate, so the slow mean flow feels a noise with the covariance of the flux (Bouchet, Nardini and Tangarife 2013). What ERA5's days do to
+        the zonal mean and nothing foretells has this pattern in latitude and height (docs/chaos_loop.md, turn 29). The new waves are deep ones, alike in all
+        layers and with the winds and temperatures of the living ones. ``chance``: the random numbers of the births; the waves here stand a quarter of a wave aside from
+        those, so that the two fluxes go on equally long and have nothing else to do with each other."""
+        hz, m, plain = self.hz, self.m, copy.copy(self)
+        plain.parts = plain.leans = plain.evens = False
+        if chance is not None:
+            g = chance if chance.ndim == 3 else chance[0, 0]
+            chance = jnp.stack([-g[1], g[0]])
+        y = plain.rephased(key, x, chance)
+        v, w = (spherical_harmonic.vor_div_to_uv_nodal(hz, q.vorticity * m.eddies, q.divergence * m.eddies)[1] for q in (x, y))
+        flux = lambda k: v * hz.to_nodal(getattr(y, k) * m.eddies) + w * hz.to_nodal(getattr(x, k) * m.eddies)  # noqa: E731
+        div = lambda f: hz.div_cos_lat((jnp.zeros_like(x.vorticity), hz.to_modal(self.sec * f)))  # noqa: E731
+        return self._state(z=-div(flux("vorticity")) * self.means, T=-div(flux("temperature_variation")) * self.means)
 
     near = 0.1256  # what counts as one place: a Gaussian of this width, in radii of the earth (800 km)
 

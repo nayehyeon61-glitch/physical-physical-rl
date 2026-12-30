@@ -22,6 +22,7 @@ and times with the rate S at which the flow strains itself. So an equation found
     birth.p      eddies forget a share of themselves at the rate c R_k (k / k_c)^p and nothing comes in its place (``GlobeOps.fade``);
                  whole waves are born and none dies for it, and how much is born hardly grows with what is alive (``GlobeOps.bear``);
                  birth.all: the same share at every wavenumber, at the rate of the fastest eddies
+                 birth.mean: what new waves do to the zonal mean, the flux [v* q~] + [v~ q*] that they make with the living ones, for c steps in a step
     born.*       how the whole waves are made that ``birth`` puts into the flow (``FORMS``). They add nothing of their own; without them a
                  newborn wave is a living one with a new phase, the same in all layers, new at every step, as strong as the living ones
     own.*        what every member i of an ensemble has of its own and keeps for the whole of a run (``OWN``): a physics N_i(x) beside the given
@@ -72,7 +73,7 @@ OWN = {"physics": "the members' learnt physics differ by c times as much as thos
 
 class Term(NamedTuple):
     kind: str  # grad2, grad4, visc, hyper, adv, fric, die | renew, kick, birth | born, own
-    rate: str = ""  # one, strain, leith, fast, or the power of ``renew``, ``birth`` and ``die``, or one of the ``FORMS`` or of ``OWN``
+    rate: str = ""  # one, strain, leith, fast, or the power of ``renew``, ``birth`` and ``die`` (or birth.all, birth.mean), or one of the ``FORMS`` or of ``OWN``
     part: str = "a"  # of the flow; two letters where a wind meets a gradient
     of: str = "z"  # the field whose equation it stands in: z vorticity, T temperature
 
@@ -97,6 +98,8 @@ class Term(NamedTuple):
                     "even": "| births as e(σ, φ)^(1−{c})", "place": "| births as e(λ, φ)^{c}"}[self.rate]
         if self.kind == "own":
             return {"physics": "+ {c} Nᵢ(x)", "chaos": "| εᵢ = exp({c} ηᵢ − {c}²/2)"}[self.rate]
+        if self.rate == "mean":
+            return f"− {{c}} ∂ᵧ([v* {q}̃*] + [ṽ* {q}*])"
         return {"grad2": f"− {{c}} ∇·(Δ²/12 ∂ₖ{sub('u', a)} ∂ₖ{sub(q, b)})", "grad4": f"− {{c}} ∇·(Δ⁴/288 ∂ₖₗu ∂ₖₗ{q})",
                 "visc": f"+ {{c}} ∇·(Δ² {R} ∇{sub(q, b)})", "hyper": f"− {{c}} ∇²(Δ⁴/π² {R} ∇²{q})", "adv": f"− {{c}} {sub('u', a)}·∇{sub(q, b)}",
                 "fric": f"− {{c}} S {sub(q, a)}", "renew": f"− r {q}* + √(2r) |{q}ₖ| ξ,  r = {{c}}² Rₖ (k/k_c)^{self.rate}",
@@ -118,7 +121,8 @@ def vocabulary(of=("z",), second: bool = True, births: bool = False) -> tuple:
         out += [t("adv", "", p) for p in ("ff", "fs", "sf")]
         out += [t("fric", "", p) for p in ("m", "e", "s", "f")]
         out += [t("renew", p, "e") for p in ("0", "2", "4", "8")] + [t("kick", "one", "a"), t("kick", "strain", "a")]
-    return tuple(out) + ((Term("birth", "all", "e"),) + tuple(Term(kind, p, "e") for kind in ("birth", "die") for p in ("0", "2", "4", "8")) + tuple(Term("born", f, "e") for f in FORMS) + tuple(Term("own", f, "a") for f in OWN) if births else ())
+    return tuple(out) + ((Term("birth", "all", "e"),) + tuple(Term(kind, p, "e") for kind in ("birth", "die") for p in ("0", "2", "4", "8")) + tuple(Term("born", f, "e") for f in FORMS) + tuple(Term("own", f, "a") for f in OWN)
+                         + (Term("birth", "mean", "e"),) if births else ())
 
 
 def recorded(found: dict) -> dict:
@@ -336,7 +340,7 @@ class WithEquation:
             elif t.kind == "renew":
                 ren.setdefault(q, []).append((ci, float(t.rate)))
             elif t.kind in ("birth", "die"):
-                (new if t.kind == "birth" else old).append((ci, None if t.rate == "all" else float(t.rate)))
+                (new if t.kind == "birth" else old).append((ci, None if t.rate == "all" else t.rate if t.rate == "mean" else float(t.rate)))
         dx = ops.push(F, H, G)
         dx = jax.tree.map(jnp.add, dx, ops.friction(x, slow, fric))
         if key is not None and ren:
@@ -525,6 +529,10 @@ class Fit:
             n = eq.term_names[k]
             if n not in old:
                 head, p = n.replace("birth", "renew").replace("die", "renew").rsplit(".", 1)
+                if p == "mean":  # it is not in the eddies that are read
+                    take.append(nd)
+                    times.append(np.zeros(self.G))
+                    continue
                 if p == "all":  # renew.0 has the rate R_k
                     take.append(rows[old[f"{head}.0"]])
                     times.append(np.max(turn) / np.maximum(turn, 0.05 * np.max(turn)))
@@ -577,10 +585,11 @@ class Fit:
         """The coefficients of all terms ``[K]`` for the terms in ``structure`` (their indices). ``transfer``: the weight of
         the energy that the errors give to every wavenumber next to the errors themselves (an equation that is right in
         the mean square can still move no energy between the scales, and is then unstable: Jakhar et al. 2025). The forms of the
-        births change nothing in the spectrum that is born, so nothing here tells them: they get what their operators have ``measured``."""
-        rows = {int(k): i for i, k in enumerate(self.order)}
-        det = [rows[k] for k in structure if not self.eq.random[k] and not self.eq.form[k]]
-        ran = [rows[k] for k in structure if self.eq.random[k]]
+        births change nothing in the spectrum that is born and the births on the zonal mean are not in it, so nothing here tells them: they get what
+        their operators have ``measured``."""
+        rows, blind = {int(k): i for i, k in enumerate(self.order)}, [k for k in structure if self.eq.form[k] or self.eq.terms[k].rate == "mean"]
+        det = [rows[k] for k in structure if not self.eq.random[k] and k not in blind]
+        ran = [rows[k] for k in structure if self.eq.random[k] and k not in blind]
         m, c, s = self.moments[0], np.zeros(len(self.order)), np.zeros(len(ran))
         use = (m["e"] > 1e-12 * m["e"].max()) & ~self.skip
         wg = np.where(use, 1.0 / self.err, 0.0) / use.sum()
@@ -597,9 +606,8 @@ class Fit:
         out = np.zeros(self.eq.n_terms)
         out[self.order] = c
         out[self.ran] = np.sqrt(np.maximum(out[self.ran], 0.0))  # a noise is told by its size, not by its variance
-        for k in structure:
-            if self.eq.form[k]:
-                out[k] = self.eq.ops.measured.get(self.eq.terms[k].rate, 0.0)
+        for k in blind:
+            out[k] = self.eq.ops.measured.get(self.eq.terms[k].rate, 0.0)
         return out
 
     def score(self, coeff, which=1):

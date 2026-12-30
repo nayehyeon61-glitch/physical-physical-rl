@@ -53,7 +53,7 @@ def test_the_better_twins_find_the_strengths_and_a_good_guide_is_faster():
             v = np.log(c[..., on])
             weather = rng.normal(size=(1,) + c.shape[1:3]) * 2.0
             w = -((v - best) ** 2).sum(-1) + weather + 0.3 * rng.normal(size=v.shape[:3])
-            return w, w.mean(-1)
+            return w, w.mean(-1), w.mean(-1)
         return run
 
     def off(**kw):
