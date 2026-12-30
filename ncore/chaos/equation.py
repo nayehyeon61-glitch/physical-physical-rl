@@ -183,6 +183,7 @@ GOES_ON = -2
 def begins(which=None):
     """How a run that keeps the waves beyond its grid gets its first ones: a number from 0 on is that of its first day among the days whose hidden waves are known (``Earth.begun``), -1 leaves
     it to ``Earth.first``. ``GOES_ON`` in a run: it has them."""
+    which = which[0] if isinstance(which, tuple) else which  # a run that has been opened already
     return jnp.asarray(-1 if which is None else which, jnp.int32)
 
 
