@@ -203,7 +203,7 @@ def learn(run, coeffs, on, starts, rng, generations: int, episodes: int = 12, me
     units or noise can outweigh another's, and the mean goes where most of them point. With a ``guide`` half of the actors are first led by it, from the mean to where the attractor's own days point, at most by ``reach``;
     if their ensembles score better than the others on the same starts the population moves there, and if not the guide's reach is halved. (The ensembles are
     compared by their scores and not by what their members bring, which is more in the wider one.) Both ways take the same number of days."""
-    on, K = np.asarray(on), len(coeffs)
+    on, K = np.asarray(on, int) if np.asarray(on).dtype != bool else np.flatnonzero(on), len(coeffs)
     mu, key, record = np.log(np.asarray(coeffs, np.float64)[on]), jax.random.key(0) if key is None else key, []
     full = lambda v: legal(np.where(np.isin(np.arange(K), on), 0.0, coeffs) + np.exp(v) @ np.eye(K)[on])  # noqa: E731
     for g in range(generations):
