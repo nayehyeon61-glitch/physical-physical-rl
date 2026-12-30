@@ -50,7 +50,7 @@ from dinosaur import filtering, primitive_equations, scales, spherical_harmonic,
 
 from ncore.chaos import era5
 from ncore.chaos import rain as raining
-from ncore.chaos.attractor import root
+from ncore.chaos.attractor import renewed, root
 from ncore.chaos.era5 import GRAVITY, R_DRY, Globe
 from ncore.chaos.models.sphere import Sphere
 from ncore.chaos.residual import LAW, Corrected, harmonics
@@ -218,8 +218,7 @@ class Earth(Corrected, Sphere):
         with a factor, and the new part has the energy that is lost. The factor is ``keep`` at the edge n_c of the grid and keep^((n / n_c)^2.9) at a wave n: in ERA5 the waves are renewed at the
         rate -2 ln(keep) (n / n_c)^2.9, one law inside and beyond the grid, with keep = .77 for a day (turn 46 of the loop)."""
         l = np.arange(h.vorticity.shape[-1]) / (self.l_axis[-1] - 1.0)
-        goes = keep ** jnp.asarray(l**RENEWED, jnp.float32)
-        return jax.tree.map(lambda m, u, w: m + goes * (u - m) + root(1.0 - goes**2) * (w - m), self.unseen["mean"], h, self.draw(key, p))
+        return jax.tree.map(lambda u, m, w: renewed(u, m, w, keep, l), h, self.unseen["mean"], self.draw(key, p))
 
     @property
     def noise_terms(self):
@@ -436,7 +435,6 @@ class Earth(Corrected, Sphere):
 
 
 WAVE = ("vorticity", "divergence", "temperature_variation", "log_surface_pressure")
-RENEWED = 2.9  # the power of the wavenumber in the rate at which the waves are renewed in ERA5, n 10 to 30
 
 
 class GlobeOps:

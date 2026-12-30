@@ -72,6 +72,16 @@ def root(x):
     return jnp.where(some, jnp.sqrt(jnp.where(some, x, 1.0)), 0.0)
 
 
+RENEWED = 2.9  # the power of the wavenumber in the rate at which waves are renewed in ERA5, n 10 to 30
+
+
+def renewed(h, mean, other, keep, ratio):
+    """The waves ``h`` after a part of what departs from the ``mean`` has died and the same energy of ``other`` waves of the attractor has been born in its place. It goes on with the factor
+    ``keep`` at the edge of the grid and keep^(ratio^2.9) at the wavenumber that is ``ratio`` times the edge's."""
+    goes = keep ** jnp.asarray(ratio**RENEWED, jnp.float32)
+    return mean + goes * (h - mean) + root(1.0 - goes**2) * (other - mean)
+
+
 def knn(ref, z, k: int = 5):
     """Root-mean-square distance from ``z`` to its ``k`` nearest points of ``ref``."""
     d2 = ((ref - z) ** 2).sum(-1)

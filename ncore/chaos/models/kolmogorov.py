@@ -80,6 +80,65 @@ class Kolmogorov(Corrected):
         self.channel_weight, self.area = np.full(2, 0.5), np.full(n * n, 1.0 / (n * n))
         self.mirror = np.array([((-i) % n) * (n // 2 + 1) for i in range(1, n // 2)]), np.array([i * (n // 2 + 1) for i in range(1, n // 2)])
 
+    # ---- the eddies beyond the grid: the term ``beyond``, the same as on the globe (``Earth.follow``)
+    beyond = None  # the model on the finer grid
+    unseen = begun = None  # ``[J, N, N // 2 + 1]`` what the attractor holds there; the same of the days that runs begin with, where it is known
+
+    def follow(self, grid: int = 48):
+        """The eddies just beyond this grid live by the equation itself on a finer ``grid``. Those of this grid carry, strain and feed them, and they act back:
+
+            C(zeta, t) = P_<[F(zeta + h) - F(zeta)],    dh/dt = P_>F(zeta + h).
+
+        There is no constant in it: the viscosity is their death (on the globe, which has none, the deaths of ``Sphere.cut`` are). It costs a step of the finer grid."""
+        self.beyond = Kolmogorov(int(grid), self.flow.Re, self.flow.k, self.dt, self.substeps)
+
+    def lift(self, w_hat):
+        """The state on the finer grid of :meth:`follow`, with nothing beyond its own eddies."""
+        if self.beyond is None:
+            return w_hat
+        n, N = self.grid.nx, self.beyond.grid.nx
+        rows = np.r_[0:n // 2, N - n // 2:N]
+        full = jnp.zeros(w_hat.shape[:-2] + (N, N // 2 + 1), jnp.complex64)
+        return full.at[..., rows[:, None], np.arange(n // 2 + 1)].set((w_hat * self.grid.mask).astype(jnp.complex64)) * (N / n) ** 2
+
+    def resolved(self, w_hat):
+        return w_hat if self.beyond is None else filtered(self.beyond, self, w_hat)
+
+    def nothing(self):
+        return jnp.zeros((self.beyond.grid.nx, self.beyond.grid.nx // 2 + 1), jnp.complex64)
+
+    def told(self, states, unit: float, p: KolmoParams = KolmoParams()):
+        """What the past tells of the eddies beyond the grid: what each of the ``states`` ``[n, ..]`` of a run, ``unit`` of time apart, holds there by all that came before it (the first: nothing).
+        The hidden eddies live by their own equation while the seen ones are put back to what they were. Whatever they began with is forgotten: the energy of the difference between two beginnings
+        falls by a factor of 3 in half a unit of time (on the globe by 2.5 to 2.9 a day, ``finer.told``)."""
+        def go(h, x):
+            full = self.beyond.run(self.lift(x) + h, p, None, round(unit / self.dt))
+            return full - self.lift(self.resolved(full)), h
+        return jax.lax.scan(go, self.nothing(), jnp.asarray(states))[1]
+
+    def draw(self, key, p=None):
+        return self.unseen[jax.random.randint(key, (), 0, self.unseen.shape[0])]
+
+    def first(self, key, p=None, which=None):
+        """The eddies beyond the grid that a run begins with: its own, which are the number ``which`` of ``begun``, or if they are not known (-1) those of another state of the attractor."""
+        other = self.draw(key, p)
+        return other if which is None or self.begun is None else jnp.where(which >= 0, self.begun[jnp.maximum(which, 0)], other)
+
+    def renew(self, key, h, keep, p=None):
+        """As ``Earth.renew`` (``attractor.renewed``)."""
+        edge = float(np.abs(self.grid.KX[self.grid.mask > 0]).max())
+        return A.renewed(h, self.unseen.mean(0), self.draw(key, p), keep, np.sqrt(self.beyond.grid.K2) / edge)
+
+    def step_with(self, w_hat, h, p, a=None, key=None):
+        """:meth:`step` of a model that follows the eddies beyond its grid, from a state that holds ``h`` there: the state a step later, and its own eddies beyond the grid."""
+        for i in range(self.parts):
+            full = self.beyond.run(self.lift(w_hat) + h, p, a, self.substeps // self.parts)
+            w_hat = self.resolved(full)
+            h = full - self.lift(w_hat)
+            if self.residual is not None:
+                w_hat = self.make_good(w_hat, None, a, key if key is None or self.parts == 1 else jax.random.fold_in(key, i), p.actor)
+        return w_hat, h
+
     # ---- the interface of ``residual.Corrected``
     def flat(self, w_hat):
         c = w_hat.reshape(-1)[self.kept]
@@ -129,13 +188,17 @@ class Kolmogorov(Corrected):
         force = p.dforce * self.stir + (s[:4, None, None] * self.actuators).sum(0)
         return force, (p.dnu + s[4]) * self.grid.lap(w_hat) - (p.drag + s[5]) * w_hat
 
-    def step(self, w_hat, p: KolmoParams, a=None, key=None):
+    def run(self, w_hat, p: KolmoParams, a, substeps: int):
         f = self.solver.RK4_CN(control_field=lambda w: sum(self._sources(w, p, a)))
-        run = lambda u, n: jax.lax.scan(lambda x, _: (f(x), None), u, None, length=n)[0]  # noqa: E731
+        return jax.lax.scan(lambda x, _: (f(x), None), w_hat, None, length=substeps)[0]
+
+    def step(self, w_hat, p: KolmoParams, a=None, key=None):
+        if self.beyond is not None:  # as on the globe: a step begins with nothing beyond the grid
+            return self.step_with(w_hat, self.nothing(), p, a, key)[0]
         if self.residual is None:
-            return run(w_hat, self.substeps)
+            return self.run(w_hat, p, a, self.substeps)
         for i in range(self.parts):
-            w_hat = self.make_good(run(w_hat, self.substeps // self.parts), None, a, key if key is None or self.parts == 1 else jax.random.fold_in(key, i), p.actor)
+            w_hat = self.make_good(self.run(w_hat, p, a, self.substeps // self.parts), None, a, key if key is None or self.parts == 1 else jax.random.fold_in(key, i), p.actor)
         return w_hat
 
     def tendency(self, w_hat, p: KolmoParams, a=None):
@@ -367,10 +430,17 @@ class BoxOps:
         return (self.eddies * ((keep[self.shell] - 1.0) * x + new * xi)).astype(x.dtype)
 
     def advance(self, x, p):
-        f = self.m.solver.RK4_CN(control_field=lambda w: sum(self.m._sources(w, p, None)))
+        m = self.m if self.m.beyond is None else self.m.beyond
+        f = m.solver.RK4_CN(control_field=lambda w: sum(m._sources(w, p, None)))
         for _ in range(self.every):
             x = f(x)
         return x
+
+    def lift(self, x):
+        return self.m.lift(x)
+
+    def resolved(self, x):
+        return self.m.resolved(x)
 
 
 # ---- the model with too coarse a grid, and the bank of a truth on a fine one

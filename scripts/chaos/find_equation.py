@@ -369,15 +369,26 @@ def box(a, say):
     gen.residual, gen.parts, p = Residual.load(a.errors), a.parts, KolmoParams()
     truth = A.sized(local_bank(core, S, apart, a.stride, a.horizon))
     gen.band = core.band
-    eq = Q.WithEquation(core, BoxOps(core, a.every), Q.vocabulary(("z",)), a.tau, a.every)
+    eq = Q.WithEquation(core, BoxOps(core, a.every), Q.vocabulary(("z",)) + ((Q.Term("beyond", "", "a"), Q.Term("beyond", "kept", "a")) if a.beyond else ()), a.tau, a.every)
     pairs = eq.pairs(jnp.asarray(S), unit)
     n, cut = len(truth.track), int(a.share * len(truth.track))
+    judge, begun = generate.Generator(gen), truth
+    if a.beyond:  # what every state has beyond the grid is not read from the finer truth: the seen eddies of the steps before it tell
+        low = copy.copy(core)
+        low.follow(a.beyond)
+        core.begun = gen.begun = jax.jit(lambda s: low.told(s, unit, p))(S)
+        core.unseen = gen.unseen = core.begun[np.linspace(16, int(a.share * len(S)) - 1, 256).astype(int)]
+        pairs = pairs._replace(hidden=jnp.arange(len(S), dtype=jnp.int32))
+        say(f"the eddies beyond the grid of {len(S)} states, as the steps before them tell")
+        if a.judge_keeps:
+            gen.follow(a.beyond)
+            judge, begun = generate.Generator(gen, a.judge_keeps), truth._replace(states=jax.tree.map(lambda v: v[::a.stride], pairs))
     idx = np.arange(8, int(a.share * len(S)) - a.stride, a.pair_every)
     kept = pathlib.Path(a.out) / "fit.npz"
     if kept.exists():
         fit = Q.Fit.load(kept, eq)
     else:
-        fit = Q.Fit(eq, jax.tree.map(lambda v: v[idx], pairs), jnp.asarray(S[idx + a.stride]), p, jax.random.key(1))
+        fit = Q.Fit(eq, jax.tree.map(lambda v: v[idx], pairs), jnp.asarray(S[idx + a.stride]), p, jax.random.key(1), beyond=a.beyond)
         fit.save(kept)
     say("errors of one step read by every term")
     starts = np.unique(np.linspace(2, cut - a.horizon - 2, a.starts).astype(int))
@@ -388,8 +399,8 @@ def box(a, say):
         dens = generate.Density(*(jnp.asarray(d[k]) for k in generate.Density._fields))
         feats = {k[2:]: d[k] for k in d.files if k.startswith("f_")}
     else:
-        dens = generate.density(generate.Generator(gen), p, truth, starts, a.draws, a.horizon, jax.random.key(2))
-        feats, _ = generate.wander(generate.Generator(gen), p, truth, far, a.wander, jax.random.key(3))
+        dens = generate.density(judge, p, begun, starts, a.draws, a.horizon, jax.random.key(2))
+        feats, _ = generate.wander(judge, p, begun, far, a.wander, jax.random.key(3))
         np.savez(made, **{k: np.asarray(v) for k, v in dens._asdict().items()}, **{"f_" + k: np.asarray(v) for k, v in feats.items()})
     say(f"the density of {len(starts)} starts, {a.draws} members, {a.horizon} steps; {a.wanderers} free runs of {a.wander} steps")
     states = jax.tree.map(lambda v: v[::a.stride], pairs)
@@ -401,7 +412,10 @@ def box(a, say):
     pb = Problem(eq, p, att, starts, np.linspace(cut + 2, n - a.horizon - 2, a.test_starts).astype(int), fit, LOCAL_BANDS, a)
     if a.born:
         rows = np.linspace(14, cut - 4, a.born).astype(int)
-        pb.given, pb.births = core, generate.births(gen, p, truth._replace(states=states.x), rows, a.born_of, jax.random.key(4), eq.ops.shape, batch=32, given=core)
+        pb.given, pb.births = core, generate.births(judge if a.judge_keeps else gen, p, begun if a.judge_keeps else truth._replace(states=states.x), rows, a.born_of, jax.random.key(4), eq.ops.shape,
+                                                    batch=32, given=core)
+        if a.beyond:
+            pb.births = pb.births._replace(begins=np.asarray(states.hidden)[rows])
         say(f"what the attractor adds to the given equations in a step at {a.born} states, {a.born_of} draws")
     pb.book = {"Smagorinsky, 0.17": {"visc.strain": 0.17**2}, "gradient stress, 1/12": {"grad2": 1 / 12}}
     return pb, truth, known, gen
@@ -443,7 +457,7 @@ def globe(a, say):
     truth = truth._replace(eps=a.start_error * truth.eps)
     learnt = lambda: (jax.tree.map(lambda v: v[:cut], truth.states), truth.context[:cut])  # noqa: E731
     pick = lambda names: tuple(v for v in Q.vocabulary(("z", "T"), second=False, births=True) if v.name[2:] in names and v.name[2:] not in a.without and v.name != "T:fric[m]")  # noqa: E731
-    GLOBE_ = GLOBE + (("back.2",) if a.finer else ()) + (("beyond",) if a.beyond else ())
+    GLOBE_ = GLOBE + (("back.2",) if a.finer else ()) + (("beyond",) if a.beyond else ()) + (("beyond.kept",) if a.unseen else ())
     terms = pick(GLOBE_)
     eq = Q.WithEquation(core, GlobeOps(core, a.every), terms, a.tau * core.day, a.every)
     eq.ops.births(a.depth, a.balanced, a.kin, a.waves, learnt)
@@ -453,48 +467,47 @@ def globe(a, say):
     kind = np.select([core.part < K, (core.part >= 2 * K) & (core.part < 3 * K)], [0, 1], 2)
     group = np.where(kind < 2, kind * L + core.wavenumber, 2 * L)
     bands = [(k * L + max(lo, 1), k * L + min(hi, L - 1)) for k in (0, 1) for lo, hi in TRACK_BANDS]
-    kept = pathlib.Path(a.out) / "fit.npz"
-    if kept.exists():
-        fit = Q.Fit.load(kept, eq)
-    else:
-        idx = np.unique(np.linspace(12, cut - 3, a.pairs).astype(int))
-        later = jax.tree.map(lambda v: v[jnp.minimum(idx + 1, n - 1)], truth.states)
-        if a.finer:
-            row = np.unique(np.linspace(0, np.searchsorted(rows, cut) - 1, a.pairs).astype(int))
-            idx, later = rows[row], jax.tree.map(lambda v: v[row], after)
-        fit = Q.Fit(eq, jax.tree.map(lambda v: v[idx], pairs), later, p, jax.random.key(1), eps=0.02, batch=8, group=group,
-                    context=truth.context[idx], log=say, noise_pairs=24, skip=(0, L, 2 * L), share=a.share_fit, beyond=a.beyond)
-        fit.save(kept)
-    say("errors of one step read by every term")
-    if a.stop_after_fit:
-        sys.exit()
-    terms = pick(GLOBE_ + FOLLOW + (("birth.heat",) if core.rain is not None else ()) + (("beyond.kept",) if a.unseen else ()))  # the heat of the rain needs its law (scripts/chaos/rain.py)
-    eq = Q.WithEquation(core, GlobeOps(core, a.every), terms, a.tau * core.day, a.every)
-    eq.ops.births(a.depth, a.balanced, a.kin, a.waves, learnt)
-    fit = fit.with_power(eq, np.r_[np.arange(L), np.arange(L), 0], float(L - 1), None if eq.ops.usual is None else np.r_[np.tile(np.asarray(eq.ops.usual[1])[:L], 2), 1.0])
+    idx = np.unique(np.linspace(12, cut - 3, a.pairs).astype(int))  # the days whose error every term reads
+    later = jax.tree.map(lambda v: v[jnp.minimum(idx + 1, n - 1)], truth.states)
     starts = np.unique(np.linspace(12, cut - a.horizon - 2, a.starts).astype(int))
     H = a.test_horizon or a.horizon
     first, last = a.test_span or (cut + 2, n - H - 2)
     test = np.linspace(first, last, a.test_starts).astype(int)
     beside = np.linspace(14, cut - 4, a.born).astype(int)  # the states at which the reward looks at a single step
     if a.finer:
+        row = np.unique(np.linspace(0, np.searchsorted(rows, cut) - 1, a.pairs).astype(int))
+        idx, later = rows[row], jax.tree.map(lambda v: v[row], after)
         starts, test = rows[np.unique(np.linspace(0, np.searchsorted(rows, cut - a.horizon - 2) - 1, a.starts).astype(int))], begun[: a.test_starts]
         beside = rows[np.linspace(0, np.searchsorted(rows, cut) - 1, a.born).astype(int)]
     begun = truth
-    if a.yesterday:  # known at every start: what the day before it has brought that nothing had foretold
-        rows = np.unique(np.concatenate([starts, test, np.linspace(12, cut - a.wander - 2, a.wanderers).astype(int), far_starts(starts, cut, a)]))
-        pairs = pairs._replace(last=jnp.zeros((n, core.weight.size), jnp.float32).at[rows].set(gen.residual.yesterday(core, p, truth.states, truth.context, rows)))
-        eq.lasts, begun = gen.residual.memory, truth._replace(states=pairs)
-        say(f"what the day before {len(rows)} starts has brought")
     if known_days:
         from ncore.chaos.finer import held
-        own = np.unique(np.concatenate([starts, test, beside]))
+        own = np.unique(np.concatenate([idx, starts, test, beside]))
         low = copy.copy(core)
         low.follow(a.beyond)
         core.begun = gen.begun = held(low, a.unseen[1], own + dt.date.fromisoformat(a.bank).toordinal())
         pairs = pairs._replace(hidden=jnp.full(n, -1, jnp.int32).at[own].set(jnp.arange(len(own))))
         begun = truth._replace(states=pairs)
         say(f"the waves beyond the grid of the {len(own)} days with which runs begin")
+    kept = pathlib.Path(a.out) / "fit.npz"
+    if kept.exists():
+        fit = Q.Fit.load(kept, eq)
+    else:
+        fit = Q.Fit(eq, jax.tree.map(lambda v: v[idx], pairs), later, p, jax.random.key(1), eps=0.02, batch=8, group=group,
+                    context=truth.context[idx], log=say, noise_pairs=24, skip=(0, L, 2 * L), share=a.share_fit, beyond=a.beyond)
+        fit.save(kept)
+    say("errors of one step read by every term")
+    if a.stop_after_fit:
+        sys.exit()
+    terms = pick(GLOBE_ + FOLLOW + (("birth.heat",) if core.rain is not None else ()))  # the heat of the rain needs its law (scripts/chaos/rain.py)
+    eq = Q.WithEquation(core, GlobeOps(core, a.every), terms, a.tau * core.day, a.every)
+    eq.ops.births(a.depth, a.balanced, a.kin, a.waves, learnt)
+    fit = fit.with_power(eq, np.r_[np.arange(L), np.arange(L), 0], float(L - 1), None if eq.ops.usual is None else np.r_[np.tile(np.asarray(eq.ops.usual[1])[:L], 2), 1.0])
+    if a.yesterday:  # known at every start: what the day before it has brought that nothing had foretold
+        rows = np.unique(np.concatenate([starts, test, np.linspace(12, cut - a.wander - 2, a.wanderers).astype(int), far_starts(starts, cut, a)]))
+        pairs = pairs._replace(last=jnp.zeros((n, core.weight.size), jnp.float32).at[rows].set(gen.residual.yesterday(core, p, truth.states, truth.context, rows)))
+        eq.lasts, begun = gen.residual.memory, truth._replace(states=pairs)
+        say(f"what the day before {len(rows)} starts has brought")
     f = pathlib.Path(a.out) / "density.npz"
     if f.exists():
         d = np.load(f)
@@ -603,13 +616,13 @@ def options():
     ap.add_argument("--stage1", help="globe: equation.json of the box, where the search begins")
     ap.add_argument("--finer", metavar="FILE", help="globe: the truth is not ERA5 but the same primitive equations on a finer grid, begun from ERA5's days (scripts/chaos/finer.py): a world without missing "
                     "physics, in which the effect of the chaos stands alone. The --errors are then those of the finer grid's days, and --given is nothing")
-    ap.add_argument("--beyond", metavar="GRID", default="", help="globe, with --finer: puts a term into the vocabulary that has an equation of its own, the waves beyond the grid followed on this finer one "
-                    "for a day (z:beyond, Earth.follow)")
+    ap.add_argument("--beyond", metavar="GRID", default="", help="puts a term into the vocabulary that has an equation of its own, the waves beyond the grid followed on this finer one (z:beyond; globe: T31, "
+                    "Earth.follow; box: 48, Kolmogorov.follow, with beyond.kept: what a run begins with there is told by the steps before it)")
     ap.add_argument("--unseen", nargs="+", metavar="FILE", help="globe, with --beyond: what days of ERA5 hold on the waves beyond the grid (scripts/chaos/finer.py hidden); the term beyond.kept is then among the "
                     "options: a run begins with such waves and keeps them from step to step. Then, where they are known, what the days themselves held with which the runs begin: a file of the same kind, or the "
                     "directory of scripts/chaos/finer.py states")
     ap.add_argument("--judge-keeps", type=float, help="globe, with --unseen: the --errors were learnt from days that began with their own waves beyond the grid (finer.py forecasts), so the flow matching model "
-                    "has them too, and keeps this share of those at the edge of the grid from day to day (.77 is ERA5's, Earth.renew)")
+                    "has them too, and keeps this share of those at the edge of the grid from day to day (.77 is ERA5's, Earth.renew). Box, with --beyond: the same of errors of law.py --follow")
     ap.add_argument("--bank", default="2010-01-02", help="globe, with --unseen: the day of the bank's first state")
     ap.add_argument("--given", choices=("season", "physics", "nothing"), default="season", help="globe: what stands beside the primitive equations: the errors that come back every year, or also "
                     "the part of the errors that the state of the air foretells (P + N, as in NeuralGCM)")

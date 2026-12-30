@@ -576,7 +576,7 @@ class Fit:
         """``pairs``: states with their slow parts ``[n, ..]`` in order of time; ``following``: the states one step later.
         ``group [D]``: the numbers of the state that are weighed together (by wavenumber if not given), the groups ``skip`` not at
         all. ``noise_pairs``: how many of the pairs tell the spectrum of a noise. ``share``: a directory, for several processes that read the same pairs at the same time (``shared``).
-        ``beyond``: the grid of the term of this name. ``again``: so many times a term is read once more, at the strength at which it does the most good by itself. A term that lives on what
+        ``beyond``: the grid of the term of this name; if the pairs know what they held beyond the grid (``Pair.hidden``, ``Earth.begun``) it is read with that. ``again``: so many times a term is read once more, at the strength at which it does the most good by itself. A term that lives on what
         it takes away (the memory term, a strong damping) holds itself back within a step: a unit of it read at the strength ``eps`` promises too much, and the fit makes the term too weak."""
         model, self.eq, self.lam = eq.model, eq, ridge
         n = jax.tree.leaves(following)[0].shape[0]
@@ -585,7 +585,7 @@ class Fit:
         def run(kind, eq=eq):  # 0: no noise, 1: the forgetting of a renewal alone, 2: with the noise
             def one(i, c, k):
                 eq.quiet = kind == 1
-                y = eq.flat(eq.step(jax.tree.map(lambda v: v[i], pairs), of(i), c, None if kind == 0 else jax.random.fold_in(k, i)))
+                y = eq.flat(eq.step(eq.open(jax.tree.map(lambda v: v[i], pairs)), of(i), c, None if kind == 0 else jax.random.fold_in(k, i)))
                 eq.quiet = False
                 return y
             which = jnp.arange(n) if kind < 2 else jnp.asarray(some)
@@ -614,7 +614,10 @@ class Fit:
 
         def read(k):
             if k == eq.beyond:
-                d = (run(0, eq.following(beyond))(0.0 * unit[k]) - base) * w
+                c = 0.0 * unit[k]
+                if pairs.hidden is not None and eq.kept is not None:
+                    c[eq.kept] = 1.0
+                d = (run(0, eq.following(beyond))(c) - base) * w
                 say(f"{eq.term_names[k]}: it changes a step by {np.sqrt((d**2).sum(1).mean()) / size:.3g} of the error")
                 return dict(d=d)
             if not eq.random[k]:

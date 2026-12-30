@@ -14,6 +14,7 @@ stage 2 starts from (``scripts/chaos/train.py --law``), the test of every step l
 step length does there.
 """
 import argparse
+import copy
 import json
 import pathlib
 import sys
@@ -44,7 +45,13 @@ def problem(a, states, apart, stride, key):
     if a.reuse and kept.exists():
         res, report = Residual.load(kept), json.loads(kept.with_suffix(".json").read_text())
     else:
-        f = jax.jit(lambda u: jax.lax.map(lambda v: m.flat(m.step(v, KolmoParams())), u, batch_size=128))(x)
+        one, begun = m, x
+        if a.follow:  # the forecasts begin with the eddies beyond the grid that the steps before them tell (find_equation.py box --beyond --judge-keeps)
+            one = copy.copy(m)
+            one.follow(a.follow)
+            begun = (x, jax.jit(lambda s: one.told(s, UNIT))(x))
+        ahead = lambda v: one.step_with(*v, KolmoParams())[0] if a.follow else one.step(v, KolmoParams())  # noqa: E731
+        f = jax.jit(lambda u: jax.lax.map(lambda v: m.flat(ahead(v)), u, batch_size=128))(begun)
         r = np.asarray(jax.vmap(m.flat)(jnp.asarray(y))) - np.asarray(f)
         res = Residual(m, LOCAL_BANDS)
         report = res.fit(np.asarray(f), r, None, key, m if a.columns else None, patterns=min(256, r.shape[1]), state_patterns=128, flow_patterns=32,
@@ -124,6 +131,7 @@ def main():
     ap.add_argument("--truth", default="", help="a file for the truth's run: read if it is there, written if not")
     ap.add_argument("--reach", type=int, default=0, help="with --columns: how many cells around a point its nets are told of (``Residual.seen``)")
     ap.add_argument("--sent", action="store_true", help="with --columns: its nets are told what the flow sends beyond the grid does to it from there (``BoxOps.replies``)")
+    ap.add_argument("--follow", type=int, default=0, help="the errors of a model that follows the eddies beyond its grid on this finer one (``Kolmogorov.follow``)")
     ap.add_argument("--hidden", type=int, nargs="+", default=[128, 128], help="with --columns: the layers of the nets")
     ap.add_argument("--reuse", action="store_true", help="take the errors of the steps that an earlier run has left in --out")
     ap.add_argument("--stop-after-fit", action="store_true")

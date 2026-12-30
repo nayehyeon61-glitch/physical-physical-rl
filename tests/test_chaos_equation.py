@@ -450,6 +450,58 @@ def test_a_member_has_an_epsilon_of_its_own(box):
     assert "own" not in {t.kind for t in Q.vocabulary(("z",))} and "own" in {t.kind for t in Q.vocabulary(("z",), births=True)}
 
 
+def test_the_eddies_beyond_the_boxs_grid_can_be_followed(box):
+    """``Kolmogorov.follow``, the term ``beyond`` of the globe in stage 1: an equation that begins with the hidden eddies of a truth on that finer grid is this truth, and who only knows its seen
+    eddies of the steps before finds the hidden ones."""
+    m, _, states = box
+    terms = Q.vocabulary(("z",)) + (Q.Term("beyond", "", "a"), Q.Term("beyond", "kept", "a"))
+    eq = Q.WithEquation(m, BoxOps(m, 3), terms, tau=2.0, every=3)
+    far = eq.following(48)
+    low, fine = far.model, far.model.beyond
+    x = states[0]
+    assert m.beyond is None and m.lift(x) is x and fine.grid.nx == 48 and far.ops.m is low
+    X, Y = np.meshgrid(*(2.0 * np.pi * np.arange(n) / n for n in (32, 32)), indexing="ij")
+    X2, Y2 = np.meshgrid(*(2.0 * np.pi * np.arange(n) / n for n in (48, 48)), indexing="ij")
+    wave = lambda a, b: 1.5 * np.cos(3 * a - 2 * b) + 0.5 * np.sin(5 * b)  # noqa: E731
+    np.testing.assert_allclose(low.lift(m.grid.fft(jnp.asarray(wave(X, Y), jnp.float32))), fine.grid.fft(jnp.asarray(wave(X2, Y2), jnp.float32)), atol=1e-2)
+    np.testing.assert_allclose(low.resolved(low.lift(states[3])), states[3] * m.grid.mask, atol=1e-3)
+    walk = jax.jit(lambda u, n: jax.lax.scan(lambda v, _: (lambda w: (w, w))(fine.step(v, P)), u, None, length=n), static_argnums=1)
+    truth = walk(walk(low.lift(states[-1]), 24)[0], 60)[1]  # a run on the finer grid
+    seen = jax.vmap(low.resolved)(truth)
+    hidden = truth - jax.vmap(low.lift)(seen)
+    assert float(jnp.abs(low.resolved(hidden[0])).max()) < 1e-3 * float(jnp.abs(seen[0]).max())
+    low.unseen, low.begun = hidden[::6], hidden[40:42]
+    c = law(eq, beyond=1.0, beyond_kept=1.0)
+    s = far.open(Q.Pair(seen[41], seen[41], hidden=Q.begins(1)))  # its own hidden eddies are the second of ``begun``
+    of = lambda v: np.asarray(m.flat(v)) * m.weight  # noqa: E731
+    size = np.linalg.norm(of(seen[43]) - of(seen[41]))
+    for t in (42, 43):
+        s = far.step(s, P, c, jax.random.key(t))
+        assert np.linalg.norm(of(s.x) - of(seen[t])) < 1e-3 * size
+    bare = far.step(Q.Pair(seen[41], seen[41]), P, law(eq, beyond=1.0))  # without them the run begins with nothing there
+    np.testing.assert_allclose(of(bare.x), of(low.resolved(fine.step(low.lift(seen[41]), P))), atol=1e-3 * size)
+    assert np.linalg.norm(of(bare.x) - of(seen[42])) > 20.0 * np.linalg.norm(of(far.step(far.open(Q.Pair(seen[41], seen[41], hidden=Q.begins(1))), P, c).x) - of(seen[42]))
+    e = lambda d: float(((np.asarray(fine.flat(d)) * fine.weight) ** 2).sum())  # noqa: E731
+    found = low.told(seen[:13], m.step_time)
+    assert float(jnp.abs(found[0]).max()) == 0.0 and e(found[12] - hidden[12]) < 0.05 * e(hidden[12] - hidden[40])  # three units of time tell nearly all of them
+    np.testing.assert_allclose(low.step_with(seen[11], found[11], P)[1], found[12], atol=1e-3 * float(jnp.abs(found[12]).max()))
+    g = generate.Generator(low, 1.0)  # the flow matching model does it in the same way (here one that knows no errors)
+    one = g.step(g.wake(jax.random.key(0), Q.Pair(seen[41], seen[41], hidden=Q.begins(1))), P, None, jax.random.key(1))
+    assert np.linalg.norm(of(one.x) - of(seen[42])) < 1e-3 * size
+    mine = copy.copy(m)  # the errors of one step read the term beside the hidden eddies that the pairs know
+    mine.unseen, mine.begun = low.unseen, hidden[20:36]
+    few = Q.WithEquation(mine, BoxOps(mine, 3), [t for t in terms if t.name in ("z:hyper.one", "z:beyond", "z:beyond.kept")], tau=2.0, every=3)
+    known, blind = (Q.Fit(few, Q.Pair(seen[20:36], seen[20:36], hidden=h), seen[21:37], P, jax.random.key(0), batch=16, beyond=48) for h in (jnp.arange(16), None))
+    left = [1.0 - np.asarray(f.taken(f.strengths([few.beyond]), [(1, 99)])).ravel()[0] for f in (known, blind)]
+    assert known.strengths([few.beyond])[few.beyond] == pytest.approx(1.0, abs=2e-3) and left[0] < 1e-3 < 0.1 * left[1]
+    others = jax.vmap(lambda k: low.renew(k, hidden[40], 0.5))(jax.random.split(jax.random.key(0), 200))
+    np.testing.assert_allclose(low.renew(jax.random.key(0), hidden[40], 1.0), hidden[40], atol=1e-3)
+    k = np.asarray(jnp.round(jnp.sqrt(fine.grid.K2)))
+    mean, at = np.asarray(low.unseen.mean(0)), (k == 11) & (np.abs(np.asarray(hidden[40])) > 0)  # the first shell with waves of the finer grid alone
+    goes = 0.5 ** ((np.sqrt(np.asarray(fine.grid.K2)) / low.grid.KX[low.grid.mask > 0].max()) ** A.RENEWED)
+    np.testing.assert_allclose(np.asarray(others.mean(0))[at], (mean + goes * (np.asarray(hidden[40]) - mean))[at], atol=0.25 * np.abs(np.asarray(hidden)).max(0)[at].max())
+
+
 def test_an_actor_is_worth_what_it_brings_to_its_ensemble(box):
     m, _, _ = box
     rng = np.random.default_rng(0)
