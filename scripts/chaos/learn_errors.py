@@ -192,6 +192,8 @@ def main():
         idx, X, R, context, n = f["idx"], f["X"], f["R"], f["context"], int(f["days"])
         cut = int(a.share * n)
         assert all(abs((float(f[k]) if k in f.files else 0.0) - v) < 1e-6 for k, v in core.items()), "these pairs are of another core"
+        if "mountains" in f.files:  # what a finer grid knows more (scripts/chaos/finer.py): the core stood on its mountains
+            m.over(f["mountains"])
     else:
         n = att.track.shape[0]
         cut = int(a.share * n)
@@ -211,7 +213,7 @@ def main():
     learn, unseen = slice(0, m_learn), slice(m_learn, None)
     say(m_learn, "pairs to learn from,", len(idx) - m_learn, "of the unseen years")
     res, wide, report = Residual(m, TRACK_BANDS), None, {}
-    res.drain, res.lives = core["drain"], core["lives"]
+    res.drain, res.lives, res.mountains = core["drain"], core["lives"], m.oro if ready and "mountains" in f.files else None
     if a.wide is not None:
         near, last = Wide(m.zonal, m.weight), int(m_learn * (1.0 - a.hold))
         told, report["neighbours"] = near.fit(m, X[learn], R[learn], context[learn], np.arange(last), np.arange(last, m_learn), jax.random.key(1), log=say, steps=a.wide, lr=a.rate,

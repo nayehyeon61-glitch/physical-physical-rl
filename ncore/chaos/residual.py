@@ -118,6 +118,7 @@ class Residual:
     fades = None  # [D] the share that the given equations leave of the forecast's waves, the deaths aside (``let_fade``)
     borrowed = None  # [D] the share of a wave that the foretold part keeps alive in the place of the errors' memory (``give_back``)
     drain, lives = 0.0, 0.0  # above 0: they are the errors of a core without its filter (``Sphere.cut``)
+    mountains = None  # they are the errors of a core over these mountains (``Earth.over``); None: over its own
     own = None  # by how much the physics of the members of an ensemble depart from the one foretold here (``ncore.chaos.wide.Versions``)
     lays = False  # the Gaussian that a draw of the columns' flow starts from is laid out by the flow of the forecast first (``begun``)
     reach = 0  # how many cells around it a column is told of as well (``seen``)
@@ -523,7 +524,7 @@ class Residual:
         nets = {}
         if self.keep is not None:
             d.update(keep=np.asarray(self.keep), less=np.asarray(self.less))
-        d.update({k: np.asarray(getattr(self, k)) for k in ("memory", "paces", "spared", "fades", "borrowed") if getattr(self, k) is not None})
+        d.update({k: np.asarray(getattr(self, k)) for k in ("memory", "paces", "spared", "fades", "borrowed", "mountains") if getattr(self, k) is not None})
         for part in (self.wide, self.own):
             if part is not None:
                 d.update(part.arrays())
@@ -541,7 +542,7 @@ class Residual:
         new.wavenumber, new.part, new.weight, new.scale = f["wavenumber"], f["part"], f["weight"], f["scale"]
         new.n_scales, new.flow, new.local, new.drain = int(new.scale.max()) + 1, None, None, float(f["drain"]) if "drain" in f.files else 0.0
         new.lives = float(f["lives"]) if "lives" in f.files else 0.0
-        for k in cls.ARRAYS + tuple(k for k in ("keep", "less", "memory", "paces", "spared", "fades", "borrowed") if k in f.files):
+        for k in cls.ARRAYS + tuple(k for k in ("keep", "less", "memory", "paces", "spared", "fades", "borrowed", "mountains") if k in f.files):
             setattr(new, k, jnp.asarray(f[k]))
         if "wide_zonal" in f.files:
             from ncore.chaos.wide import Wide

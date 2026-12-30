@@ -1,0 +1,76 @@
+"""The effect of the chaos alone, on the globe as in the box: the same equations on a grid twice as fine.
+
+In the box of stage 1 the truth is the given equation itself on a finer grid. What the coarse grid misses is then the hidden eddies and
+nothing else. On the globe the truth is ERA5, and what the primitive equations miss in a day is hidden eddies and missing physics at once:
+no reward can tell a term of the first from a term of the second. Here the primitive equations are run from a day of ERA5 on two grids,
+T42 and T21, from the same waves of T21. Neither has more physics than the other, so
+
+    D = (the day at T42) - (the day at T21),        on the waves of T21,
+
+is what the eddies between the two grids do to the waves that T21 sees (as Agarwal et al. 2021 and Kitsios et al. 2016 read their closures
+from pairs of runs). ``scripts/chaos/finer.py`` makes such days, ``Finer`` runs them, and ``in_place`` puts them into the bank of ERA5's days
+in the place of what came: the truth of a world without missing physics, in which ``find_equation.py globe --finer`` looks for C alone.
+"""
+from __future__ import annotations
+
+import functools
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+from dinosaur import time_integration
+
+from ncore.chaos.models.earth import Earth, EarthParams
+
+
+class Finer:
+    """The two models over the same mountains, those that T21 can hold for the coarse one. Analyses come on the grid of the fine model."""
+
+    def __init__(self, level, lat, z_surface, fine: str = "T42", coarse: str = "T21", drain: float = 0.0, **kw):
+        """``lat`` and ``z_surface [longitude, latitude]`` as ``Earth`` takes them, on the grid of the fine analyses, whose every other place is the coarse grid's; ``drain``: the deaths that the
+        coarse core is given (``Sphere.cut``)."""
+        self.high, self.p = Earth(level, lat, z_surface, grid=fine, by_scale=False, **kw), EarthParams()
+        half = 0.25 * (z_surface[::2, ::2] + z_surface[1::2, ::2] + z_surface[::2, 1::2] + z_surface[1::2, 1::2])
+        self.low = low = Earth(level, 0.5 * (lat[::2] + lat[1::2]), half, grid=coarse, by_scale=False, **kw)
+        hz, (self.M, self.L) = self.high.coords.horizontal, low.coords.horizontal.modal_shape
+        self.keep = jnp.asarray((np.asarray(low.coords.horizontal.modal_axes[1]) <= self.L - 2)[None], jnp.float32)  # the last wavenumber is cut by the operators
+        # the fine grid's own loss: the eighth derivative, a tenth of a day for its smallest wave
+        self.high.filters = [time_integration.horizontal_diffusion_step_filter(hz, self.high.dt, tau=0.1 * self.high.day, order=4)]
+        low.over(self.seen(self.high.oro))
+        low.cut(drain)
+
+    def seen(self, x):
+        """A state of the fine grid on the waves of the coarse one."""
+        return jax.tree.map(lambda v: v[..., : self.M, : self.L] * self.keep, x)
+
+    @functools.partial(jax.jit, static_argnums=0)
+    def begin(self, fields):
+        """The state of the fine grid for an analysis ``{u, v, T, ps}``."""
+        return self.high.from_data(fields)
+
+    @functools.partial(jax.jit, static_argnums=0)
+    def day(self, x):
+        """A day later on the fine grid; and as numbers (``Earth.flat``) the waves of the coarse grid before, after, and what the coarse grid makes of those before."""
+        now, y = self.seen(x), self.high.step(x, self.p)
+        return y, self.low.flat(now), self.low.flat(self.seen(y)), self.low.flat(self.low.step(now, self.p))
+
+
+def in_place(att, m, file):
+    """The world of the finer grid's days (``file``, from ``scripts/chaos/finer.py``) in the place of ERA5's. The coarse model ``m`` gets the finer one's mountains, as far as its waves hold
+    them: over its own, which are smoother, every day would begin out of balance with the ground. The bank ``att`` gets the states of the file's days, and from every start of a path the tracks of
+    what the fine grid makes of it. Over other mountains the surface pressure and the temperature differ by the same map on every day; all the other days of the bank get this map added, because
+    the waves that stand still are read from them and the map would travel otherwise. Returns the bank, the rows of the days with their states a day later ``(rows, after [n, ..])``, and the
+    rows where paths start."""
+    f = np.load(file)
+    m.over(f["mountains"])
+    unflat = jax.vmap(m.unflat)
+    rows, starts = f["rows"], f["starts"]
+    now = unflat(jnp.asarray(f["now"]))
+    states = jax.tree.map(lambda v, x: (v + (x - v[jnp.asarray(rows)]).mean(0)).at[jnp.asarray(rows)].set(x), att.states, now)
+    H = f["paths"].shape[1] - 1
+    if len(starts) > 1 and np.diff(np.sort(starts)).min() <= H:
+        raise ValueError("the paths run into each other")
+    track = jax.jit(jax.vmap(lambda x: m.track(m.unflat(x), None).reshape(-1)))(jnp.asarray(f["paths"].reshape(len(starts) * (H + 1), -1)))
+    at = (starts[:, None] + np.arange(H + 1)).ravel()
+    states = jax.tree.map(lambda v, x: v.at[jnp.asarray(starts)].set(x), states, unflat(jnp.asarray(f["paths"][:, 0])))
+    return att._replace(states=states, track=att.track.at[jnp.asarray(at)].set(track)), (rows, unflat(jnp.asarray(f["after"]))), starts

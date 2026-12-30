@@ -107,20 +107,26 @@ class Sphere:
 
         self.filters, self.drain, self.lives = [lose], float(drain), float(lives)
         if lives:
-            c = coordinate_systems.CoordinateSystem(getattr(spherical_harmonic.Grid, beyond)(), self.coords.vertical)
-            m2, l2 = (np.asarray(v) for v in c.horizontal.modal_axes)
-            M, L = self.coords.horizontal.modal_shape
-            self._up = lambda v: jnp.zeros(v.shape[:-2] + c.horizontal.modal_shape, v.dtype).at[..., :M, :L].set(v * kept)
-            self._down = lambda v: v[..., :M, :L] * kept
-            hidden = ~((np.abs(m2)[:, None] <= top) & (l2[None] <= top)) & (l2[None] < l2[-1])
-            self._life = jnp.asarray(np.where(hidden, lives * (top / np.maximum(l2[None], 1.0)) ** 2, 0.0), jnp.float32)
-            self._finer = primitive_equations.PrimitiveEquations(self.ref, self._up(self.primitive.orography), c, self.specs)
+            self.see(beyond)
 
-    def reply(self, x):
-        """The tendency by the waves beyond the grid that live on (:meth:`cut`)."""
-        strain, X = jnp.sqrt((x.vorticity**2).sum((-1, -2)).mean() / (4.0 * np.pi)), jax.tree.map(self._up, x)
-        hidden = jax.tree.map(lambda v: v * self._life / strain, self._finer.explicit_terms(X))
-        return jax.tree.map(self._down, jax.jvp(self._finer.explicit_terms, (X,), (hidden,))[1])
+    def see(self, beyond: str = "T31"):
+        """Makes ready the finer grid on which :meth:`reply` reads what the equations make beyond their own."""
+        m, l = (np.asarray(v) for v in self.coords.horizontal.modal_axes)
+        c = coordinate_systems.CoordinateSystem(getattr(spherical_harmonic.Grid, beyond)(), self.coords.vertical)
+        m2, l2, (M, L), top = *(np.asarray(v) for v in c.horizontal.modal_axes), self.coords.horizontal.modal_shape, int(l[-1]) - 1
+        kept = jnp.asarray((np.abs(m)[:, None] <= top) & (l[None] <= top), jnp.float32)
+        self._raise = lambda v: jnp.zeros(v.shape[:-2] + c.horizontal.modal_shape, v.dtype).at[..., :M, :L].set(v * kept)
+        self._lower = lambda v: v[..., :M, :L] * kept
+        hidden = ~((np.abs(m2)[:, None] <= top) & (l2[None] <= top)) & (l2[None] < l2[-1])
+        self._share = lambda power: jnp.asarray(np.where(hidden, (top / np.maximum(l2[None], 1.0)) ** power, 0.0), jnp.float32)
+        self._finer = primitive_equations.PrimitiveEquations(self.ref, self._raise(self.primitive.orography), c, self.specs)
+
+    def reply(self, x, past=None):
+        """The tendency by the waves beyond the grid that live on (:meth:`cut`). ``past``: ``[(lives, power)]`` in place of the core's own life of them, lives (n_c / n)^power / S(t)."""
+        strain, X = jnp.sqrt((x.vorticity**2).sum((-1, -2)).mean() / (4.0 * np.pi)), jax.tree.map(self._raise, x)
+        life = sum(c * self._share(q) for c, q in (((self.lives, 2.0),) if past is None else past)) / strain
+        hidden = jax.tree.map(lambda v: v * life, self._finer.explicit_terms(X))
+        return jax.tree.map(self._lower, jax.jvp(self._finer.explicit_terms, (X,), (hidden,))[1])
 
     # ---- the forcing: Held & Suarez' with the parameters ``p`` and the correction ``a``
     def _nodal(self, state):

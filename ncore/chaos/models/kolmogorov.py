@@ -259,7 +259,7 @@ class BoxOps:
         """(k_c / k)^p for the waves beyond the grid: how much longer or shorter these live than one at its edge."""
         return jnp.where(self.beyond > 0, self.beyond, 1.0) ** p * (self.beyond > 0)
 
-    def back(self, x, past, h):
+    def back(self, x, past, h, strain=1.0):
         """What the flow sends beyond the grid, and what it does from there. The product u.grad zeta of the resolved flow has waves that the grid cannot hold, and the given equations lose
         them at every moment. In the truth they live on for a time and carry the flow and are carried by it. With J = (u.grad zeta) beyond the grid, held for the time tau, the hidden eddies are
         -tau J, and what they do to the resolved ones is the given equations' own product once more,
@@ -268,10 +268,10 @@ class BoxOps:
 
         the first term of the memory that is left when the hidden eddies are taken out of the equations (the t-model of Chorin, Hald and Kupferman 2002, there with tau = t; with a finite
         memory: Parish and Duraisamy 2017). It takes enstrophy and energy from the resolved flow, at the rates tau |J_k|^2 and tau |J_k|^2 / k^2 summed over the hidden waves, and never
-        gives any. ``h``: the time over which it acts, in units of 1 / S."""
+        gives any. ``h``: the time over which it acts; ``strain``: S."""
         flow = self.over(x)
         J = self.fine.fft((flow[0] * flow[1]).sum(0)) * sum(c * self.share(p) for c, p in past)
-        return (h * self.inside(self.carried(flow, J).sum(0))).reshape(x.shape).astype(x.dtype)
+        return (h / strain * self.inside(self.carried(flow, J).sum(0))).reshape(x.shape).astype(x.dtype)
 
     def replies(self, x):
         """``[6, n, n]`` what the flow sends beyond the grid does to it from there, in the units of a tendency of the vorticity: the two products of ``back`` for hidden eddies that all live as

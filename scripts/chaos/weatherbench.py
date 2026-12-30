@@ -194,6 +194,9 @@ def ours(a, out, say):
     column.residual, column.given, column.physics = None, res, True  # P + N(x): also the errors that the state of the air foretells
     bare.residual, bare.given, bare.physics = None, None, False
     gen.residual = res
+    if res.drain:  # errors that were learnt on the core without its filter belong to it
+        for q in (core, column, gen):
+            q.cut(res.drain, res.lives)
     found = json.load(open(a.equation)) if a.equation else None
     law = {} if found is None else {**dict.fromkeys(found["terms"], 0.0), **Q.recorded(found)}
     terms = tuple(v for v in Q.vocabulary(("z", "T"), second=False, births=True) if v.name in law) or Q.vocabulary(("z",), second=False)[:1]

@@ -434,7 +434,7 @@ def test_a_member_has_an_epsilon_of_its_own(box):
     np.testing.assert_allclose(after.own, one.own)
     same = eq.step(one, P, jnp.asarray(mine[0]).at[eq.owns["chaos"]].set(0.0), jax.random.key(6))
     np.testing.assert_allclose(after.x, same.x)
-    assert "own" not in {t.kind for t in Q.vocabulary(("z",))} and Q.vocabulary(("z",), births=True)[-3].kind == "own"
+    assert "own" not in {t.kind for t in Q.vocabulary(("z",))} and "own" in {t.kind for t in Q.vocabulary(("z",), births=True)}
 
 
 def test_an_actor_is_worth_what_it_brings_to_its_ensemble(box):

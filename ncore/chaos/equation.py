@@ -147,7 +147,7 @@ def vocabulary(of=("z",), second: bool = True, births: bool = False) -> tuple:
         out += [t("fric", "", p) for p in ("m", "e", "s", "f")]
         out += [t("renew", p, "e") for p in ("0", "2", "4", "8")] + [t("kick", "one", "a"), t("kick", "strain", "a")]
     return tuple(out) + ((Term("birth", "all", "e"),) + tuple(Term(kind, p, "e") for kind in ("birth", "die") for p in ("0", "2", "4", "8")) + tuple(Term("born", f, "e") for f in FORMS if f not in BOXED) + tuple(Term("own", f, "a") for f in OWN)
-                         + (Term("birth", "mean", "e"), Term("birth", "heat", "a", of="T")) if births else tuple(Term("born", f, "e") for f in ("steep", "drawn") + BOXED))
+                         + (Term("birth", "mean", "e"), Term("birth", "heat", "a", of="T"), Term("back", "0", "a"), Term("back", "2", "a")) if births else tuple(Term("born", f, "e") for f in ("steep", "drawn") + BOXED))
 
 
 def recorded(found: dict) -> dict:
@@ -194,7 +194,7 @@ class WithEquation:
         rms(f)         the root mean square of a grid field over the domain (kept as a broadcastable array)
         push(F, H, G)  the change of the state with these for every field: -div F - lap H + G (F, H, G on the grid)
         friction(x, {(field, part): coefficient})  the state's tendency -c q_part, in the state's own space
-        back(x, [(coefficient, power)], h)  if the vocabulary has it: what the flow sends beyond the grid acts back over the time h (in units of the strain's)
+        back(x, [(coefficient, power)], h, S)  if the vocabulary has it: what the flow sends beyond the grid, alive for a time in units of 1 / S, acts back over the time h
         renew(key, x, rates {field: (coefficients of the powers, powers)}, h)    the renewal of the eddies over the time h
         bear(key, x, [(coefficient, power)], h, chance), fade(x, [(coefficient, power)], h)    births without a death and deaths
                        without a birth, if the vocabulary has them; chance(key) the random numbers of a birth, which ``bear``
@@ -390,7 +390,7 @@ class WithEquation:
         dx = ops.push(F, H, G)
         dx = jax.tree.map(jnp.add, dx, ops.friction(x, slow, fric))
         if back:
-            dx = jax.tree.map(jnp.add, dx, ops.back(x, back, h / S))
+            dx = jax.tree.map(jnp.add, dx, ops.back(x, back, h, S))
         if key is not None and ren:
             dx = jax.tree.map(jnp.add, dx, ops.renew(jax.random.fold_in(key, 10**6), x, ren, h, self.quiet))
         if key is not None and new:

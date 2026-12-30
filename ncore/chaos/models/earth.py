@@ -95,12 +95,8 @@ class Earth(Corrected, Sphere):
         self.Pa, self.step_days = self.p0 / 1.0e5, step_hours / 24.0
         self.level = np.asarray(level, np.float64)
         self.L = np.stack([np.interp(self.lat, np.asarray(lat), row) for row in np.eye(len(lat))]).astype(np.float32)  # x @ L: the data's rows -> the model's
-        raw = (np.asarray(zs, np.float64) / GRAVITY) @ self.L
-        self.oro = filtering.exponential_filter(hz, order=2)(hz.to_modal(jnp.asarray(raw * metre, jnp.float32)))
-        self.h = np.asarray(hz.to_nodal(self.oro)) / metre  # metres: the mountains the model has
-        self.dzs = (self.h - raw).astype(np.float32)  # how far its surface is above the analysed one
-        self.primitive = primitive_equations.PrimitiveEquations(self.ref, self.oro, self.coords, self.specs)
-        self.rough = (np.clip(self.h, 0.0, None) / 1000.0).astype(np.float32)[None]
+        self.metre, self.surface = metre, (np.asarray(zs, np.float64) / GRAVITY) @ self.L  # metres: the analysed surface
+        self.over(filtering.exponential_filter(hz, order=2)(hz.to_modal(jnp.asarray(self.surface * metre, jnp.float32))))
         self.trop = (self.sigma > 0.25).astype(np.float32)[:, None, None]  # where water condenses
         self.p_read = self.sigma * 1.0e5  # the reading levels: the layers over a surface at 1000 hPa
         self.pc, self.pc_read = vertical_interpolation.PressureCoordinates(self.level), vertical_interpolation.PressureCoordinates(self.p_read)
@@ -143,6 +139,15 @@ class Earth(Corrected, Sphere):
         self.w500 = np.array([np.interp(5.0e4, self.p_read, e) for e in np.eye(layers)], np.float32)
         self.w850 = np.array([np.interp(8.5e4, self.p_read, e) for e in np.eye(layers)], np.float32)
         self.track_sd = np.ones(2, np.float32)  # set by ``bank``: the spread of the anomalies of the two maps
+
+    def over(self, oro):
+        """Puts these mountains (``[m, l]``, in the core's units) under the equations: its own, or those of a finer model as far as this grid holds them. The attractor's readings
+        (``globe``) keep the ones they were made with."""
+        self.oro = jnp.asarray(oro)
+        self.h = np.asarray(self.coords.horizontal.to_nodal(self.oro)) / self.metre  # metres: the mountains the model has
+        self.dzs = (self.h - self.surface).astype(np.float32)  # how far its surface is above the analysed one
+        self.rough = (np.clip(self.h, 0.0, None) / 1000.0).astype(np.float32)[None]
+        self.primitive = primitive_equations.PrimitiveEquations(self.ref, self.oro, self.coords, self.specs)
 
     @property
     def noise_terms(self):
@@ -417,6 +422,13 @@ class GlobeOps:
             out[q] = hz.clip_wavenumbers(d) * (1.0 if q == "T" else (np.asarray(hz.modal_mesh[1]) > 0))
         return self._state(**out)
 
+    def back(self, x, past, h, strain=None):
+        """What the flow sends beyond the grid acts back (the same term as in the box, there with its derivation), here in all the variables of the state: ``Sphere.reply``, which takes its own
+        strain, the rms vorticity of the whole atmosphere."""
+        if not hasattr(self.m, "_finer"):
+            self.m.see()
+        return jax.tree.map(lambda v: h * v, self.m.reply(x, past))
+
     def friction(self, x, slow, fric):
         d = {}
         for (q, p), c in fric.items():
@@ -609,6 +621,17 @@ class GlobeOps:
         return {k: jnp.concatenate([o[k] for o in out]) for k in out[0]}
 
     kinds = ((1, 4), (5, 10), (11, 17))  # the total wavenumbers of the planetary, the cyclone and the small waves
+
+    def everywhere(self, d):
+        """A change ``d`` of the state as it is found at every place, as the box reads it (``BoxOps.shape``): the wind, the vorticity and its gradient, and the temperature on every other
+        layer, each number times the area that it stands for, so that a mean over the numbers is one over the globe."""
+        hz, m, some = self.hz, self.m, slice(1, None, 2)
+        area = jnp.asarray(np.asarray(m.w_lat) / np.mean(m.w_lat), jnp.float32)
+        u, v = spherical_harmonic.vor_div_to_uv_nodal(hz, d.vorticity[some], d.divergence[some])
+        gx, gy = hz.cos_lat_grad(d.vorticity[some])
+        grad = jnp.stack([hz.to_nodal(gx), hz.to_nodal(gy)]) * self.sec
+        return dict(wind=(jnp.stack([u, v]) * area).ravel(), vorticity=(hz.to_nodal(d.vorticity[some]) * area).ravel(), gradient=(grad * area).ravel(),
+                    warmth=(hz.to_nodal(d.temperature_variation[some]) * area).ravel())
 
     def mirror(self, x):
         """The eddies of ``x`` leaning the other way over the latitudes. Every zonal wavenumber is a sum of waves that each have one shape over the
@@ -950,13 +973,17 @@ def make_task(data: str, grid: str = "T21", layers: int = 8, horizon: int = 16, 
         fields = {k: (v if k == "zs" else v[:days]) for k, v in fields.items()}
     m = Earth(np.asarray(meta["level"]), np.asarray(meta["lat"]), fields["zs"], grid, layers, by_scale=by_scale)
     m.alike = alike
+    errors = None
+    if residual:
+        from ncore.chaos.residual import Residual
+        errors = Residual.load(residual)
+        drain, lives = errors.drain, errors.lives
+        if errors.mountains is not None:
+            m.over(errors.mountains)
     att, report = bank(m, fields, dt.date.fromisoformat(meta["start"]), horizon, **kw)
     if os.path.exists(os.path.join(data, "rain_law.npz")):
         m.rain = raining.load(os.path.join(data, "rain_law.npz"))
-    if residual:
-        from ncore.chaos.residual import Residual
-        m.residual = Residual.load(residual)
-        drain, lives = m.residual.drain, m.residual.lives
+    m.residual = errors
     if drain:
         m.cut(drain, lives)
     # the agent's terms are the deterministic ones; the noise terms are for an ensemble (``env.EnsembleEnv``), and the

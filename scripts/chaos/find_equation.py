@@ -240,16 +240,14 @@ def voted(pb, a, run, begin, say, least: float = 1e-3):
     (the balances of the box) would outvote the others with differences that mean nothing, so none is taken to be surer than ``least``, a thousandth of its range. The return is the sum of the
     votes over the square root of their number: 1 is about one standard error of the whole."""
     eq, b = pb.eq, pb.births
+    shape = getattr(eq.ops, "everywhere", eq.ops.shape)
     now = jax.vmap(lambda i: generate._params(pb.p, pb.att, i))(jnp.asarray(b.rows))
     keys_b = jax.random.split(jax.random.key(17), (len(b.rows), a.born_draws))
-
-    @jax.jit
-    def look(c):
-        def one(q):
-            x, p, ks = q
-            plain = pb.given.step(x, p)
-            return jax.vmap(lambda k: eq.ops.shape(eq.step(Q.Pair(x, x), p, c, k).x - plain))(ks)
-        return jax.lax.map(one, (b.states, now, keys_b), batch_size=8)
+    each = max(1, 8 // parts())
+    plain = spread(lambda x, p: jax.lax.map(lambda q: pb.given.step(*q), (x, p), batch_size=each))(b.states, now)
+    less = lambda u, v: jax.tree.map(jnp.subtract, u, v)  # noqa: E731
+    steps = spread(lambda x, y, p, ks, c: jax.lax.map(lambda q: jax.vmap(lambda k: shape(less(eq.step(Q.Pair(q[0], q[0]), q[2], q[4], k).x, q[1])))(q[3]), (x, y, p, ks, c), batch_size=each))
+    look = lambda c: steps(b.states, plain, now, keys_b, jnp.tile(c, (len(b.rows), 1)))  # noqa: E731
 
     def parts(c, keys, starts):
         ret, info = run(c, keys, starts)
@@ -372,14 +370,22 @@ def globe(a, say):
     from ncore.chaos.models.earth import TRACK_BANDS, GlobeOps
     t = tasks.make("earth", data=a.data, residual=a.errors)
     gen, p, truth = t.model, t.p_model, A.sized(t.attractor)
-    core = copy.copy(gen)
-    core.residual, core.given, core.physics = None, gen.residual, a.given == "physics"
     n = len(truth.track)
     cut = int(a.share * n)
     say(f"ERA5: {n} days, {cut} of them to learn from")
+    if a.finer:  # a world without missing physics: the same equations on a finer grid are the truth, and all that they do beyond the coarse one is looked for
+        from ncore.chaos.finer import in_place
+        truth, (rows, after), begun = in_place(truth, gen, a.finer)
+        say(f"from {len(rows)} of these days the finer grid's next day, from {len(begun)} of the unseen ones its path")
+    core = copy.copy(gen)
+    core.residual, core.given, core.physics = None, None if a.given == "nothing" else gen.residual, a.given == "physics"
+    if a.finer:
+        core.cut(0.0)
+    truth = truth._replace(eps=a.start_error * truth.eps)
     learnt = lambda: (jax.tree.map(lambda v: v[:cut], truth.states), truth.context[:cut])  # noqa: E731
     pick = lambda names: tuple(v for v in Q.vocabulary(("z", "T"), second=False, births=True) if v.name[2:] in names and v.name != "T:fric[m]")  # noqa: E731
-    terms = pick(GLOBE)
+    GLOBE_ = GLOBE + (("back.2",) if a.finer else ())
+    terms = pick(GLOBE_)
     eq = Q.WithEquation(core, GlobeOps(core, a.every), terms, a.tau * core.day, a.every)
     eq.ops.births(a.depth, a.balanced, a.kin, a.waves, learnt)
     pairs = eq.pairs(truth.states, core.day)
@@ -393,13 +399,17 @@ def globe(a, say):
         fit = Q.Fit.load(kept, eq)
     else:
         idx = np.unique(np.linspace(12, cut - 3, a.pairs).astype(int))
-        fit = Q.Fit(eq, jax.tree.map(lambda v: v[idx], pairs), jax.tree.map(lambda v: v[idx + 1], truth.states), p, jax.random.key(1), eps=0.02, batch=8, group=group,
+        later = jax.tree.map(lambda v: v[jnp.minimum(idx + 1, n - 1)], truth.states)
+        if a.finer:
+            row = np.unique(np.linspace(0, np.searchsorted(rows, cut) - 1, a.pairs).astype(int))
+            idx, later = rows[row], jax.tree.map(lambda v: v[row], after)
+        fit = Q.Fit(eq, jax.tree.map(lambda v: v[idx], pairs), later, p, jax.random.key(1), eps=0.02, batch=8, group=group,
                     context=truth.context[idx], log=say, noise_pairs=24, skip=(0, L, 2 * L))
         fit.save(kept)
     say("errors of one step read by every term")
     if a.stop_after_fit:
         sys.exit()
-    terms = pick(GLOBE + FOLLOW + (("birth.heat",) if core.rain is not None else ()))  # the heat of the rain needs its law (scripts/chaos/rain.py)
+    terms = pick(GLOBE_ + FOLLOW + (("birth.heat",) if core.rain is not None else ()))  # the heat of the rain needs its law (scripts/chaos/rain.py)
     eq = Q.WithEquation(core, GlobeOps(core, a.every), terms, a.tau * core.day, a.every)
     eq.ops.births(a.depth, a.balanced, a.kin, a.waves, learnt)
     fit = fit.with_power(eq, np.r_[np.arange(L), np.arange(L), 0], float(L - 1), None if eq.ops.usual is None else np.r_[np.tile(np.asarray(eq.ops.usual[1])[:L], 2), 1.0])
@@ -407,6 +417,8 @@ def globe(a, say):
     H = a.test_horizon or a.horizon
     first, last = a.test_span or (cut + 2, n - H - 2)
     test = np.linspace(first, last, a.test_starts).astype(int)
+    if a.finer:
+        starts, test = rows[np.unique(np.linspace(0, np.searchsorted(rows, cut - a.horizon - 2) - 1, a.starts).astype(int))], begun[: a.test_starts]
     begun = truth
     if a.yesterday:  # known at every start: what the day before it has brought that nothing had foretold
         rows = np.unique(np.concatenate([starts, test, np.linspace(12, cut - a.wander - 2, a.wanderers).astype(int), far_starts(starts, cut, a)]))
@@ -423,25 +435,28 @@ def globe(a, say):
         np.savez(f, track=np.asarray(dens.track), half=np.asarray(dens.half), starts=starts)
     say(f"the density of {len(starts)} starts, {dens.track.shape[2]} members, {a.horizon} days")
     runs = pathlib.Path(a.wandered or pathlib.Path(a.out) / "free_runs.npz")
-    if not runs.exists():  # the climate of the flow matching model: long runs from days of the learning years
+    if not runs.exists() and not a.finer:  # the climate of the flow matching model: long runs from days of the learning years
         first = np.linspace(12, cut - a.wander - 2, a.wanderers).astype(int)
         feats, _ = generate.wander(generate.Generator(gen), p, begun, first, a.wander, jax.random.key(3))
         np.savez(runs, starts=first, **{f"f_{k}": np.swapaxes(v, 0, 1).astype(np.float32) for k, v in feats.items()})
         say(f"{a.wanderers} free runs of {a.wander} days")
-    w = np.load(runs)  # features without the season's march, as ``generate.wander`` gives them
-    feats, first = {k[2:]: np.swapaxes(w[k], 0, 1) for k in w.files if k.startswith("f_")}, w["starts"]
+    feats = first = None  # of the finer grid's world only the days after ERA5's are looked at, which are still where ERA5 is
+    if not a.finer:
+        w = np.load(runs)  # features without the season's march, as ``generate.wander`` gives them
+        feats, first = {k[2:]: np.swapaxes(w[k], 0, 1) for k in w.files if k.startswith("f_")}, w["starts"]
     made = None
     if a.born:
         f = pathlib.Path(a.births or pathlib.Path(a.out) / "births.npz")
-        shape = eq.ops.shape
+        shape = eq.ops.everywhere if a.finer else eq.ops.shape
         if not f.exists():
-            made = generate.births(gen, p, truth, np.linspace(14, cut - 4, a.born).astype(int), a.born_of, jax.random.key(4), shape)
+            made = generate.births(gen, p, truth, rows[np.linspace(0, np.searchsorted(rows, cut) - 1, a.born).astype(int)] if a.finer else np.linspace(14, cut - 4, a.born).astype(int), a.born_of, jax.random.key(4), shape,
+                                   given=core if a.finer else None)
             np.savez(f, rows=made.rows, **{f"s_{k}": v for k, v in made.shape.items()}, **{f"u_{k}": v for k, v in made.unit.items()}, **{f"h_{k}": v for k, v in made.half.items()},
                      **{f"x_{i}": np.asarray(v) for i, v in enumerate(jax.tree.leaves(made.states))})
         w = np.load(f)
         of = lambda q: {k[2:]: w[k] for k in w.files if k.startswith(q)}  # noqa: E731
         x = jax.tree.unflatten(jax.tree.structure(jax.tree.map(lambda v: v[0], truth.states)), [jnp.asarray(w[f"x_{i}"]) for i in range(len(of("x_")))])
-        made = generate.Births(x, w["rows"], of("s_"), of("u_"), {k: float(v) for k, v in of("h_").items()})
+        made = generate.Births(x, w["rows"], of("s_"), of("u_"), {k: float(v) for k, v in of("h_").items()}, bool(a.finer))
         say(f"what the attractor gives birth to at {len(made.rows)} states, {a.born_of} draws")
     truth = truth._replace(states=pairs)
     att = generate.generated(truth, dens, feats, first, skip=30)
@@ -455,7 +470,7 @@ def globe(a, say):
         say("the box's equation on the globe:", book)
     known["hyperviscosity"] = ["z:hyper.one", "T:hyper.one"]
     pb = Problem(eq, p, att, starts, test, fit, bands, a)
-    pb.book, pb.births = book, made
+    pb.book, pb.births, pb.given = book, made, core if a.finer else None
     return pb, truth, known, gen
 
 
@@ -498,7 +513,7 @@ def options():
     ap.add_argument("--born", type=int, default=0, help="at so many states the reward also looks at the shape of what is born (generate.born_alike): fluxes, energies, layers; box: of all that is added to the given equations in a step")
     ap.add_argument("--born-of", type=int, default=6, help="draws of the flow matching model at every one of these states")
     ap.add_argument("--born-draws", type=int, default=4, help="draws of an equation at every one of these states")
-    ap.add_argument("--votes", action="store_true", help="box, with --born: the parts of the reward are weighed by how sure they are, measured beside the first equation of --begin; --penalty is then in standard errors")
+    ap.add_argument("--votes", action="store_true", help="box, and globe with --finer, with --born: the parts of the reward are weighed by how sure they are, measured beside the first equation of --begin; --penalty is then in standard errors")
     ap.add_argument("--births", help="globe: what the attractor gives birth to (births.npz in --out if not given; made if it is not there)")
     ap.add_argument("--critic", action="store_true", help="the policy learns from a critic of all the scored equations that knows pairs of terms (structure.Critic)")
     ap.add_argument("--any-of", nargs="*", default=[], help="begin with the equations of --begin and every combination of these terms added to them, and with none of the known ones "
@@ -509,12 +524,16 @@ def options():
     ap.add_argument("--compare", action="store_true", help="learn epsilon(t) also by the return of the whole episode, to see what the intervals are worth")
     ap.add_argument("--test-starts", type=int, default=48)
     ap.add_argument("--around", choices=("analysis", "truth"), default="analysis", help="the test: what the members of an ensemble are scattered about at the start (EnvConfig.centred)")
+    ap.add_argument("--start-error", type=float, help="globe: how far the members of an ensemble are scattered at the start, beside the error of an analysis (1; with --finer 0.1, because the finer "
+                    "grid begins with the same waves and nothing but the hidden ones sets it apart)")
     ap.add_argument("--batch", type=int, default=32)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--data", help="globe: ERA5 (scripts/chaos/era5_fetch.py)")
     ap.add_argument("--wandered", help="globe: the free runs of the flow matching model (free_runs.npz in --out if not given; made if it is not there)")
     ap.add_argument("--stage1", help="globe: equation.json of the box, where the search begins")
-    ap.add_argument("--given", choices=("season", "physics"), default="season", help="globe: what stands beside the primitive equations: the errors that come back every year, or also "
+    ap.add_argument("--finer", metavar="FILE", help="globe: the truth is not ERA5 but the same primitive equations on a finer grid, begun from ERA5's days (scripts/chaos/finer.py): a world without missing "
+                    "physics, in which the effect of the chaos stands alone. The --errors are then those of the finer grid's days, and --given is nothing")
+    ap.add_argument("--given", choices=("season", "physics", "nothing"), default="season", help="globe: what stands beside the primitive equations: the errors that come back every year, or also "
                     "the part of the errors that the state of the air foretells (P + N, as in NeuralGCM)")
     ap.add_argument("--depth", type=float, nargs=2, default=(0.0, 0.0), metavar=("z", "T"), help="globe: over which depth, in sigma, the random eddies of the vorticity and "
                     "of the temperature stay alike (GlobeOps.eddies); 0: one eddy for the whole column")
@@ -538,6 +557,10 @@ def options():
 def parsed(ap):
     a = ap.parse_args()
     a.marks = tuple(a.marks if a.marks is not None else {"box": (0, 3, 6, 9), "globe": (0, 1, 2, 4, 7)}[a.where])
+    if a.finer:
+        a.given = "nothing"
+    if a.start_error is None:
+        a.start_error = 0.1 if a.finer else 1.0
     return a
 
 
