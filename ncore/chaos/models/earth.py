@@ -524,15 +524,16 @@ class GlobeOps:
         return new
 
     # how whole waves are born beside the living ones, the ``FORMS`` of ncore.chaos.equation (numbers, or traced in the search)
-    thin = loose = lean = hold = pace = even = free = place = 0.0
-    parts = leans = evens = placing = False  # what the births can do at all: differ from layer to layer, lean the other way, spread, choose their places
-    # what is known of the forms from ERA5's errors of one day (docs/chaos_loop.md, turns 15 to 19, 22, 25 and 32): where the search begins
-    measured = {"memory": 1.0, "thin": 1.0 / 0.55, "loose": 0.5, "lean": 0.6, "hold": 1.0, "pace": 1.0, "even": 0.3, "free": 1.0, "place": 0.3, "physics": 0.5, "chaos": 0.2, "mean": 0.27, "heat": 0.7}
+    thin = loose = lean = hold = pace = even = free = place = rise = late = bound = steep = drawn = 0.0
+    parts = leans = evens = placing = binds = steeps = draws = False  # what the births can do at all: differ from layer to layer, lean the other way, spread, choose their places
+    # what is known of the forms from ERA5's errors of one day (docs/chaos_loop.md, turns 15 to 19, 22, 25, 32 and 35): where the search begins
+    measured = {"memory": 1.0, "thin": 1.0 / 0.55, "loose": 0.5, "lean": 0.6, "hold": 1.0, "pace": 1.0, "even": 0.3, "free": 1.0, "place": 0.3, "rise": 2.7, "late": 1.0, "bound": 0.5, "steep": 0.5, "drawn": 0.5, "physics": 0.5, "chaos": 0.2, "mean": 0.27, "heat": 0.7}
 
     def able(self, forms):
         """These operators with births that can have the ``forms``."""
         new = copy.copy(self)
         new.parts, new.leans, new.evens, new.placing = "thin" in forms or "loose" in forms, "lean" in forms, "even" in forms or "free" in forms, "place" in forms
+        new.binds, new.steeps, new.draws = "bound" in forms, "steep" in forms, "drawn" in forms
         return new
 
     def made(self, **how):
@@ -725,14 +726,26 @@ class GlobeOps:
             chance = self.chance(jax.random.fold_in(key, 1))
         chance, wet = chance if self.heats else (chance, None)
         kinds = [(terms, None)] if chance is None else [([q for q in terms if q[1] is None], self.tied(chance)), ([q for q in terms if q[1] is not None], None)]
-        new = [jax.tree.map(lambda v: size(those) * v, self.rephased(key, x, nu)) for those, nu in kinds if those]  # noqa: B023
+        bind = self.balance if self.binds else lambda v: v
+        new = [jax.tree.map(lambda v: size(those) * v, bind(self.rephased(key, x, nu))) for those, nu in kinds if those]  # noqa: B023
         new = [self.placed(jax.tree.map(lambda *v: sum(v), *new), x)] if new and self.placing else new
+        new = [self.stretched(jax.tree.map(lambda *v: sum(v), *new), whole)] if new and self.draws else new
+        new = [self.strained(jax.tree.map(lambda *v: sum(v), *new), whole)] if new and self.steeps else new
         if means:
             push = sum(jax.nn.relu(c) for c in means) * root(h * self.m.step_time * epsilon)
             new.append(jax.tree.map(lambda v: push * v, self.on_the_mean(jax.random.fold_in(key, 2), x, chance)))
         if heats:
             new.append(self._state(T=sum(jax.nn.relu(c) for c in heats) * root(h * self.m.step_time) * self.latent(whole, wet)))
         return jax.tree.map(lambda *v: sum(v), *new)
+
+    def risen(self, key, x, terms, h, chance=None):
+        """The rising and sinking air that belongs to the births ``terms`` (alike at all scales) of the time ``h`` at its end: ``rise`` times the divergence that
+        living waves of their size have. Heat that is set free below the grid lifts the air rather than warming it, and the air that rises is at every moment
+        what the heating of that moment holds up (Sobel, Nilsson and Polvani 2001). So it is not put into the primitive equations as a push: without the heat they
+        spread it as gravity waves within hours, and of the divergence that ERA5's days have and nothing foretold a quarter is left when the day ends
+        (docs/chaos_loop.md, turn 35)."""
+        new = self.bear(key, x, terms, h, chance)
+        return primitive_equations.State(**{k: self.rise * new.divergence if k == "divergence" else jnp.zeros_like(getattr(new, k)) for k in WAVE})
 
     def on_the_mean(self, key, x, chance=None):
         """What waves of a new phase beside the travelling waves ``x`` do to the zonal mean per unit of time: -div([v* q~] + [v~ q*]) for the vorticity
@@ -761,6 +774,19 @@ class GlobeOps:
         heat = self.hz.to_modal(jnp.asarray(r.profile)[:, None, None] * mm * (raining.K_PER_MM * m.K / m.day))
         return self.hz.clip_wavenumbers(heat) * (m.l_axis > 0)  # the globe as a whole is not warmed by chance
 
+    def balance(self, new):
+        """The newborn eddies ``new`` with a temperature of which a part belongs to their wind (``carry``: thermal wind balance), so that the two parts correlate by
+        ``bound``. The energy in every layer and at every total wavenumber stays what it was. Air that is new keeps this balance in part: for ERA5's errors of a day
+        the correlation is 0.5 for waves of the size of cyclones. Without it, waves that are born shallow lose half of their wind to gravity waves within the day
+        (docs/chaos_loop.md, turn 37)."""
+        none = {k: jnp.zeros_like(getattr(new, k)) for k in WAVE}
+        T, its = new.temperature_variation, self.carry(primitive_equations.State(**{**none, "vorticity": new.vorticity})).temperature_variation
+        by = lambda a, b: (a * b * self.m.eddies).sum(-2, keepdims=True)  # noqa: E731
+        size, c = by(T, T), self.bound
+        its = its * root(size / (by(its, its) + 1e-30))
+        both = root(1.0 - c**2) * T + c * its
+        return primitive_equations.State(**{k: both * root(size / (by(both, both) + 1e-30)) if k == "temperature_variation" else getattr(new, k) for k in WAVE})
+
     near = 0.1256  # what counts as one place: a Gaussian of this width, in radii of the earth (800 km)
 
     def placed(self, new, x):
@@ -771,9 +797,42 @@ class GlobeOps:
         hz, m = self.hz, self.m
         u, v = spherical_harmonic.vor_div_to_uv_nodal(hz, x.vorticity, x.divergence)
         e = hz.to_nodal(hz.to_modal(jnp.tensordot(m.dsig, u**2 + v**2, 1)) * jnp.asarray(np.exp(-0.5 * m.l_axis * (m.l_axis + 1.0) * self.near**2), jnp.float32))
-        a = jnp.maximum(e, 0.02 * e.mean()) ** self.place
-        a = root(a / a.mean(-2, keepdims=True))
-        by = lambda f: hz.to_modal(a * hz.to_nodal(f)) * m.eddies  # noqa: E731
+        return self.laid(new, jnp.maximum(e, 0.02 * e.mean())[None] ** self.place)
+
+    def strained(self, new, x):
+        """The newborn eddies ``new`` put where the flow ``x`` strains itself: epsilon(x, t), the energy born at a place grows as the power ``steep`` of the
+        strain |S(x, t)| of the layer there, and its mean along the circle of latitude stays what it was. In the box of stage 1 the errors of a step are born
+        like that, in jumps where the flow strains itself (``BoxOps.places``); on the globe a day and a cell of 5.6 degrees have averaged most of it away
+        (docs/chaos_loop.md, turn 37)."""
+        L = self.look(x)
+        S2 = (L["ux"] - L["vy"]) ** 2 + (L["uy"] + L["vx"]) ** 2
+        return self.laid(new, (S2 / S2.mean(-2, keepdims=True) + 1e-3) ** (0.5 * self.steep))
+
+    def strain(self, z, d):
+        """``(ux - vy, uy + vx)`` of the winds with the vorticity ``z`` and the divergence ``d``: twice the strain that turns a circle into an ellipse."""
+        hz = self.hz
+        u, v = spherical_harmonic.vor_div_to_uv_nodal(hz, z, d)
+        return 2.0 * (self._dx(u) - v * self.tan) - hz.to_nodal(d), 2.0 * (self._dx(v) + u * self.tan) - hz.to_nodal(z)
+
+    def stretched(self, new, x):
+        """The newborn eddies ``new`` as what comes up from below the grid of the flow ``x`` (``BoxOps.laid``): a wave comes into sight where the flow draws it out, so
+        a new wave at the angle a from the axis on which the layer stretches there has the amplitude 1 + ``drawn`` cos 2a, in all variables. The wave's own strain knows its
+        angle: for a wind without divergence it is (-sin 2a', cos 2a') times the vorticity, a' the wave's angle from the east."""
+        c = self.drawn
+        s1, s2 = self.strain(x.vorticity, x.divergence)
+        S = root(s1**2 + s2**2)
+        s1, s2 = (v / (S + 1e-3 * S.mean((-1, -2), keepdims=True)) for v in (s1, s2))
+
+        def turned(q):
+            a, b = self.strain(q, jnp.zeros_like(q))
+            here = slice(None) if q.shape[0] > 1 else slice(-1, None)
+            return self.hz.to_modal(self.hz.to_nodal(q) + c * (s1[here] * b - s2[here] * a)) * self.m.eddies / root(1.0 + 0.5 * c**2)
+        return primitive_equations.State(**{k: turned(getattr(new, k)) for k in WAVE})
+
+    def laid(self, new, energy):
+        """The eddies ``new`` with their energy laid out along the circles of latitude as ``energy [layer or 1, lon, lat]`` says; the mean along the circle stays."""
+        hz, m, a = self.hz, self.m, root(energy / energy.mean(-2, keepdims=True))
+        by = lambda f: hz.to_modal((a if f.shape[0] > 1 else a[-1:]) * hz.to_nodal(f)) * m.eddies  # noqa: E731
         turn = lambda f: hz.laplacian(by(hz.inverse_laplacian(f)))  # noqa: E731
         return primitive_equations.State(vorticity=turn(new.vorticity), divergence=turn(new.divergence), temperature_variation=by(new.temperature_variation),
                                          log_surface_pressure=by(new.log_surface_pressure))

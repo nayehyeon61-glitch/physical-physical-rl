@@ -18,6 +18,7 @@ way round than in the atmosphere, where they are fed by heat and give to the jet
 """
 from __future__ import annotations
 
+import copy
 from typing import Any, NamedTuple
 
 import jax
@@ -226,6 +227,39 @@ class BoxOps:
         """[k] how fast the eddies of every wavenumber turn over now, per unit of time: what makes epsilon a function of time."""
         return self.m.turns(x) / self.m.step_time if self.held is None else self.held
 
+    steep = drawn = 0.0
+    measured = {"steep": 1.5, "drawn": 1.0}  # where a search begins (docs/chaos_loop.md, turns 37 and 38)
+    placing = draws = False
+
+    def able(self, forms):
+        """These operators with births that can have the ``forms``: here they can be stronger where the flow strains itself, and have their waves drawn out by it."""
+        new = copy.copy(self)
+        new.placing, new.draws = "steep" in forms, "drawn" in forms
+        return new
+
+    def made(self, **how):
+        """These operators with births of these forms."""
+        new = copy.copy(self)
+        new.__dict__.update(how)
+        return new
+
+    def laid(self, xi, x):
+        """White noise ``xi [x, y]`` laid out as what comes up from below the grid of the flow ``x``. An eddy that is smaller than a cell comes into sight only where the
+        flow draws its waves out: the wavenumber k of an eddy that the strain S carries along changes at the rate -k.S.k / |k|, and across the edge of what the grid
+        resolves only those characteristics come in on which it falls. Their waves stand along the axis on which the flow stretches. So a wave at the angle a from this axis has
+        the amplitude 1 + ``drawn`` cos 2a, and the energy that is born at a place grows with the power ``steep`` of |S(x, t)|. The mean energy stays what it was. What the
+        coarse grid misses in a step is like that and grows by a half in the next step; noise that knows neither the place nor the axis loses a tenth
+        (docs/chaos_loop.md, turns 37 and 38)."""
+        a, g = self.look(x), self.g
+        s1, s2 = a["ux"] - a["vy"], a["uy"] + a["vx"]
+        S2 = s1**2 + s2**2
+        if self.draws:  # cos 2a of every wave: cos 2(its angle) and sin 2(its angle) beside those of the axis
+            f, K2 = g.fft(xi), jnp.maximum(g.K2, 1e-12)
+            turn = s1 * g.ifft(f * (g.KX**2 - g.KY**2) / K2) + s2 * g.ifft(f * 2.0 * g.KX * g.KY / K2)
+            xi = (xi + self.drawn * turn / jnp.sqrt(S2 + 1e-6 * S2.mean() + 1e-30)) / jnp.sqrt(1.0 + 0.5 * self.drawn**2)
+        w = (S2 / S2.mean() + 1e-3) ** (0.5 * self.steep) if self.placing else jnp.ones_like(S2)
+        return A.root(w / w.mean()) * xi
+
     def renew(self, key, x, ren, h, quiet=False):
         """Every eddy forgets a share of itself and a random one of the same size takes its place (``Earth.kick``)."""
         top, turn = self.m.shell.max() + 1, self.turn(x)
@@ -233,7 +267,8 @@ class BoxOps:
         rate = sum(jax.nn.relu(c) ** 2 * k**p for c, p in ren["z"]) * turn
         size = A.root(jnp.zeros(top).at[self.shell].add(jnp.abs(x) ** 2 * self.eddies) / self.count)  # rms coefficient in the shell
         keep = jnp.exp(-rate * h)
-        xi = self.g.fft(jax.random.normal(key, (self.g.nx, self.g.ny))) / self.g.nx
+        xi = jax.random.normal(key, (self.g.nx, self.g.ny))
+        xi = self.g.fft(self.laid(xi, x) if self.placing or self.draws else xi) / self.g.nx
         new = 0.0 if quiet else (A.root(1.0 - keep**2) * size)[self.shell]
         return (self.eddies * ((keep[self.shell] - 1.0) * x + new * xi)).astype(x.dtype)
 

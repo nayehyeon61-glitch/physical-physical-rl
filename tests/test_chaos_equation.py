@@ -60,6 +60,61 @@ def test_a_renewal_keeps_the_energy_and_a_viscosity_takes_it(box):
     assert e(change(law(eq, visc_strain=0.05))) < 0.999 * before
 
 
+def test_a_front_is_smoothed_only_across_the_line_that_the_flow_draws_together(box):
+    m, eq, states = box
+    rng = np.random.default_rng(0)
+    a, g = {k: rng.normal(size=500) for k in ("ux", "uy", "vx", "vy")}, rng.normal(size=(2, 500))  # any flow, also one that spreads or gathers the air
+    S = np.moveaxis(np.array([[a["ux"], (a["uy"] + a["vx"]) / 2], [(a["uy"] + a["vx"]) / 2, a["vy"]]]), 2, 0)
+    rate, line = np.linalg.eigh(S)
+    want = np.einsum("nik,nk,njk,jn->in", line, np.minimum(rate, 0.0), line, g)
+    assert np.allclose(eq.closing(a, g), want, atol=1e-4)
+    x = states[7]
+    L = eq.ops.look(x)
+    assert float((L["z"][:2] * eq.closing(L, L["z"][:2])).sum(0).max()) < 1e-3  # nowhere does it make a gradient steeper
+    z = lambda y: float((m.grid.ifft(y) ** 2).mean())  # noqa: E731
+    d = eq.change(x, x, law(eq, front=0.1))
+    assert z(x + d) < z(x)
+    assert np.allclose(z(x + d) - z(x), 2 * 0.1 * eq.h * eq.ops.delta**2 / 12 * float((L["z"][:2] * eq.closing(L, L["z"][:2])).sum(0).mean()), rtol=0.05)
+
+
+def test_new_eddies_come_where_the_flow_strains_itself(box):
+    """born.steep: the energy that is born at a place grows as this power of the strain there, and over the whole box as much is born as before."""
+    m, eq, states = box
+    x = states[3]
+    a = eq.ops.look(x)
+    S = jnp.sqrt((a["ux"] - a["vy"]) ** 2 + (a["uy"] + a["vx"]) ** 2)
+    ops = eq.ops.able({"steep"})
+    born = lambda c: jax.vmap(lambda k: m.grid.ifft(ops.made(steep=c).renew(k, x, {"z": [(0.4, 8)]}, m.step_time) - ops.renew(k, x, {"z": [(0.4, 8)]}, m.step_time, quiet=True)) ** 2)(  # noqa: E731
+        jax.random.split(jax.random.key(1), 3000)).mean(0)
+    even, put = born(0.0), born(2.0)
+    calm, wild = S < jnp.quantile(S, 0.2), S > jnp.quantile(S, 0.8)
+    ratio = lambda e: float(e[wild].mean() / e[calm].mean())  # noqa: E731
+    assert abs(ratio(even) - 1.0) < 0.1 and ratio(put) > 2.0, (ratio(even), ratio(put))
+    np.testing.assert_allclose(put.mean(), even.mean(), rtol=0.05)
+    assert "z:born.steep" in eq.term_names
+
+
+def test_new_eddies_stand_where_the_flow_draws_them_out(box):
+    """born.drawn: the gradient of what is born lies along the axis on which the flow stretches (its waves will grow longer), and as much is born as without it."""
+    m, eq, states = box
+    x, g = states[3], m.grid
+    a = eq.ops.look(x)
+    s1, s2 = a["ux"] - a["vy"], a["uy"] + a["vx"]
+    S, noise = jnp.sqrt(s1**2 + s2**2), jax.random.normal(jax.random.key(1), (400, g.nx, g.ny))
+
+    def shape(c):
+        def one(xi):
+            f = g.fft(eq.ops.able({"drawn"}).made(drawn=c).laid(xi, x)) * eq.ops.eddies
+            gx, gy = g.ifft(g.dx(f)), g.ifft(g.dy(f))
+            along = ((gx**2 - gy**2) * s1 + 2 * gx * gy * s2) / S  # the energy along the axis of stretching without that along the axis of compression
+            return jnp.stack([(gx**2 + gy**2).mean(), along.mean(), (g.ifft(f) ** 2).mean()])
+        return np.asarray(jax.vmap(one)(noise).mean(0))
+    even, drawn, wrong = shape(0.0), shape(1.0), shape(-1.0)
+    ratio = lambda q: (q[0] - q[1]) / (q[0] + q[1])  # noqa: E731  for waves much shorter than those of the flow 0.2 and 5
+    assert abs(ratio(even) - 1.0) < 0.05 and ratio(drawn) < 0.5 and ratio(wrong) > 2.0, (ratio(even), ratio(drawn), ratio(wrong))
+    np.testing.assert_allclose(drawn[2], even[2], rtol=0.05)
+
+
 def test_the_slow_part_is_a_running_mean(box):
     m, eq, states = box
     pairs = eq.pairs(states, m.step_time)

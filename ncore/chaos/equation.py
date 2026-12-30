@@ -11,6 +11,10 @@ and times with the rate S at which the flow strains itself. So an equation found
                  expansion in the filter's width (Leonard 1974; Clark et al. 1979), of the parts a and b of the flow
     grad4        -div( Delta^4 / 288  d_kl u  d_kl q )             the second order, which carries the transfer of energy
                  between the scales that the first lacks (Jakhar, Guan & Hassanzadeh 2025)
+    front         -div( Delta^2 / 12  S-  grad q )                 the part of grad2 that works only where the flow draws the air together (S-: the
+                 strain with its negative eigenvalues alone), and only across the front that this makes: there gradients steepen until
+                 the grid no longer holds them. Along the front and where the flow spreads it does nothing, so the variance of q never
+                 grows by it, which is the entropy condition of a shock (Evans, ch. 3.4 and 11.4; Balarac et al. 2012)
     visc.R[b]     div( Delta^2 R  grad q_b )                       eddy viscosity with the rate R
     hyper.R      -lap( Delta^4 / pi^2 R  lap q )                   the same for the smallest scales (at k_c as strong as visc.R)
     adv[ab]      -u_a . grad q_b                                   more (or less) of an interaction that P has already
@@ -67,8 +71,13 @@ FORMS = {"memory": "steps of the environment that the births alike at all scales
          "pace": "epsilon(t): all births are large or small together, as the power c of the rate at which the day's waves turn, rise and sink",
          "even": "the births' energy at a height and a latitude goes with the power 1 - c of the living waves' energy there",
          "free": "waves are born the sooner the less the earth's rotation holds them: the share of the living energy that is born goes with (|sin latitude| + 1/2)^-c",
-         "place": "the births' energy along a circle of latitude goes with the power c of the living waves' energy there"}
-SHARES = ("loose", "lean", "even")  # those that cannot be more than 1
+         "place": "the births' energy along a circle of latitude goes with the power c of the living waves' energy there",
+         "rise": "the air that heat hidden below the grid lifts: when a step ends the births alike at all scales (birth.all) have c times the divergence of living waves on top",
+         "late": "the share of all births that comes in at the end of a step, when the given equations are done: part of what is new in a day has lived for hours only",
+         "bound": "how much of the births' temperature belongs to their wind by the balance of the two: the correlation of the two parts",
+         "steep": "epsilon(x, t): the births' energy at a place goes with the power c of the rate at which the flow strains itself there, and its mean stays what it is",
+         "drawn": "what is born stands where the flow draws its waves out: the amplitude of a new wave at the angle a from the axis of stretching is 1 + c cos 2a"}
+SHARES = ("loose", "lean", "even", "late", "bound", "drawn")  # those that cannot be more than 1
 APART = ("mean", "heat")  # births that are no waves: birth.mean, birth.heat
 # what the members of an ensemble have of their own: the coefficient of own.*, 0 for all alike
 OWN = {"physics": "the members' learnt physics differ by c times as much as those that separate parts of the years teach (``ncore.chaos.wide.Versions``)",
@@ -76,7 +85,7 @@ OWN = {"physics": "the members' learnt physics differ by c times as much as thos
 
 
 class Term(NamedTuple):
-    kind: str  # grad2, grad4, visc, hyper, adv, fric, die | renew, kick, birth | born, own
+    kind: str  # grad2, grad4, front, visc, hyper, adv, fric, die | renew, kick, birth | born, own
     rate: str = ""  # one, strain, leith, fast, or the power of ``renew``, ``birth`` and ``die`` (or birth.all, birth.mean, birth.heat), or one of the ``FORMS`` or of ``OWN``
     part: str = "a"  # of the flow; two letters where a wind meets a gradient
     of: str = "z"  # the field whose equation it stands in: z vorticity, T temperature
@@ -99,14 +108,16 @@ class Term(NamedTuple):
         if self.kind == "born":
             return {"memory": "| ξ goes on for {c} steps", "thin": "| ξ of two layers alike as exp(−{c} |Δ ln σ|)", "loose": "| {c} of the temperature's ξ its own",
                     "lean": f"| {{c}} of {q}̃* leans against the shear", "hold": "| births as (Eₖ/Ēₖ)^(1−{c})", "pace": "| births as (√(ζ*δ*)/usual)^{c}",
-                    "even": "| births as e(σ, φ)^(1−{c})", "free": "| births as (|sin φ| + ½)^(−{c})", "place": "| births as e(λ, φ)^{c}"}[self.rate]
+                    "even": "| births as e(σ, φ)^(1−{c})", "free": "| births as (|sin φ| + ½)^(−{c})", "place": "| births as e(λ, φ)^{c}",
+                    "rise": "| {c} D of living waves with the births alike at all scales, at every moment",
+                    "late": "| {c} of the births at the end of a step", "bound": f"| {q}̃* and T̃* in thermal wind balance to {{c}}", "steep": "| births as (|S(x, t)|/S)^{c}"}[self.rate]
         if self.kind == "own":
             return {"physics": "+ {c} Nᵢ(x)", "chaos": "| εᵢ = exp({c} ηᵢ − {c}²/2)"}[self.rate]
         if self.rate == "heat":
             return "+ {c} (L/c_p) h(σ) √(k R(x)^1.6) ξ"
         if self.rate == "mean":
             return f"− {{c}} ∂ᵧ([v* {q}̃*] + [ṽ* {q}*])"
-        return {"grad2": f"− {{c}} ∇·(Δ²/12 ∂ₖ{sub('u', a)} ∂ₖ{sub(q, b)})", "grad4": f"− {{c}} ∇·(Δ⁴/288 ∂ₖₗu ∂ₖₗ{q})",
+        return {"front": f"− {{c}} ∇·(Δ²/12 S⁻∇{q})", "grad2": f"− {{c}} ∇·(Δ²/12 ∂ₖ{sub('u', a)} ∂ₖ{sub(q, b)})", "grad4": f"− {{c}} ∇·(Δ⁴/288 ∂ₖₗu ∂ₖₗ{q})",
                 "visc": f"+ {{c}} ∇·(Δ² {R} ∇{sub(q, b)})", "hyper": f"− {{c}} ∇²(Δ⁴/π² {R} ∇²{q})", "adv": f"− {{c}} {sub('u', a)}·∇{sub(q, b)}",
                 "fric": f"− {{c}} S {sub(q, a)}", "renew": f"− r {q}* + √(2r) |{q}ₖ| ξ,  r = {{c}}² Rₖ (k/k_c)^{self.rate}",
                 "die": f"− {{c}} Rₖ (k/k_c)^{self.rate} {q}*",
@@ -121,14 +132,14 @@ def vocabulary(of=("z",), second: bool = True, births: bool = False) -> tuple:
     out = []
     for q in of:
         t = lambda *a: Term(*a, of=q)  # noqa: E731
-        out += [t("grad2", "", p) for p in ("aa", "ss", "ff", "fs")] + ([t("grad4", "", "aa")] if second else [])
+        out += [t("grad2", "", p) for p in ("aa", "ss", "ff", "fs")] + ([t("grad4", "", "aa")] if second else []) + [t("front", "", "a")]
         out += [t("visc", r, p) for r, p in (("one", "a"), ("strain", "a"), ("leith", "a"), ("fast", "a"), ("fast", "s"), ("strain", "f"))]
         out += [t("hyper", "one", "a"), t("hyper", "strain", "a")]
         out += [t("adv", "", p) for p in ("ff", "fs", "sf")]
         out += [t("fric", "", p) for p in ("m", "e", "s", "f")]
         out += [t("renew", p, "e") for p in ("0", "2", "4", "8")] + [t("kick", "one", "a"), t("kick", "strain", "a")]
     return tuple(out) + ((Term("birth", "all", "e"),) + tuple(Term(kind, p, "e") for kind in ("birth", "die") for p in ("0", "2", "4", "8")) + tuple(Term("born", f, "e") for f in FORMS) + tuple(Term("own", f, "a") for f in OWN)
-                         + (Term("birth", "mean", "e"), Term("birth", "heat", "a", of="T")) if births else ())
+                         + (Term("birth", "mean", "e"), Term("birth", "heat", "a", of="T")) if births else (Term("born", "steep", "e"), Term("born", "drawn", "e")))
 
 
 def recorded(found: dict) -> dict:
@@ -304,6 +315,16 @@ class WithEquation:
     def _stress(rate, g):
         return rate * root(g[0] ** 2 + g[1] ** 2)
 
+    @staticmethod
+    def closing(a, g):
+        """``[2, ..]`` S- g: what the part of the strain that draws the air together does to the gradient ``g``. S- is the strain (grad u + grad u^T) / 2 with
+        its negative eigenvalues alone; in a flow without divergence it is one direction with the rate -|S| / 2 and nothing across it."""
+        mean, half, cross = (a["ux"] + a["vy"]) / 2.0, (a["ux"] - a["vy"]) / 2.0, (a["uy"] + a["vx"]) / 2.0
+        r = root(half**2 + cross**2)
+        low, high = jnp.minimum(mean - r, 0.0), jnp.minimum(mean + r, 0.0)
+        same, turn = (high + low) / 2.0, (high - low) / (2.0 * jnp.maximum(r, 1e-20))
+        return jnp.stack([same * g[0] + turn * (half * g[0] + cross * g[1]), same * g[1] + turn * (cross * g[0] - half * g[1])])
+
     def _rates(self, a, f, name):
         ops = self.ops
         strain = root((a["ux"] - a["vy"]) ** 2 + (a["uy"] + a["vx"]) ** 2)
@@ -333,6 +354,8 @@ class WithEquation:
             elif t.kind == "grad4":
                 g = a[q]
                 add(F, q, ci * h * D**4 / 288.0 * jnp.stack([a["uxx"] * g[2] + 2.0 * a["uxy"] * g[3] + a["uyy"] * g[4], a["vxx"] * g[2] + 2.0 * a["vxy"] * g[3] + a["vyy"] * g[4]]))
+            elif t.kind == "front":
+                add(F, q, ci * h * D**2 / 12.0 * self.closing(a, a[q]))
             elif t.kind == "visc":
                 add(F, q, -ci * h * D**2 * rates[t.rate] * part[t.part][q][:2])
             elif t.kind == "hyper":
@@ -378,16 +401,33 @@ class WithEquation:
         day = copy.copy(self.today(p, c)[0])
         day.h, day.kinds = self.h * self.n_eq, ("kick", "renew", "birth")
         d = day.change(s.x, s.slow, c, key)
+        if "rise" in self.forms:
+            d = jax.tree.map(jnp.add, d, day.risen(s.x, c, key, None))
         if any(t.kind == "renew" for t in self.terms):  # a renewal also forgets, which is no birth
             day.quiet, day.kinds = True, ("renew",)
             d = jax.tree.map(jnp.subtract, d, day.change(s.x, s.slow, c, key))
         return d
+
+    def risen(self, x, c, key, chance):
+        """The air that rises and sinks at the end of a step because of what was born in it alike at all scales (born.rise)."""
+        terms = [(c[i], None) for i, t in enumerate(self.terms) if t.kind == "birth" and t.rate == "all"]
+        return self.ops.risen(jax.random.fold_in(key, 10**6 + 1), x, terms, self.h * (1 if self.kinds else self.n_eq), chance)
+
+    def late(self, s, x, c, key):
+        """The births that come in at the end of a step (born.late), into the state ``x`` that the given equations have made of ``s``."""
+        day = copy.copy(self)
+        day.h, day.kinds = self.h * self.n_eq, ("birth",)
+        return day.change(x, s.slow, c, key, s.born)
 
     def step(self, s, p, a=None, key=None):
         """One step of the environment: the terms and the given equations by turns, each for the time ``h``."""
         c = jnp.zeros(self.n_terms) if a is None else self.mine(jnp.asarray(a) * self.term_scale, s.own)
         today, how = self.today(p, c)
         forget = float(np.exp(-self.h / self.tau))
+        whole = c
+        if "late" in how:
+            waves = jnp.asarray([t.kind == "birth" and t.rate != "heat" for t in self.terms])  # the rain's heat is what the given equations make air rise with
+            c, end = jnp.where(waves, c * root(1.0 - how["late"]), c), jnp.where(waves, c * root(how["late"]), 0.0)
         keys = jax.random.split(jax.random.key(0) if key is None else key, self.n_eq)
         if "memory" in how:
             lasts = self.ops.goes_on(how["memory"]) if hasattr(self.ops, "goes_on") else how["memory"]
@@ -411,6 +451,9 @@ class WithEquation:
         last, own, s = s.last, s.own, jax.lax.scan(one, Pair(s.x, s.slow, s.sway, s.born), keys)[0]
         physics = () if own is None or own.shape[0] < 2 or "physics" not in self.owns else (c[self.owns["physics"]] * own[1:],)
         x = self.ops.finish(s.x, p, *physics) if hasattr(self.ops, "finish") else s.x
+        if key is not None:
+            new = ([today.late(s, x, end, jax.random.fold_in(keys[-1], 1))] if "late" in how else []) + ([today.risen(x, whole, keys[-1], s.born)] if "rise" in how else [])
+            x = jax.tree.map(lambda *v: sum(v), x, *new)
         if last is not None and self.lasts is not None:  # what goes on of the errors that were there at the start
             last = self.lasts * last
             x = jax.tree.map(jnp.add, x, self.model.unflat(last))

@@ -459,6 +459,143 @@ def test_births_can_be_spread_over_the_heights_and_the_latitudes(earth):
         assert -1.15 < np.polyfit(held, share, 1)[0] < (-0.5, -0.85)[i], np.polyfit(held, share, 1)  # the factor is laid on the vorticity: the wind around it reaches further
 
 
+def test_births_lift_the_air(earth):
+    """With born.rise a step ends as without it but for the divergence, which has ``rise`` times that of the births alike at all scales on top; what is born in the step
+    before the given equations move it (``newborn``) has it too."""
+    from ncore.chaos import equation as Q
+    from ncore.chaos.models.earth import WAVE, EarthParams, GlobeOps
+    m, att, _ = earth
+    turn = jnp.linspace(0.0, 6.0, len(att.track))
+    context = jnp.stack([jnp.sin(turn), jnp.cos(turn)], -1)
+    p, x, key = EarthParams()._replace(context=context[5]), jax.tree.map(lambda v: v[5], att.states), jax.random.key(3)
+    terms = tuple(t for t in Q.vocabulary(("z", "T"), second=False, births=True) if t.name in ("z:birth.all", "z:birth.4", "z:born.memory", "z:born.rise"))
+    eq = Q.WithEquation(m, GlobeOps(m, m.substeps), terms, 5.0 * m.day, m.substeps)
+    eq.ops.births(waves=40.0, learnt=lambda: (att.states, context))
+    a = {"z:birth.all": 0.1, "z:birth.4": 0.2, "z:born.memory": 1.0}
+    with_ = lambda rise, **more: np.array([{**a, "z:born.rise": rise, **more}[t.name] for t in terms], np.float32)  # noqa: E731
+    s = eq.wake(key, Q.Pair(x, x))
+    for made in (jax.jit(lambda c: eq.step(s, p, c, key).x), jax.jit(lambda c: eq.newborn(s, p, c, key))):
+        plain, once, twice = (made(with_(r)) for r in (0.0, 1.0, 2.0))
+        for k in WAVE:
+            d1, d2 = (np.asarray(getattr(v, k) - getattr(plain, k)) for v in (once, twice))
+            if k != "divergence":
+                assert np.all(d1 == 0.0)
+            else:
+                assert np.abs(d1).max() > 0.0
+                np.testing.assert_allclose(d2, 2.0 * d1, atol=1e-3 * np.abs(d2).max())
+    only = jax.jit(lambda c: eq.newborn(s, p, c, key))
+    more, less = (np.asarray(only(with_(r, **{"z:birth.4": 0.0})).divergence) for r in (1.0, 0.0))
+    np.testing.assert_allclose(more, 2.0 * less, atol=1e-3 * np.abs(more).max())  # one time as much on top
+
+
+def test_births_can_come_in_at_the_end_of_a_step(earth):
+    """With born.late = 1 a step is the step without births and then the births of the whole step, with 0 it is as without the term; the rain's heat, which the given
+    equations have to make air rise with, does not wait."""
+    from ncore.chaos import equation as Q
+    from ncore.chaos.models.earth import WAVE, EarthParams, GlobeOps
+    m, att, _ = earth
+    turn = jnp.linspace(0.0, 6.0, len(att.track))
+    context = jnp.stack([jnp.sin(turn), jnp.cos(turn)], -1)
+    p, x, key = EarthParams()._replace(context=context[5]), jax.tree.map(lambda v: v[5], att.states), jax.random.key(3)
+
+    def equation(names):
+        terms = tuple(t for t in Q.vocabulary(("z", "T"), second=False, births=True) if t.name in names)
+        eq = Q.WithEquation(m, GlobeOps(m, m.substeps), terms, 5.0 * m.day, m.substeps)
+        eq.ops.births(waves=40.0, learnt=lambda: (att.states, context))
+        run = jax.jit(lambda c: eq.step(eq.wake(key, Q.Pair(x, x)), p, c, key).x)
+        return lambda **law: run(np.array([law.get(t.name[2:].replace(".", "_"), 0.0) for t in terms], np.float32))
+
+    plain, able = equation(("z:birth.4", "z:die.8", "z:born.memory")), equation(("z:birth.4", "z:die.8", "z:born.memory", "z:born.late"))
+    law = dict(birth_4=0.3, die_8=1.0, born_memory=1.0)
+    same = lambda a, b, tol: [np.testing.assert_allclose(np.asarray(getattr(a, k)), np.asarray(getattr(b, k)), atol=tol * float(jnp.abs(getattr(b, k)).max())) for k in WAVE]  # noqa: E731
+    same(able(**law), plain(**law), 1e-6)
+    quiet, late, half = able(**{**law, "birth_4": 0.0}), able(**law, born_late=1.0), able(**law, born_late=0.25)
+    d, d4 = (np.asarray(v.vorticity - quiet.vorticity) for v in (late, able(**{**law, "birth_4": 0.6}, born_late=1.0)))
+    assert np.abs(d).max() > 0.0
+    np.testing.assert_allclose(d4, 2.0 * d, atol=1e-3 * np.abs(d4).max())  # nothing has moved them: twice the strength is twice the wave
+    assert np.abs(np.asarray(half.vorticity - quiet.vorticity)).max() > 0.0
+
+
+def test_newborn_waves_can_have_the_temperature_of_their_wind(earth):
+    """born.bound ties the newborn temperature to the wind by thermal wind balance, to the correlation asked for; how much there is of it in every layer and at every total
+    wavenumber stays, and so does the wind."""
+    from ncore.chaos.models.earth import WAVE, EarthParams, GlobeOps
+    m, att, _ = earth
+    turn = jnp.linspace(0.0, 6.0, len(att.track))
+    context = jnp.stack([jnp.sin(turn), jnp.cos(turn)], -1)
+    ops = GlobeOps(m, 1)
+    ops.births(waves=40.0, learnt=lambda: (att.states, context))
+    ops, x = ops.at(EarthParams()._replace(context=context[5])), jax.tree.map(lambda v: v[5], att.states)
+    by = lambda a, b: np.asarray((a * b * m.eddies).sum(-2))  # noqa: E731
+    loose = ops.rephased(jax.random.key(2), x)
+    its = ops.carry(type(loose)(**{k: loose.vorticity if k == "vorticity" else jnp.zeros_like(getattr(loose, k)) for k in WAVE})).temperature_variation
+    held = by(loose.temperature_variation, loose.temperature_variation) > 1e-12
+    for c in (0.0, 1.0):
+        tied = ops.able({"bound"}).made(bound=c).balance(loose)
+        for k in WAVE:
+            if k != "temperature_variation":
+                np.testing.assert_array_equal(getattr(tied, k), getattr(loose, k))
+        T = tied.temperature_variation
+        np.testing.assert_allclose(by(T, T)[held], by(loose.temperature_variation, loose.temperature_variation)[held], rtol=1e-3)
+        r = by(T, its) / np.sqrt(by(T, T) * by(its, its) + 1e-30)
+        r0 = by(loose.temperature_variation, its) / np.sqrt(by(loose.temperature_variation, loose.temperature_variation) * by(its, its) + 1e-30)
+        np.testing.assert_allclose(r[held], 1.0 if c else r0[held], atol=1e-3)
+
+
+def test_births_can_go_where_the_flow_strains_itself(earth):
+    """born.steep on the globe: the energy that is born in a layer grows along the circle of latitude with the strain there, and its mean along the circle stays."""
+    from dinosaur import spherical_harmonic
+
+    from ncore.chaos.models.earth import EarthParams, GlobeOps
+    m, att, _ = earth
+    turn = jnp.linspace(0.0, 6.0, len(att.track))
+    context = jnp.stack([jnp.sin(turn), jnp.cos(turn)], -1)
+    ops = GlobeOps(m, 1)
+    ops.births(waves=40.0, learnt=lambda: (att.states, context))
+    ops, x = ops.at(EarthParams()._replace(context=context[5])), jax.tree.map(lambda v: v[5], att.states)
+    L, w = ops.look(x), jnp.asarray(m.w_lat)
+    S = jnp.sqrt((L["ux"] - L["vy"]) ** 2 + (L["uy"] + L["vx"]) ** 2)
+
+    def born(c):
+        put = ops.able({"steep"}).made(steep=c)
+
+        def one(k):
+            b = put.bear(k, x, [(0.1, None)], m.day)
+            return sum(q**2 for q in spherical_harmonic.vor_div_to_uv_nodal(m.coords.horizontal, b.vorticity, b.divergence))
+        return jax.lax.map(one, jax.random.split(jax.random.key(4), 400), batch_size=50).mean(0)
+    even, put = born(0.0), born(1.0)
+    a = jnp.log(S + 1e-3 * S.mean()) - jnp.log(S + 1e-3 * S.mean()).mean(-2, keepdims=True)
+    slope = lambda v: float(((jnp.log(v) - jnp.log(v).mean(-2, keepdims=True)) * a * w).sum() / (a**2 * w).sum())  # noqa: E731
+    assert abs(slope(even)) < 0.06 and slope(put) > 0.3, (slope(even), slope(put))
+    np.testing.assert_allclose((put * w).sum(), (even * w).sum(), rtol=0.08)
+
+
+def test_newborn_waves_can_stand_where_the_flow_draws_them_out(earth):
+    """born.drawn on the globe: the gradient of the newborn vorticity turns to the axis on which the layer stretches, and as much is born as without it."""
+    from ncore.chaos.models.earth import GlobeOps
+    m, att, _ = earth
+    ops, x, hz = GlobeOps(m, 1), jax.tree.map(lambda v: v[5], att.states), m.coords.horizontal
+    s1, s2 = ops.strain(x.vorticity, x.divergence)
+    L = ops.look(x)
+    np.testing.assert_allclose(s1, L["ux"] - L["vy"], atol=1e-4 * float(jnp.abs(s1).max()))
+    np.testing.assert_allclose(s2, L["uy"] + L["vx"], atol=1e-4 * float(jnp.abs(s2).max()))
+    S, w, small = jnp.sqrt(s1**2 + s2**2), jnp.asarray(m.w_lat), np.asarray(m.l_axis) >= 10
+
+    def shape(c):
+        def one(k):
+            z = jax.random.normal(k, x.vorticity.shape) * m.eddies * small
+            none = jnp.zeros_like
+            new = ops.able({"drawn"}).made(drawn=c).stretched(type(x)(vorticity=z, divergence=none(z), temperature_variation=none(z), log_surface_pressure=none(x.log_surface_pressure)), x).vorticity
+            gx, gy = (hz.to_nodal(q) * ops.sec for q in hz.cos_lat_grad(new))
+            along = ((gx**2 - gy**2) * s1 + 2 * gx * gy * s2) / S
+            return jnp.stack([((gx**2 + gy**2) * w).sum(), (along * w).sum(), (new**2).sum()])
+        return np.asarray(jax.lax.map(one, jax.random.split(jax.random.key(1), 60), batch_size=20).mean(0))
+    even, drawn = shape(0.0), shape(1.0)
+    ratio = lambda q: (q[0] - q[1]) / (q[0] + q[1])  # noqa: E731
+    assert abs(ratio(even) - 1.0) < 0.05 and ratio(drawn) < 0.45, (ratio(even), ratio(drawn))  # 0.2 for waves much shorter than those of the flow
+    np.testing.assert_allclose(drawn[2], even[2], rtol=0.1)
+
+
 def test_births_over_a_depth_are_as_strong(earth):
     """Births that differ from layer to layer have in every layer the wind and the temperature that they have through the whole column; the winds of two
     layers are as much less alike as ``thin`` says, and they carry the more heat the less of the temperature is its own (``loose``)."""
