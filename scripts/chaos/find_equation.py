@@ -45,6 +45,7 @@ READ = ("r_track", "r_energy", "r_cycle", "r_scale", "r_geometry", "r_wave", "r_
 class Problem:
     """The given equations with the vocabulary under them, the attractor that rewards and the one that tests."""
     book = {}  # closures with the constants of the literature, for the test: {name: {term: strength}}
+    given = None  # box: the given equations, whose step is taken off before the shape of what is new is looked at (``shaped``)
 
     def __init__(self, eq, p, att, learn, test, fit, bands, a):
         self.eq, self.p, self.att, self.learn, self.test, self.fit, self.bands, self.a = eq, p, att, learn, test, fit, bands, a
@@ -210,17 +211,67 @@ def shaped(pb, a, run):
     starts = jax.vmap(lambda x: Q.Pair(x, x))(b.states)
     keys = jax.random.split(jax.random.key(17), (len(b.rows), a.born_draws))
 
+    def made(s, p, c, k):  # the globe: what is born beside a state; the box: all that the equation adds to the given ones in a step
+        if pb.given is None:
+            return eq.ops.shape(eq.newborn(s, p, c, k))
+        plain = pb.given.step(s.x, p)
+        return eq.ops.shape(jax.tree.map(jnp.subtract, eq.step(s, p, c, k).x, plain))
+
     @jax.jit
     def look(c):
-        return jax.lax.map(lambda q: jax.vmap(lambda k: eq.ops.shape(eq.newborn(q[0], q[1], c, k)))(q[2]), (starts, now, keys), batch_size=8)
+        return jax.lax.map(lambda q: jax.vmap(lambda k: made(q[0], q[1], c, k))(q[2]), (starts, now, keys), batch_size=8)
 
     def f(c, keys, starts):
         ret, info = run(c, keys, starts)
         c = np.asarray(c)
-        kinds = [generate.born_alike(b, look(jnp.asarray(q, jnp.float32))) if np.any(q[eq.random]) else dict.fromkeys(b.shape, 0.0) for q in (c if c.ndim == 2 else c.mean(1))]
+        some = lambda q: np.any(q[eq.random]) or pb.given is not None  # noqa: E731
+        kinds = [generate.born_alike(b, look(jnp.asarray(q, jnp.float32))) if some(q) else dict.fromkeys(b.shape, 0.0) for q in (c if c.ndim == 2 else c.mean(1))]
         r = np.array([np.mean(list(q.values())) for q in kinds])[:, None, None]
         half = 0.5 * (r - info["r_change"]) * info["alive"]  # [B, E, H]
         return ret + half.sum(-1) / 3.0, {**info, "r_change": info["r_change"] + half, "reward": info["reward"] + half / 3.0, "kinds": kinds}
+
+    return f
+
+
+def voted(pb, a, run, begin, say, least: float = 1e-3):
+    """``run`` with the parts of the reward weighed by how sure they are. What a term does to the shape of the births is seen at once in what a step adds at every place, and hardly in the forecasts
+    of a few starts, whose chance is ten times as large; in the plain sum of the parts the chance of the forecasts decides. So every part has a vote in units of its own error: the
+    standard error, over the starts (over the states), of its difference between nearly equal equations, those of ``begin`` with strengths some per cent apart. A part that hardly has an error
+    (the balances of the box) would outvote the others with differences that mean nothing, so none is taken to be surer than ``least``, a thousandth of its range. The return is the sum of the
+    votes over the square root of their number: 1 is about one standard error of the whole."""
+    eq, b = pb.eq, pb.births
+    now = jax.vmap(lambda i: generate._params(pb.p, pb.att, i))(jnp.asarray(b.rows))
+    keys_b = jax.random.split(jax.random.key(17), (len(b.rows), a.born_draws))
+
+    @jax.jit
+    def look(c):
+        def one(q):
+            x, p, ks = q
+            plain = pb.given.step(x, p)
+            return jax.vmap(lambda k: eq.ops.shape(eq.step(Q.Pair(x, x), p, c, k).x - plain))(ks)
+        return jax.lax.map(one, (b.states, now, keys_b), batch_size=8)
+
+    def parts(c, keys, starts):
+        ret, info = run(c, keys, starts)
+        c = np.asarray(c)
+        by = np.stack([np.nan_to_num(info[k]).mean(-1) for k in PARTS])  # [3, B, E]
+        place = np.stack([generate.in_place(b, look(jnp.asarray(q, jnp.float32))) for q in (c if c.ndim == 2 else c.mean(1))])  # [B, n]
+        return by, place, info
+
+    rng = np.random.default_rng(5)
+    near = np.tile(begin, (9, 1))
+    near[1:] *= np.where(eq.form, 1.0, np.exp(0.07 * rng.normal(size=(8, eq.n_terms))))
+    starts = np.sort(rng.choice(pb.learn, a.episodes, replace=False))
+    by, place, _ = parts(near.astype(np.float32), jax.random.split(jax.random.key(23), len(starts)), starts)
+    error = lambda v: float(np.sqrt(np.mean([(q - v[0]).var(ddof=1) for q in v[1:]]) / v.shape[1]))  # noqa: E731
+    se = np.array([error(v) for v in by] + [error(place)])
+    w = 1.0 / np.hypot(se, least) / np.sqrt(len(se))
+    say("the error of a difference between nearly equal equations, part by part:", dict(zip(PARTS + ("in place",), se.round(5).tolist())))
+
+    def f(c, keys, starts):
+        by, place, info = parts(c, keys, starts)
+        ret = np.einsum("k,kbe->be", w[:3], by) + w[3] * place.mean(1)[:, None]
+        return ret, {**info, "place": place.mean(1), "votes": np.concatenate([by.mean(-1), place.mean(1)[None]]) * w[:, None]}
 
     return f
 
@@ -267,7 +318,7 @@ def box(a, say):
     f = np.load(a.truth)
     S, apart = f["states"], f["apart"]
     core, gen = (Kolmogorov(n=32, Re=300.0, dt=unit / 12, substeps=12 * a.stride) for _ in range(2))
-    gen.residual, p = Residual.load(a.errors), KolmoParams()
+    gen.residual, gen.parts, p = Residual.load(a.errors), a.parts, KolmoParams()
     truth = A.sized(local_bank(core, S, apart, a.stride, a.horizon))
     gen.band = core.band
     eq = Q.WithEquation(core, BoxOps(core, a.every), Q.vocabulary(("z",)), a.tau, a.every)
@@ -300,6 +351,10 @@ def box(a, say):
     say("the generated attractor beside the truth's: offset of the means in spreads", {b: v.round(2).tolist() for b, v in mean.items()})
     known = {"nothing": [], "Smagorinsky": ["visc.strain"], "gradient stress": ["grad2"], "gradient stress 4": ["grad2", "grad4"], "hyperviscosity": ["hyper.one"]}
     pb = Problem(eq, p, att, starts, np.linspace(cut + 2, n - a.horizon - 2, a.test_starts).astype(int), fit, LOCAL_BANDS, a)
+    if a.born:
+        rows = np.linspace(14, cut - 4, a.born).astype(int)
+        pb.given, pb.births = core, generate.births(gen, p, truth._replace(states=states.x), rows, a.born_of, jax.random.key(4), eq.ops.shape, batch=32, given=core)
+        say(f"what the attractor adds to the given equations in a step at {a.born} states, {a.born_of} draws")
     pb.book = {"Smagorinsky, 0.17": {"visc.strain": 0.17**2}, "gradient stress, 1/12": {"grad2": 1 / 12}}
     return pb, truth, known, gen
 
@@ -409,6 +464,7 @@ def options():
     ap.add_argument("where", choices=("box", "globe"))
     ap.add_argument("--truth", help="box: the truth's run (scripts/chaos/law.py --truth)")
     ap.add_argument("--errors", help="the errors of a step as flow matching has learnt them")
+    ap.add_argument("--parts", type=int, default=1, help="box: in how many parts of a step the flow matching model makes good its errors: 2 if --errors were learnt for half a step (law.py --strides 1)")
     ap.add_argument("--out", default="runs/chaos/equation")
     ap.add_argument("--stride", type=int, default=2)
     ap.add_argument("--every", type=int, default=2)
@@ -439,9 +495,10 @@ def options():
     ap.add_argument("--march", type=int, default=4, help="generations for epsilon(t), the factor of the chaos terms in every interval")
     ap.add_argument("--structure", nargs="*", help="no search: these equations are the finalists (terms joined by +)")
     ap.add_argument("--begin", nargs="*", default=[], help="equations that are scored before the search, beside the known ones")
-    ap.add_argument("--born", type=int, default=0, help="globe: at so many states the reward also looks at the shape of what is born (generate.born_alike): fluxes, energies, layers")
-    ap.add_argument("--born-of", type=int, default=6, help="globe: draws of the flow matching model at every one of these states")
-    ap.add_argument("--born-draws", type=int, default=4, help="globe: draws of an equation at every one of these states")
+    ap.add_argument("--born", type=int, default=0, help="at so many states the reward also looks at the shape of what is born (generate.born_alike): fluxes, energies, layers; box: of all that is added to the given equations in a step")
+    ap.add_argument("--born-of", type=int, default=6, help="draws of the flow matching model at every one of these states")
+    ap.add_argument("--born-draws", type=int, default=4, help="draws of an equation at every one of these states")
+    ap.add_argument("--votes", action="store_true", help="box, with --born: the parts of the reward are weighed by how sure they are, measured beside the first equation of --begin; --penalty is then in standard errors")
     ap.add_argument("--births", help="globe: what the attractor gives birth to (births.npz in --out if not given; made if it is not there)")
     ap.add_argument("--critic", action="store_true", help="the policy learns from a critic of all the scored equations that knows pairs of terms (structure.Critic)")
     ap.add_argument("--any-of", nargs="*", default=[], help="begin with the equations of --begin and every combination of these terms added to them, and with none of the known ones "
@@ -512,7 +569,9 @@ def main():
             say(f"on the generated attractor  {k:28s} return {ret[i].mean():.3f}  gain {d.mean():+.3f} +- {d.std(ddof=1) / np.sqrt(len(d)):.3f}  track {info['r_track'][i].mean():.3f}")
         return
     run = pb.runner(pb.att, a.members, a.horizon, a.batch)
-    if a.born:
+    if a.votes:
+        run = voted(pb, a, run, pb.fit.strengths([index[x] for x in a.begin[0].split("+")]), say)
+    elif a.born:
         run = shaped(pb, a, run)
     rng = np.random.default_rng(a.seed)
     # the same episodes for every structure of a round would be learnt by heart: a fixed set for the search, large enough
@@ -529,8 +588,10 @@ def main():
         return np.where(smooth, np.maximum(c, 0.0), c)
 
     tries = np.array([[float(v) for v in q.split(":")] for q in a.tries])
-    tries = np.where(eq.random[None], tries[:, 1:], tries[:, :1])  # [F, K] the factors on the strengths of the fit; those that are held stay as they are
+    tries = np.where(eq.random[None], tries[:, 1:], tries[:, :1])  # [F, K] the factors on the strengths of the fit; forms, and strengths that are held, stay as they are
     tries[:, list(held)] = 1.0
+    if a.votes:
+        tries[:, eq.form] = 1.0
 
     def score(masks, key):
         """A structure is worth what it is worth at the best of a few strengths. The strengths of the fit are right for one
@@ -571,10 +632,11 @@ def main():
     if a.structure:
         asked = [tuple(sorted(index[x] for x in q.split("+"))) for q in a.structure]
         begin = sorted(set(begin + asked))
+    noise = 1.0 if a.votes else 0.1  # the standard error of a score
     archive, flow, history = search(score, eq.n_terms, jax.random.key(a.seed), rounds=0 if a.structure else a.rounds, children=a.children, max_len=a.max_terms, names=short, log=say,
-                                    begin=begin, again=again if a.long else None, critic=a.critic)
+                                    begin=begin, again=again if a.long else None, critic=a.critic, noise=noise)
     if a.critic:  # what it has learnt about the terms of the best equations, and about their pairs
-        judge = Critic(archive, eq.n_terms)
+        judge = Critic(archive, eq.n_terms, noise)
         _, one, two = judge.weights()
         seen = np.array([sum(i in s for s in archive) for i in range(eq.n_terms)])
         order = [i for i in np.argsort(-one) if seen[i] > 1]

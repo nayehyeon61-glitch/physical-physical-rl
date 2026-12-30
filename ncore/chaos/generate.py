@@ -161,27 +161,40 @@ class Births(NamedTuple):
     shape: dict  # kind -> [n, J, Q] in units of its spread over the states
     unit: dict  # kind -> [Q]
     half: dict  # kind -> half the mean distance of two draws at the same state
+    each: bool = False  # the numbers are scored one by one, as the change at every place, and not as one shape
 
 
-def births(model, p, att: Attractor, rows, draws: int, key, shape, batch: int = 4) -> Births:
-    """The births of the generated attractor: ``draws`` steps of the model from every state in ``rows``, less the step without chance."""
+def births(model, p, att: Attractor, rows, draws: int, key, shape, batch: int = 4, given=None) -> Births:
+    """The births of the generated attractor: ``draws`` steps of the model from every state in ``rows``, less the step without chance. Or less the step of the equations
+    that are ``given``: all that these miss in a step, number by number."""
     rows = jnp.asarray(rows, jnp.int32)
 
     def one(q):
         i, k = q
         x, now = jax.tree.map(lambda s: s[i], att.states), _params(p, att, i)
+        if given is not None:
+            plain = given.step(x, now)
+            return x, jax.vmap(lambda kk: shape(jax.tree.map(jnp.subtract, model.step(x, now, None, kk), plain)))(jax.random.split(k, draws))
         plain = model.step(x, now, None, None)
         return plain, jax.vmap(lambda kk: shape(jax.tree.map(jnp.subtract, model.step(x, now, None, kk), plain)))(jax.random.split(k, draws))
 
     states, made = spread(lambda r, k: jax.lax.map(one, (r, k), batch_size=max(1, batch // parts())))(rows, jax.random.split(key, rows.shape[0]))
     made = {k: np.asarray(v, np.float64) for k, v in made.items()}
-    unit = {k: v.std((0, 1)) + 1e-3 * v.std((0, 1)).max() + 1e-30 for k, v in made.items()}
+    each = given is not None
+    unit = {k: v.std() if each else v.std((0, 1)) + 1e-3 * v.std((0, 1)).max() + 1e-30 for k, v in made.items()}
     made = {k: v / unit[k] for k, v in made.items()}
-    return Births(states, np.asarray(rows), made, unit, {k: 0.5 * float(_apart(v, v).mean()) * draws / max(draws - 1, 1) for k, v in made.items()})
+    return Births(states, np.asarray(rows), made, unit, {k: 0.5 * float(_apart(v, v, each).mean()) * draws / max(draws - 1, 1) for k, v in made.items()}, each)
 
 
-def _apart(a, b):
-    """The mean distance between the draws ``a [n, I, Q]`` and ``b [n, J, Q]`` of the same state: ``[n]``."""
+def _places(a, b):
+    """The mean distance of the numbers of the draws ``a [n, I, Q]`` and ``b [n, J, Q]`` one by one: ``[n]``."""
+    return np.stack([np.abs(a - b[:, j:j + 1]).mean((1, 2)) for j in range(b.shape[1])]).mean(0)
+
+
+def _apart(a, b, each: bool = False):
+    """The mean distance between the draws ``a [n, I, Q]`` and ``b [n, J, Q]`` of the same state: ``[n]``. ``each``: of their numbers one by one."""
+    if each:
+        return _places(a, b)
     return np.sqrt(((a[:, :, None] - b[:, None]) ** 2).mean(-1)).mean((1, 2))
 
 
@@ -192,17 +205,31 @@ def born_alike(b: Births, made: dict, agree: float = 0.5, whole: bool = False):
     score of the state (Pic et al. 2024, proposition 1), and this one looks where the energy score of the state itself is nearly blind: at how its
     numbers go together (Scheuerer and Hamill 2015). And in the mean over the states: 1 / (1 + d / agree) with d the distance of the two mean shapes in
     units of the attractor's own. A flux that is a little wrong every day is lost in the scatter of the days, but over a season it
-    adds up and moves the attractor. ``whole``: both numbers of every kind."""
+    adds up and moves the attractor. ``whole``: both numbers of every kind. The change at every place (``b.each``) has the first number alone."""
     out = {}
     for k, v in made.items():
         x, M = np.asarray(v, np.float64) / b.unit[k], v.shape[1]
         if not np.isfinite(x).all():
             out[k] = (0.0, 0.0)
             continue
-        score = _apart(x, b.shape[k]).mean() - 0.5 * _apart(x, x).mean() * M / max(M - 1, 1)
+        score = _apart(x, b.shape[k], b.each).mean() - 0.5 * _apart(x, x, b.each).mean() * M / max(M - 1, 1)
+        if b.each:
+            out[k] = (1.0 / (1.0 + max(score / b.half[k] - 1.0, -0.5 * agree) / agree),) * 2
+            continue
         mean = b.shape[k].mean((0, 1))
         out[k] = (1.0 / (1.0 + max(score / b.half[k] - 1.0, -0.5 * agree) / agree), 1.0 / (1.0 + np.linalg.norm(x.mean((0, 1)) - mean) / np.linalg.norm(mean) / agree))
     return out if whole else {k: 0.5 * (u + v) for k, (u, v) in out.items()}
+
+
+def in_place(b: Births, made: dict):
+    """What ``born_alike`` says of the change at every place, state by state ``[n]``: 1 for the attractor's own draws and less by the share by which a score is larger than
+    theirs, in the mean of the kinds."""
+    out = []
+    for k, v in made.items():
+        x, M = np.asarray(v, np.float64) / b.unit[k], v.shape[1]
+        e = _places(x, b.shape[k]) - 0.5 * _places(x, x) * M / max(M - 1, 1)
+        out.append(np.where(np.isfinite(e), 2.0 - e / b.half[k], 0.0))
+    return np.mean(out, 0)
 
 
 def running(feats: dict, start: dict, ema_steps: int) -> dict:

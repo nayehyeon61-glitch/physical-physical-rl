@@ -236,6 +236,34 @@ def test_columns_find_what_patterns_of_the_whole_cannot(tmp_path):
     np.testing.assert_allclose(res.out, again.out, rtol=1e-5)
 
 
+class Laid(Line):
+    """The same places, and a law that lays noise out: two neighbours get the same number where the first number of the state there is positive, and opposite ones elsewhere."""
+    @staticmethod
+    def lay(v, x):
+        f, sign = v.reshape(2, 32, 2), jnp.where(x.reshape(2, 64)[0, ::2] > 0, 1.0, -1.0)[:, None]
+        return ((f + sign * f[..., ::-1]) / jnp.sqrt(2.0)).reshape(-1)
+
+
+def test_noise_that_is_laid_out_brings_what_a_column_cannot_see(tmp_path):
+    """The errors of two neighbours are alike or opposite, and the state says which. The error of one place alone is the same Gaussian in both cases, so the
+    columns' flow has nothing to learn, and the global Gaussian knows only the mean of the two, no likeness at all. Started from noise that is laid out first, the draws know."""
+    rng, n = np.random.default_rng(0), 1000
+    x = jnp.asarray(rng.normal(size=(n, 128)), jnp.float32)
+    r = 0.3 * np.asarray(jax.vmap(Laid.lay)(jnp.asarray(rng.normal(size=(n, 128)), jnp.float32), x))
+    alike, found = np.asarray(x[0, :64:2] > 0), {}
+    for lays in (False, True):
+        res = Residual(Laid, ((1, 1), (2, 2)))
+        res.fit(np.asarray(x), r, None, jax.random.key(0), Laid, patterns=100, state_patterns=16, lays=lays, columns=dict(steps=250, batch=256, hidden=(16,), check=250))
+        res.save(tmp_path / "errors.npz")
+        again = Residual.load(tmp_path / "errors.npz")
+        assert again.lays == lays
+        draws = np.asarray(jax.vmap(lambda k: again.increment(x[0], noise=1.0, key=k, model=Laid))(jax.random.split(jax.random.key(1), 400))).reshape(-1, 2, 64)
+        a, b = (lambda d: (d[..., ::2], d[..., 1::2]))(draws - draws.mean(0))
+        both = (a * b).mean((0, 1)) / np.sqrt((a**2).mean((0, 1)) * (b**2).mean((0, 1)))
+        found[lays] = both[alike].mean() - both[~alike].mean()
+    assert found[False] < 0.3 and found[True] > 1.5, found
+
+
 def test_draws_that_remember_have_the_density_of_those_that_do_not(learnt, tmp_path):
     """The errors of two steps go together for one kind of numbers and not for the other: so do the draws of the generating model from step to step,
     and every single one of them is as large as without a memory."""

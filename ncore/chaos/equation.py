@@ -76,7 +76,10 @@ FORMS = {"memory": "steps of the environment that the births alike at all scales
          "late": "the share of all births that comes in at the end of a step, when the given equations are done: part of what is new in a day has lived for hours only",
          "bound": "how much of the births' temperature belongs to their wind by the balance of the two: the correlation of the two parts",
          "steep": "epsilon(x, t): the births' energy at a place goes with the power c of the rate at which the flow strains itself there, and its mean stays what it is",
-         "drawn": "what is born stands where the flow draws its waves out: the amplitude of a new wave at the angle a from the axis of stretching is 1 + c cos 2a"}
+         "drawn": "what is born stands where the flow draws its waves out: the amplitude of a new wave at the angle a from the axis of stretching is 1 + c cos 2a",
+         "rife": "epsilon(x, t): the births' energy at a place goes with the power c of the energy of the small waves that are there already, and its mean stays what it is",
+         "along": "what is born stands as the small waves that are there already do: the amplitude of a new wave at the angle a from them is 1 + c g cos 2a, with g (0 to 1) how much they agree"}
+BOXED = ("rife", "along")  # forms that only stage 1 has: on the globe a day and 5.6 degrees average the place and the axis away
 SHARES = ("loose", "lean", "even", "late", "bound", "drawn")  # those that cannot be more than 1
 APART = ("mean", "heat")  # births that are no waves: birth.mean, birth.heat
 # what the members of an ensemble have of their own: the coefficient of own.*, 0 for all alike
@@ -85,8 +88,8 @@ OWN = {"physics": "the members' learnt physics differ by c times as much as thos
 
 
 class Term(NamedTuple):
-    kind: str  # grad2, grad4, front, visc, hyper, adv, fric, die | renew, kick, birth | born, own
-    rate: str = ""  # one, strain, leith, fast, or the power of ``renew``, ``birth`` and ``die`` (or birth.all, birth.mean, birth.heat), or one of the ``FORMS`` or of ``OWN``
+    kind: str  # grad2, grad4, front, back, visc, hyper, adv, fric, die | renew, kick, birth | born, own
+    rate: str = ""  # one, strain, leith, fast, or the power of ``renew``, ``birth``, ``die`` and ``back`` (or birth.all, birth.mean, birth.heat), or one of the ``FORMS`` or of ``OWN``
     part: str = "a"  # of the flow; two letters where a wind meets a gradient
     of: str = "z"  # the field whose equation it stands in: z vorticity, T temperature
 
@@ -102,6 +105,9 @@ class Term(NamedTuple):
     def text(self):
         """The term as it is written on the right-hand side, with ``{c}`` for its coefficient."""
         q = {"z": "ζ", "T": "T"}[self.of]
+        if self.kind == "back":
+            clock = "" if self.rate == "0" else f"(k_c/k)^{self.rate} "
+            return f"+ {{c}}/S [u(J)·∇{q} + u·∇J], J = {clock}(u·∇{q}) beyond k_c"
         sub = lambda v, p: v if p == "a" else v + {"s": "ₛ", "f": "′", "m": "̄", "e": "*"}[p]  # noqa: E731
         R = {"one": "S", "strain": "|S|", "leith": "Δ|∇ζ|", "fast": "|u′|/Δ"}.get(self.rate, self.rate)
         a, b = (self.part * 2)[:2] if len(self.part) == 1 else self.part
@@ -110,7 +116,8 @@ class Term(NamedTuple):
                     "lean": f"| {{c}} of {q}̃* leans against the shear", "hold": "| births as (Eₖ/Ēₖ)^(1−{c})", "pace": "| births as (√(ζ*δ*)/usual)^{c}",
                     "even": "| births as e(σ, φ)^(1−{c})", "free": "| births as (|sin φ| + ½)^(−{c})", "place": "| births as e(λ, φ)^{c}",
                     "rise": "| {c} D of living waves with the births alike at all scales, at every moment",
-                    "late": "| {c} of the births at the end of a step", "bound": f"| {q}̃* and T̃* in thermal wind balance to {{c}}", "steep": "| births as (|S(x, t)|/S)^{c}"}[self.rate]
+                    "late": "| {c} of the births at the end of a step", "bound": f"| {q}̃* and T̃* in thermal wind balance to {{c}}", "steep": "| births as (|S(x, t)|/S)^{c}",
+                    "drawn": "| births 1 + {c} cos 2(k, stretching axis)", "rife": "| births as (|∇ζ′(x, t)|²)^{c}", "along": "| births 1 + {c} cos 2(k, ∇ζ′)"}[self.rate]
         if self.kind == "own":
             return {"physics": "+ {c} Nᵢ(x)", "chaos": "| εᵢ = exp({c} ηᵢ − {c}²/2)"}[self.rate]
         if self.rate == "heat":
@@ -133,13 +140,14 @@ def vocabulary(of=("z",), second: bool = True, births: bool = False) -> tuple:
     for q in of:
         t = lambda *a: Term(*a, of=q)  # noqa: E731
         out += [t("grad2", "", p) for p in ("aa", "ss", "ff", "fs")] + ([t("grad4", "", "aa")] if second else []) + [t("front", "", "a")]
+        out += [] if births else [t("back", p, "a") for p in ("0", "2")]
         out += [t("visc", r, p) for r, p in (("one", "a"), ("strain", "a"), ("leith", "a"), ("fast", "a"), ("fast", "s"), ("strain", "f"))]
         out += [t("hyper", "one", "a"), t("hyper", "strain", "a")]
         out += [t("adv", "", p) for p in ("ff", "fs", "sf")]
         out += [t("fric", "", p) for p in ("m", "e", "s", "f")]
         out += [t("renew", p, "e") for p in ("0", "2", "4", "8")] + [t("kick", "one", "a"), t("kick", "strain", "a")]
-    return tuple(out) + ((Term("birth", "all", "e"),) + tuple(Term(kind, p, "e") for kind in ("birth", "die") for p in ("0", "2", "4", "8")) + tuple(Term("born", f, "e") for f in FORMS) + tuple(Term("own", f, "a") for f in OWN)
-                         + (Term("birth", "mean", "e"), Term("birth", "heat", "a", of="T")) if births else (Term("born", "steep", "e"), Term("born", "drawn", "e")))
+    return tuple(out) + ((Term("birth", "all", "e"),) + tuple(Term(kind, p, "e") for kind in ("birth", "die") for p in ("0", "2", "4", "8")) + tuple(Term("born", f, "e") for f in FORMS if f not in BOXED) + tuple(Term("own", f, "a") for f in OWN)
+                         + (Term("birth", "mean", "e"), Term("birth", "heat", "a", of="T")) if births else tuple(Term("born", f, "e") for f in ("steep", "drawn") + BOXED))
 
 
 def recorded(found: dict) -> dict:
@@ -186,6 +194,7 @@ class WithEquation:
         rms(f)         the root mean square of a grid field over the domain (kept as a broadcastable array)
         push(F, H, G)  the change of the state with these for every field: -div F - lap H + G (F, H, G on the grid)
         friction(x, {(field, part): coefficient})  the state's tendency -c q_part, in the state's own space
+        back(x, [(coefficient, power)], h)  if the vocabulary has it: what the flow sends beyond the grid acts back over the time h (in units of the strain's)
         renew(key, x, rates {field: (coefficients of the powers, powers)}, h)    the renewal of the eddies over the time h
         bear(key, x, [(coefficient, power)], h, chance), fade(x, [(coefficient, power)], h)    births without a death and deaths
                        without a birth, if the vocabulary has them; chance(key) the random numbers of a birth, which ``bear``
@@ -339,7 +348,7 @@ class WithEquation:
         s = ops.look(slow)
         part = {"a": a, "s": s, "f": jax.tree.map(jnp.subtract, a, s)}
         S = ops.rms(root((a["ux"] - a["vy"]) ** 2 + (a["uy"] + a["vx"]) ** 2))
-        F, H, G, fric, ren, new, old = {}, {}, {}, {}, {}, [], []
+        F, H, G, fric, ren, new, old, back = {}, {}, {}, {}, {}, [], [], []
         add = lambda d, q, v: d.__setitem__(q, d[q] + v if q in d else v)  # noqa: E731
         rates = {}
         for i, t in enumerate(self.terms):
@@ -356,6 +365,8 @@ class WithEquation:
                 add(F, q, ci * h * D**4 / 288.0 * jnp.stack([a["uxx"] * g[2] + 2.0 * a["uxy"] * g[3] + a["uyy"] * g[4], a["vxx"] * g[2] + 2.0 * a["vxy"] * g[3] + a["vyy"] * g[4]]))
             elif t.kind == "front":
                 add(F, q, ci * h * D**2 / 12.0 * self.closing(a, a[q]))
+            elif t.kind == "back":
+                back.append((ci, float(t.rate)))
             elif t.kind == "visc":
                 add(F, q, -ci * h * D**2 * rates[t.rate] * part[t.part][q][:2])
             elif t.kind == "hyper":
@@ -378,6 +389,8 @@ class WithEquation:
                 (new if t.kind == "birth" else old).append((ci, None if t.rate == "all" else t.rate if t.rate in APART else float(t.rate)))
         dx = ops.push(F, H, G)
         dx = jax.tree.map(jnp.add, dx, ops.friction(x, slow, fric))
+        if back:
+            dx = jax.tree.map(jnp.add, dx, ops.back(x, back, h / S))
         if key is not None and ren:
             dx = jax.tree.map(jnp.add, dx, ops.renew(jax.random.fold_in(key, 10**6), x, ren, h, self.quiet))
         if key is not None and new:

@@ -1,5 +1,7 @@
 """The equation of the chaos effect: the vocabulary, the runner, the fit of the strengths and the generated attractor."""
 import copy
+import tempfile
+from types import SimpleNamespace
 
 import jax
 import jax.numpy as jnp
@@ -11,6 +13,7 @@ from ncore.chaos import equation as Q
 from ncore.chaos import generate, population
 from ncore.chaos.env import DENSITY, EnsembleEnv, EnvConfig, credits, energy_score, on_attractor
 from ncore.chaos.models.kolmogorov import BoxOps, KolmoParams, Kolmogorov, local_bank
+from ncore.chaos.residual import Residual
 from ncore.chaos.structure import search
 
 P = KolmoParams()
@@ -81,8 +84,7 @@ def test_new_eddies_come_where_the_flow_strains_itself(box):
     """born.steep: the energy that is born at a place grows as this power of the strain there, and over the whole box as much is born as before."""
     m, eq, states = box
     x = states[3]
-    a = eq.ops.look(x)
-    S = jnp.sqrt((a["ux"] - a["vy"]) ** 2 + (a["uy"] + a["vx"]) ** 2)
+    S = eq.ops.there(x)[0]
     ops = eq.ops.able({"steep"})
     born = lambda c: jax.vmap(lambda k: m.grid.ifft(ops.made(steep=c).renew(k, x, {"z": [(0.4, 8)]}, m.step_time) - ops.renew(k, x, {"z": [(0.4, 8)]}, m.step_time, quiet=True)) ** 2)(  # noqa: E731
         jax.random.split(jax.random.key(1), 3000)).mean(0)
@@ -113,6 +115,125 @@ def test_new_eddies_stand_where_the_flow_draws_them_out(box):
     ratio = lambda q: (q[0] - q[1]) / (q[0] + q[1])  # noqa: E731  for waves much shorter than those of the flow 0.2 and 5
     assert abs(ratio(even) - 1.0) < 0.05 and ratio(drawn) < 0.5 and ratio(wrong) > 2.0, (ratio(even), ratio(drawn), ratio(wrong))
     np.testing.assert_allclose(drawn[2], even[2], rtol=0.05)
+
+
+def test_new_eddies_join_the_small_waves_that_are_there(box):
+    """born.rife and born.along: more is born where small waves are rife, and what is born has the axis of the small waves of its neighbourhood, whatever the axis of the strain. As much is born as without it."""
+    m, eq, states = box
+    x, g = states[3], m.grid
+    S, axis, n, own = eq.ops.there(x)
+    assert float((own**2).sum(0).max()) <= 1.0 + 1e-4 and float(jnp.abs((axis**2).sum(0) - 1.0).max()) < 1e-3
+    noise = jax.random.normal(jax.random.key(1), (400, g.nx, g.ny))
+    few, many = n < jnp.quantile(n, 0.2), n > jnp.quantile(n, 0.8)
+
+    def shape(**how):
+        def one(xi):
+            f = g.fft(eq.ops.able({"rife", "along"}).made(**how).laid(xi, x)) * (eq.ops.shell >= eq.ops.small)
+            gx, gy = g.ifft(g.dx(f)), g.ifft(g.dy(f))
+            e = gx**2 + gy**2
+            return jnp.stack([e.mean(), ((gx**2 - gy**2) * own[0] + 2 * gx * gy * own[1]).mean(), e[few].mean(), e[many].mean()])
+        return np.asarray(jax.vmap(lambda xi: one(xi))(noise).mean(0))
+    few, many = jnp.nonzero(few.reshape(-1))[0], jnp.nonzero(many.reshape(-1))[0]
+    few, many = (jnp.stack(jnp.unravel_index(i, n.shape)) for i in (few, many))
+    few, many = tuple(few), tuple(many)
+    even, rife, along = shape(rife=0.0, along=0.0), shape(rife=1.0, along=0.0), shape(rife=0.0, along=1.0)
+    assert abs(even[1]) < 0.05 * even[0] < 0.25 * along[1] and rife[3] / rife[2] > 2.0 * even[3] / even[2]
+    np.testing.assert_allclose([rife[0], along[0]], even[0], rtol=0.1)
+    text = {t.name: t.text.format(c=1.0) for t in eq.terms}  # every form can be written down
+    assert all(text[f"z:born.{f}"].startswith("| births") for f in ("steep", "drawn", "rife", "along"))
+
+
+def test_what_the_flow_sends_beyond_the_grid_comes_back_as_a_drain(box):
+    """back.p: the first term of the memory. It is what the given product does with the eddies -tau J that it has sent beyond the grid itself, and it takes enstrophy and energy from the
+    resolved flow at the rates tau (k_c/k)^p |J_k|^2 and tau (k_c/k)^p |J_k|^2 / k^2, whatever the state: never the other way round."""
+    m, eq, states = box
+    x, ops, h = states[3], eq.ops, 0.05
+    G, n = ops.fine, m.grid.nx
+    z = np.zeros((2 * n, n + 1), np.complex128)
+    z[ops.rows, : n // 2 + 1] = 4.0 * np.asarray(x) * m.grid.mask
+    away = lambda w: G.fft((lambda psi: -G.ifft(G.dy(psi)) * G.ifft(G.dx(w)) + G.ifft(G.dx(psi)) * G.ifft(G.dy(w)))(G.inv_lap(w)))  # noqa: E731  u.grad w
+    k2, twice = np.where(G.K2 > 0, G.K2, 1.0), np.where((np.arange(n + 1) == 0) | (np.arange(n + 1) == n), 1.0, 2.0)
+    energy = lambda a, b: float((np.asarray(m.flat(jnp.asarray(a))) * np.asarray(m.flat(jnp.asarray(b))) * m.weight**2).sum())  # noqa: E731  of the wind, <a, a> / 2 = its half square
+    K2 = np.where(m.grid.K2 > 0, m.grid.K2, 1.0)
+    for p in (0.0, 2.0):
+        share = np.where(ops.beyond > 0, ops.beyond, 1.0) ** p * (ops.beyond > 0)
+        J0 = np.asarray(away(jnp.asarray(z)))
+        out, hidden = np.asarray(ops.back(x, [(1.0, p)], h)) * m.grid.mask, 1e-2 * h  # the same effect as a difference of the product with and without the hidden eddies
+        apart = (np.asarray(away(jnp.asarray(z - hidden * share * J0))) - np.asarray(away(jnp.asarray(z + hidden * share * J0)))) / 2e-2 * -1.0
+        np.testing.assert_allclose(out, apart[ops.rows, : n // 2 + 1] * m.grid.mask / 4.0, atol=5e-3 * np.abs(out).max())
+        sent = h * share * np.abs(J0) ** 2 * twice / (2 * n) ** 4  # the enstrophy that goes, wave by wave: twice the drain of half the mean square of the vorticity
+        np.testing.assert_allclose([2 * energy(x, out), 2 * energy(x * K2, out)], [-(sent / k2).sum(), -sent.sum()], rtol=0.02)
+    given, left = (np.asarray(eq.step(Q.Pair(x, x), P, law(eq, back_2=c)).x) for c in (0.0, 0.3))  # as a term of the equation: less enstrophy after a step
+    assert energy(left * K2, left) < 0.99 * energy(given * K2, given)
+
+
+def test_the_judge_is_told_of_the_hidden_eddies_and_makes_good_half_a_step_at_a_time(box):
+    """column(sent=True): the flow matching nets see the same products that back.p is made of. parts = 2: errors that were learnt for half a step are added in the middle of a step and at its end."""
+    m, eq, states = box
+    x, ops, g = states[7], eq.ops, m.grid
+    told = np.asarray(m.column(x, sent=True)).T
+    np.testing.assert_allclose(told[:-6], np.asarray(m.column(x)).T, atol=1e-4)
+    S = float(jnp.sqrt((g.ifft(x) ** 2).mean()))
+    for i, power in ((0, 0.0), (2, 2.0)):
+        back = np.asarray(g.ifft(ops.back(x, [(1.0, power)], 1.0 / S))).ravel()
+        np.testing.assert_allclose(told[-6 + i] + told[-5 + i], back, atol=2e-3 * np.abs(back).max())
+
+    class Same:  # errors of half a step that are always the same
+        relative = jnp.ones(m.shell.max() + 1)
+
+        def increment(self, y, context, season, mean, noise, key, model, **_):
+            return jnp.where(jnp.arange(y.size) == 5, 0.01, 0.0)
+
+    judge = Kolmogorov(n=32, Re=300.0, dt=0.25 / 12, substeps=12)
+    half = Kolmogorov(n=32, Re=300.0, dt=0.25 / 12, substeps=6)
+    judge.residual, judge.parts = Same(), 2
+    once = jax.tree.map(jnp.add, half.step(x, P), half.unflat(Same().increment(half.flat(x), *[None] * 6)))
+    twice = jax.tree.map(jnp.add, half.step(once, P), half.unflat(Same().increment(half.flat(x), *[None] * 6)))
+    np.testing.assert_allclose(np.asarray(judge.step(x, P)), np.asarray(twice), atol=2e-3)
+
+
+def test_what_a_step_adds_is_scored_at_every_place(box):
+    """A judge that draws from one equation gives its best score to that equation, and less to one that lays the same births out without the small waves that are there."""
+    m, eq, states = box
+    right, plain = law(eq, renew_8=1.0, born_steep=2.0, born_along=1.0), law(eq, renew_8=1.0)
+
+    class Judge:
+        def step(self, x, p, a=None, key=None):
+            return eq.step(Q.Pair(x, x), p, right, key).x
+    rows = np.arange(4, 260, 16)
+    b = generate.births(Judge(), P, SimpleNamespace(states=states, context=None), rows, 6, jax.random.key(1), eq.ops.shape, batch=16, given=m)
+    assert b.each and b.shape["vorticity"].shape == (16, 6, 32 * 32) and np.allclose(b.states, states[rows])
+
+    @jax.jit
+    def made(c, seed):
+        one = lambda x, k: eq.ops.shape(eq.step(Q.Pair(x, x), P, c, k).x - m.step(x, P))  # noqa: E731
+        return jax.vmap(lambda x, ks: jax.vmap(lambda k: one(x, k))(ks))(b.states, jax.random.split(jax.random.key(seed), (16, 6)))
+    good, bad = generate.born_alike(b, made(right, 2)), generate.born_alike(b, made(plain, 2))
+    assert all(abs(v - 1.0) < 0.05 for v in good.values()) and all(bad[k] < good[k] - 0.01 for k in good)
+    by_state = [generate.in_place(b, made(c, 2)) for c in (right, plain)]  # the same state by state, for the error of a difference
+    assert by_state[0].shape == (16,) and abs(by_state[0].mean() - 1.0) < 0.05 and by_state[1].mean() < by_state[0].mean() - 0.01
+
+
+def test_a_column_can_be_told_of_the_cells_around_it(box):
+    """What an eddy viscosity does at a point, which the point's own numbers do not tell, is foretold by nets that see the vorticity of the neighbouring cells."""
+    m, eq, states = box
+    alone, more = m.column(states[0]), m.column(states[0], reach=1)
+    z = np.asarray(alone[:, 5]).reshape(32, 32)
+    assert more.shape == (1024, 9 + 8) and np.allclose(more[:, :9], alone) and np.allclose(more[:, 9], np.roll(z, (-1, -1), (0, 1)).ravel(), atol=1e-4)
+    c = law(eq, hyper_one=0.05)
+    x, y = (np.asarray(jax.jit(jax.vmap(lambda s: m.flat(f(s))))(states)) for f in (lambda s: m.step(s, P), lambda s: eq.step(Q.Pair(s, s), P, c).x))
+    found = {}
+    for reach in (0, 2):
+        res = Residual(m, ((0, 4), (5, 100)))
+        report = res.fit(x, y - x, None, jax.random.key(0), m, patterns=32, state_patterns=8, columns=dict(steps=400, check=200, batch=1024, hidden=(48,), lr=3e-3), reach=reach)
+        found[reach] = report["column_mean"]["looked_at"] / report["column_mean"]["without"]
+    assert found[2] < 0.6 * found[0] and found[0] > 0.3, found
+    with tempfile.TemporaryDirectory() as d:
+        res.save(f"{d}/errors.npz")
+        again = Residual.load(f"{d}/errors.npz")
+    v = jnp.asarray(x[5])
+    same = [r.increment(v, None, 1.0, jnp.ones(m.wavenumber.max() + 1), None, None, m) for r in (res, again)]
+    assert again.reach == 2 and np.allclose(same[0], same[1])
 
 
 def test_the_slow_part_is_a_running_mean(box):

@@ -200,13 +200,13 @@ class Critic:
 
 
 def search(score_fn, n_terms: int, key, rounds: int = 8, children: int = 32, parents: int = 6, explore: float = 0.3, train_steps: int = 150,
-           max_len: int = 6, names=None, log=print, begin=(), again=None, critic: bool = False, wishes: int = 256):
+           max_len: int = 6, names=None, log=print, begin=(), again=None, critic: bool = False, wishes: int = 256, noise: float = 0.1):
     """Returns the archive {structure (sorted tuple of term indices): Scored}, the flow and one line of numbers per round.
     ``begin``: structures that are scored first (the closures that are already known, or what an earlier stage has found).
     ``again(archive)``: new scores for some of the structures, asked for whenever the archive has grown and before the policy learns
     from it: a second look, too dear for every structure, at those that seem to be the best.
     ``critic``: as far as a ``Critic`` of all that has been scored can be trusted, the flow is taught by it (``wishes`` pairs per round at the most, beside the
-    edits that have made a structure better), and what would be random edits are its draws."""
+    edits that have made a structure better), and what would be random edits are its draws. ``noise``: the standard error of a score, for the critic."""
     flow = EditFlow(n_terms, max_len, key=key)
     rng = np.random.default_rng(int(jax.random.randint(key, (), 0, 2**31 - 1)))
     name = lambda s: "{" + ", ".join(names[i] if names else str(i) for i in s) + "}"  # noqa: E731
@@ -233,7 +233,7 @@ def search(score_fn, n_terms: int, key, rounds: int = 8, children: int = 32, par
         ps = [top[i % len(top)] for i in range(children)]
         kids = [tuple(sorted(set(c)))[:max_len] for c in flow.propose([list(p) for p in ps], k0, ctx=[archive[p].parts for p in ps])]
         random = rng.random(children) < (1.0 if r == 0 else explore)
-        judge = Critic(archive, n_terms) if critic else None
+        judge = Critic(archive, n_terms, noise) if critic else None
         other = lambda p: judge.climb(p, judge.draw(rng), max_len) if critic and rng.random() < judge.trust else _random_edit(rng, p, n_terms, max_len)  # noqa: B023, E731
         kids = [other(p) if rnd else c for p, c, rnd in zip(ps, kids, random)]
         new = sorted(set(kids) - set(archive))
@@ -258,7 +258,7 @@ def search(score_fn, n_terms: int, key, rounds: int = 8, children: int = 32, par
                 flow.add(list(s), list(best), archive[s].parts)
         lived = list(flow.pairs)
         if critic:
-            judge, some = Critic(archive, n_terms), sorted(archive, key=lambda s: -archive[s].score)[: 4 * parents]
+            judge, some = Critic(archive, n_terms, noise), sorted(archive, key=lambda s: -archive[s].score)[: 4 * parents]
             for i in range(round(wishes * judge.trust)):
                 p = some[i % len(some)]
                 flow.add(list(p), list(judge.climb(p, judge.draw(rng), max_len)), archive[p].parts)

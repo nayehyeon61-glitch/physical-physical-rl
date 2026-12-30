@@ -118,11 +118,14 @@ class Residual:
     fades = None  # [D] the share that the given equations leave of the forecast's waves, the deaths aside (``let_fade``)
     borrowed = None  # [D] the share of a wave that the foretold part keeps alive in the place of the errors' memory (``give_back``)
     own = None  # by how much the physics of the members of an ensemble depart from the one foretold here (``ncore.chaos.wide.Versions``)
+    lays = False  # the Gaussian that a draw of the columns' flow starts from is laid out by the flow of the forecast first (``begun``)
+    reach = 0  # how many cells around it a column is told of as well (``seen``)
+    sent = False  # whether a column is told what the flow sends beyond the grid (``seen``)
 
     # ---- learning
     def fit(self, x, r, context, key, model=None, patterns: int = 512, state_patterns: int = 256, lam=0.3, hold: float = 0.15, folds: int = 5,
             recent: int | None = None, flow_patterns: int = 48, flow_state: int = 4, steps: int = 3000, check: int = 250, hidden: tuple = (128, 128), weight_decay: float = 1e-2,
-            columns: dict | None = None, wide=None, log=None):
+            columns: dict | None = None, wide=None, log=None, lays: bool = False, reach: int = 0, sent: bool = False):
         """``x [n, D]`` the model's forecasts of a step, ``r [n, D]`` = what came less the forecast, ``context [n, 2]``
         (or None), in order of time. The last share ``hold`` of the pairs is not learnt but looked at. It sets the size
         of what is left: the errors that were learnt from are smaller than the next ones, by a fifth and more with a
@@ -136,8 +139,9 @@ class Residual:
         of the forecast and the season: every number of a condition is one more by which a small bank can be learnt by
         heart (with 14 of them and 2,500 pairs the flow of the test problem was worse than a Gaussian after 700 steps,
         with 4 it was better and went on improving). ``wide``: what the neighbours foretell, learnt before (``Wide``), and what it says of the pairs (what
-        ``Wide.fit`` returns): everything here is then learnt from what it leaves. Returns a report."""
-        n, w = x.shape[0], self.weight
+        ``Wide.fit`` returns): everything here is then learnt from what it leaves. ``lays``: the columns' flow starts from noise that the model lays
+        out first (``begun``). ``reach``: the columns are told of so many cells around them, ``sent``: and of what the flow sends beyond the grid (``seen``). Returns a report."""
+        n, w, self.reach, self.sent = x.shape[0], self.weight, reach, sent
         last = int(n * (1.0 - hold))
         first = 0 if recent is None else max(0, n - int(recent))
         H = np.broadcast_to(np.asarray(harmonics(context), np.float64), (n, 1 if context is None else 3))
@@ -202,8 +206,9 @@ class Residual:
         report["share_in_patterns_looked_at"] = round(1.0 - float((out**2).mean() / (left[last:] ** 2).mean()), 4)
         k0, k1 = jax.random.split(key)
         if cols is not None:
-            q = last - first
-            gauss = jax.jit(lambda k: jax.lax.map(lambda i: model.to_grid(self._gauss(i)).T, jax.random.split(k, n - first), batch_size=64))(k0)
+            q, self.lays = last - first, lays
+            gauss = jax.jit(lambda k, v: jax.lax.map(lambda i: model.to_grid(self.begun(self._gauss(i[0]), i[1], model)).T, (jax.random.split(k, n - first), v), batch_size=64))(
+                k0, f32(x[first:]))
             field = jax.jit(lambda v: jax.lax.map(lambda i: model.to_grid(i).T, v, batch_size=64))(f32(left[first:] / w))
             report["column_flow"] = self.local.fit_flow(cols[:q], field[:q], gauss[:q], (cols[q:], field[q:], gauss[q:]), k1, **net)
             # and its draws get the energy that the error has at every wavenumber
@@ -219,12 +224,19 @@ class Residual:
         report.update(self.explained(x[last:], r[last:], None if context is None else np.asarray(context)[last:], model))
         return report
 
+    def seen(self, model, x, context):
+        """What the columns of a state tell their nets. An eddy viscosity that differs from place to place needs the curvature of the small waves, which a point does not have;
+        with a ``reach`` of 4 the nets see it in nine by nine cells, as the small convolutional closures of Srinivasan, Chekroun and McWilliams (2024) do. What the grid
+        cannot hold of the flow's own products acts back on it (``BoxOps.back``), and no net of nine by nine cells can work that out from the vorticity; with ``sent`` they are told."""
+        more = dict(**({"reach": self.reach} if self.reach else {}), **({"sent": True} if self.sent else {}))
+        return model.column(x, context, **more)
+
     def _fit_columns(self, model, x, left, context, first, last, key, report, net):
         """The numbers of the columns of the pairs from ``first`` on, which the columns' mean is learnt from. What that mean foretells
         is taken off ``left`` (in units of energy), of all the pairs."""
         f32, w, q = lambda v: jnp.asarray(v, jnp.float32), self.weight, last - first  # noqa: E731
         ctx = jnp.zeros((x.shape[0], 0)) if context is None else f32(context)
-        column = lambda v: model.column(model.unflat(v[0]), None if context is None else v[1])  # noqa: E731
+        column = lambda v: self.seen(model, model.unflat(v[0]), None if context is None else v[1])  # noqa: E731
         cols = jax.jit(lambda v, c: jax.lax.map(column, (v, c), batch_size=64))(f32(x[first:]), ctx[first:])
         field = jax.jit(lambda v: jax.lax.map(lambda i: model.to_grid(i).T, v, batch_size=64))(f32(left[first:] / w))  # [n - first, P, C]
         size = jnp.sqrt((field[:q] ** 2).mean(0)).T  # [C, P]
@@ -425,7 +437,7 @@ class Residual:
         over = lambda f, n: np.asarray(jax.jit(lambda v, c: jax.lax.map(lambda q: f(q[0], None if context is None else q[1]), (v, c), batch_size=n))(  # noqa: E731
             jnp.asarray(x, jnp.float32), jnp.zeros((x.shape[0], 0)) if context is None else jnp.asarray(context)))
         if self.local is not None:
-            mean = mean + over(lambda v, c: model.from_grid(self.local.mean(model.column(model.unflat(v), c))) * self.trust[self.wavenumber], 64)
+            mean = mean + over(lambda v, c: model.from_grid(self.local.mean(self.seen(model, model.unflat(v), c))) * self.trust[self.wavenumber], 64)
         if self.wide is not None:
             mean = mean + over(lambda v, c: self.wide(v, c, model), 16)
         return season, mean, (r - season - mean) @ np.asarray(self.read), z
@@ -453,6 +465,13 @@ class Residual:
         a = jax.random.normal(k1, (self.draws.shape[0],))
         return (a if y is None else a.at[: y.shape[0]].set(y)) @ self.draws + self.rough * jax.random.normal(k2, self.rough.shape)
 
+    def begun(self, gauss, x, model):
+        """What the columns' flow starts from: the draw ``gauss [D]`` of the Gaussian or, with ``lays``, that draw laid out by the flow of the forecast ``x``
+        (``model.lay``). The flow moves every column on its own. It can make the noise of a place strong or weak, for the column tells how the flow strains there, but
+        along which axis the waves of an error stand is told by the neighbours, and of that it learns what a column shows of it: half. A source that knows
+        the condition leaves the flow the rest to learn (Lee et al. 2026, arXiv 2602.05951)."""
+        return model.lay(gauss, model.unflat(x)) if self.lays else gauss
+
     def increment(self, x, context=None, season=1.0, learnt=1.0, noise=None, key=None, model=None, flow_steps: int = 8, actor=None, dies: bool = True, gauss=None, own=None):
         """The change of the state ``[D]`` at the end of a step, from the forecast's vector ``x``: ``season`` times the
         season's part, ``learnt`` times the part that the forecast foretells and, with a ``key``, a draw of what is left
@@ -465,7 +484,7 @@ class Residual:
         z = (x - h @ self.clim) @ self.to_z
         mean, column = z @ self.mean, None
         if self.local is not None:
-            column = model.column(model.unflat(x), context)
+            column = self.seen(model, model.unflat(x), context)
             mean = mean + model.from_grid(self.local.mean(column, actor)) * self.trust[self.wavenumber]
         if self.wide is not None:
             mean = mean + self.wide(x, context, model)
@@ -485,7 +504,7 @@ class Residual:
         k0, k1 = jax.random.split(key)
         start = self._gauss(k1) if gauss is None else gauss
         if self.local is not None and self.local.flow_net is not None:
-            draw = model.from_grid(self.local.draw(model.to_grid(start), column, flow_steps)) * self.level[self.wavenumber]
+            draw = model.from_grid(self.local.draw(model.to_grid(self.begun(start, x, model)), column, flow_steps)) * self.level[self.wavenumber]
         elif self.flow is not None:
             cond = z[:self.k_state] if context is None else jnp.concatenate([z[:self.k_state], jnp.asarray(context)])
             draw = self._gauss(k1, self.flow._sample(self.flow.params, k0, cond[None], flow_steps)[0])
@@ -511,7 +530,7 @@ class Residual:
             d.update(k_flow=self.k_flow, k_state=self.k_state)
             nets["flow"] = self.flow.params
         if self.local is not None:
-            d.update({f"local_{k}": np.asarray(getattr(self.local, k)) for k in ("size", "mu", "sd", "weight")}, trust=np.asarray(self.trust), level=np.asarray(self.level))
+            d.update({f"local_{k}": np.asarray(getattr(self.local, k)) for k in ("size", "mu", "sd", "weight")}, trust=np.asarray(self.trust), level=np.asarray(self.level), lays=self.lays, reach=self.reach, sent=self.sent)
             nets.update(column_mean=self.local.mean_net, column_flow=self.local.flow_net)
         np.savez(path, **d, **{f"net.{name}.{i}.{j}": np.asarray(v) for name, net in nets.items() for i, layer in enumerate(net) for j, v in enumerate(layer)})
 
@@ -542,5 +561,6 @@ class Residual:
             for k in ("size", "mu", "sd", "weight"):
                 setattr(new.local, k, jnp.asarray(f[f"local_{k}"]))
             new.local.mean_net, new.local.flow_net = net("column_mean"), net("column_flow")
-            new.trust, new.level = jnp.asarray(f["trust"]), jnp.asarray(f["level"])
+            new.trust, new.level, new.lays = jnp.asarray(f["trust"]), jnp.asarray(f["level"]), "lays" in f.files and bool(f["lays"])
+            new.reach, new.sent = int(f["reach"]) if "reach" in f.files else 0, "sent" in f.files and bool(f["sent"])
         return new

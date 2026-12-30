@@ -48,7 +48,7 @@ def problem(a, states, apart, stride, key):
         r = np.asarray(jax.vmap(m.flat)(jnp.asarray(y))) - np.asarray(f)
         res = Residual(m, LOCAL_BANDS)
         report = res.fit(np.asarray(f), r, None, key, m if a.columns else None, patterns=min(256, r.shape[1]), state_patterns=128, flow_patterns=32,
-                         steps=a.flow_steps, columns=dict(steps=a.flow_steps))
+                         steps=a.flow_steps, columns=dict(steps=a.flow_steps, hidden=tuple(a.hidden)), lays=a.lays, reach=a.reach, sent=a.sent)
         res.save(kept)
         kept.with_suffix(".json").write_text(json.dumps(report))
     m.residual = res
@@ -120,7 +120,11 @@ def main():
     ap.add_argument("--test-episodes", type=int, default=48)
     ap.add_argument("--flow-steps", type=int, default=3000)
     ap.add_argument("--columns", action="store_true", help="learn the errors point by point (``ncore.chaos.local``), not in patterns of the box")
+    ap.add_argument("--lays", action="store_true", help="with --columns: the flow starts from noise that the strain of the flow has laid out (``Residual.begun``)")
     ap.add_argument("--truth", default="", help="a file for the truth's run: read if it is there, written if not")
+    ap.add_argument("--reach", type=int, default=0, help="with --columns: how many cells around a point its nets are told of (``Residual.seen``)")
+    ap.add_argument("--sent", action="store_true", help="with --columns: its nets are told what the flow sends beyond the grid does to it from there (``BoxOps.replies``)")
+    ap.add_argument("--hidden", type=int, nargs="+", default=[128, 128], help="with --columns: the layers of the nets")
     ap.add_argument("--reuse", action="store_true", help="take the errors of the steps that an earlier run has left in --out")
     ap.add_argument("--stop-after-fit", action="store_true")
     ap.add_argument("--out", default="runs/chaos/law")

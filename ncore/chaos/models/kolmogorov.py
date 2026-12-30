@@ -54,6 +54,7 @@ class _Equation(PseudoSpectralNavierStokes2D):
 class Kolmogorov(Corrected):
     layers = 1
     stochastic = True  # ``step`` takes a key (which only a model with a ``residual`` uses)
+    parts = 1  # in how many equal parts of a step the errors are made good: more than one if they were learnt for a shorter step
 
     def __init__(self, n: int = 64, Re: float = 40.0, k: int = 4, dt: float = 5e-3, substeps: int = 100, modes: tuple = (4, 5, 6, 7)):
         self.flow = FlowConfig(Re=Re, k=k, grid_size=(n, n))
@@ -99,12 +100,21 @@ class Kolmogorov(Corrected):
         g, (u, v) = self.grid, f.reshape(2, self.grid.nx, self.grid.ny)
         return self.flat(g.dx(g.fft(v)) - g.dy(g.fft(u)))
 
-    def column(self, w_hat, context=None):
-        """``[P, F]`` the wind, its shear and strain, the vorticity and its gradient at every point, and the stirring."""
+    def column(self, w_hat, context=None, reach: int = 0, sent: bool = False):
+        """``[P, F]`` the wind, its shear and strain, the vorticity and its gradient at every point, and the stirring; with a ``reach`` the vorticity of so many cells
+        around it on every side as well, and with ``sent`` what the flow sends beyond the grid does to it from there (``BoxOps.replies``)."""
         g, psi = self.grid, self.grid.inv_lap(w_hat)
         u, v = -g.dy(psi), g.dx(psi)
         y = g.ifft(jnp.stack([u, v, g.dx(u), g.dy(u), g.dx(v), w_hat, g.dx(w_hat), g.dy(w_hat), self.stir]))
+        around = [jnp.roll(y[5], (i, j), (0, 1)) for i in range(-reach, reach + 1) for j in range(-reach, reach + 1) if i or j]
+        y = jnp.concatenate([y, *([jnp.stack(around)] if around else []), *([BoxOps(self, 1).replies(w_hat)] if sent else [])])
         return y.reshape(y.shape[0], -1).T
+
+    def lay(self, v, w_hat):
+        """The numbers ``v`` of a random field (``flat``) laid out as the errors of a step are when it ends in the flow ``w_hat``: strong where the flow strains itself and small
+        waves are rife, and along the axis on which it stretches (``BoxOps.laid``, ``BoxOps.ended``)."""
+        ops = BoxOps(self, 1).able(BoxOps.ended).made(**BoxOps.ended)
+        return self.flat(self.grid.fft(ops.laid(self.grid.ifft(self.unflat(v)), w_hat)))
 
     def turns(self, w_hat):
         """``[k]`` how often the eddies of every wavenumber turn over in a step: sqrt(k^3 E(k)) x step, with E(k) the
@@ -121,8 +131,12 @@ class Kolmogorov(Corrected):
 
     def step(self, w_hat, p: KolmoParams, a=None, key=None):
         f = self.solver.RK4_CN(control_field=lambda w: sum(self._sources(w, p, a)))
-        y = jax.lax.scan(lambda u, _: (f(u), None), w_hat, None, length=self.substeps)[0]
-        return y if self.residual is None else self.make_good(y, None, a, key, p.actor)
+        run = lambda u, n: jax.lax.scan(lambda x, _: (f(x), None), u, None, length=n)[0]  # noqa: E731
+        if self.residual is None:
+            return run(w_hat, self.substeps)
+        for i in range(self.parts):
+            w_hat = self.make_good(run(w_hat, self.substeps // self.parts), None, a, key if key is None or self.parts == 1 else jax.random.fold_in(key, i), p.actor)
+        return w_hat
 
     def tendency(self, w_hat, p: KolmoParams, a=None):
         return self.eq.nonlinear_terms(w_hat, lambda w: sum(self._sources(w, p, a))) + self.eq.linear_terms(w_hat)
@@ -189,6 +203,12 @@ class BoxOps:
         shell = np.round(np.sqrt(g.K2)).astype(int)
         self.shell = np.minimum(shell, model.shell.max())
         self.count = np.maximum(np.bincount(self.shell.reshape(-1), self.eddies.reshape(-1), minlength=model.shell.max() + 1), 1.0)
+        n = g.nx  # twice the grid holds all that a product of two resolved waves makes, and what comes back of it without an error
+        self.fine, self.rows = type(g)(2 * n, 2 * n, g.lx, g.ly), np.r_[0:n // 2 + 1, 3 * n // 2 + 1:2 * n]
+        held = np.zeros((2 * n, n + 1), bool)
+        held[self.rows, : n // 2 + 1] = g.mask > 0
+        k = np.sqrt(self.fine.K2)
+        self.beyond = np.where(held | (k == 0), 0.0, self.k_c / np.maximum(k, 1e-9)).astype(np.float32)  # k_c / k of the waves beyond the grid, 0 for those that it holds
 
     def look(self, w_hat):
         g, psi = self.g, self.g.inv_lap(w_hat)
@@ -214,6 +234,53 @@ class BoxOps:
             d = d + g.fft(G["z"])
         return (d * g.mask * (g.K2 > 0)).astype(jnp.complex64)
 
+    def over(self, x):
+        """The flow on a grid of twice the points, where a product of two of its waves has room: (the wind, the gradient of the vorticity)."""
+        G, n = self.fine, self.g.nx
+        z = jnp.zeros((2 * n, n + 1), x.dtype).at[self.rows, : n // 2 + 1].set(x * self.g.mask) * 4.0
+        return self.breeze(z), G.ifft(jnp.stack([G.dx(z), G.dy(z)]))
+
+    def breeze(self, z):
+        """The wind of a vorticity on the doubled grid."""
+        psi = self.fine.inv_lap(z)
+        return self.fine.ifft(jnp.stack([-self.fine.dy(psi), self.fine.dx(psi)]))
+
+    def carried(self, flow, J):
+        """u(J).grad zeta and u.grad J, waves of the doubled grid: how eddies J carry the vorticity of the ``flow`` (``over``), and how it carries theirs."""
+        G, (u, slope) = self.fine, flow
+        return G.fft(jnp.stack([(self.breeze(J) * slope).sum(0), (u * G.ifft(jnp.stack([G.dx(J), G.dy(J)]))).sum(0)]))
+
+    def inside(self, z):
+        """The waves of the doubled grid that the grid of the model holds."""
+        n = self.g.nx
+        return z[..., self.rows, : n // 2 + 1] * self.g.mask / 4.0
+
+    def share(self, p):
+        """(k_c / k)^p for the waves beyond the grid: how much longer or shorter these live than one at its edge."""
+        return jnp.where(self.beyond > 0, self.beyond, 1.0) ** p * (self.beyond > 0)
+
+    def back(self, x, past, h):
+        """What the flow sends beyond the grid, and what it does from there. The product u.grad zeta of the resolved flow has waves that the grid cannot hold, and the given equations lose
+        them at every moment. In the truth they live on for a time and carry the flow and are carried by it. With J = (u.grad zeta) beyond the grid, held for the time tau, the hidden eddies are
+        -tau J, and what they do to the resolved ones is the given equations' own product once more,
+
+            tau [u(J).grad zeta + u.grad J],    tau = c (k_c / k)^p / S,
+
+        the first term of the memory that is left when the hidden eddies are taken out of the equations (the t-model of Chorin, Hald and Kupferman 2002, there with tau = t; with a finite
+        memory: Parish and Duraisamy 2017). It takes enstrophy and energy from the resolved flow, at the rates tau |J_k|^2 and tau |J_k|^2 / k^2 summed over the hidden waves, and never
+        gives any. ``h``: the time over which it acts, in units of 1 / S."""
+        flow = self.over(x)
+        J = self.fine.fft((flow[0] * flow[1]).sum(0)) * sum(c * self.share(p) for c, p in past)
+        return (h * self.inside(self.carried(flow, J).sum(0))).reshape(x.shape).astype(x.dtype)
+
+    def replies(self, x):
+        """``[6, n, n]`` what the flow sends beyond the grid does to it from there, in the units of a tendency of the vorticity: the two products of ``back`` for hidden eddies that all live as
+        long (p = 0) and for those that live the shorter the smaller they are (p = 2), and the two products of what the flow has made of the latter a time 1 / S later."""
+        flow, S = self.over(x), jnp.sqrt((self.g.ifft(x) ** 2).mean())
+        J = self.fine.fft((flow[0] * flow[1]).sum(0)) / S
+        first = self.carried(flow, J * self.share(2.0))
+        return self.g.ifft(self.inside(jnp.concatenate([self.carried(flow, J * self.share(0.0)), first, self.carried(flow, first.sum(0) * self.share(2.0) / S)])))
+
     def friction(self, x, slow, fric):
         part = {"a": lambda: x, "s": lambda: slow, "f": lambda: x - slow, "m": lambda: x * (self.g.KX == 0), "e": lambda: x * (self.g.KX != 0)}
         d = jnp.zeros_like(x)
@@ -227,14 +294,16 @@ class BoxOps:
         """[k] how fast the eddies of every wavenumber turn over now, per unit of time: what makes epsilon a function of time."""
         return self.m.turns(x) / self.m.step_time if self.held is None else self.held
 
-    steep = drawn = 0.0
-    measured = {"steep": 1.5, "drawn": 1.0}  # where a search begins (docs/chaos_loop.md, turns 37 and 38)
+    steep = drawn = rife = along = 0.0
+    measured = {"steep": 0.6, "drawn": 0.5, "rife": 0.33, "along": 1.0}  # where a search begins (docs/chaos_loop.md, turn 39)
+    ended = {"steep": 0.6, "drawn": 0.4, "rife": 0.33, "along": 0.2}  # what the errors of a step are laid out like when it ends: by then the flow has turned them
     placing = draws = False
+    small = 6  # the first wavenumber of the small waves
 
     def able(self, forms):
-        """These operators with births that can have the ``forms``: here they can be stronger where the flow strains itself, and have their waves drawn out by it."""
+        """These operators with births that can have the ``forms``: here they can choose their places and the axis along which they stand (``laid``)."""
         new = copy.copy(self)
-        new.placing, new.draws = "steep" in forms, "drawn" in forms
+        new.placing, new.draws = "steep" in forms or "rife" in forms, "drawn" in forms or "along" in forms
         return new
 
     def made(self, **how):
@@ -243,22 +312,47 @@ class BoxOps:
         new.__dict__.update(how)
         return new
 
-    def laid(self, xi, x):
-        """White noise ``xi [x, y]`` laid out as what comes up from below the grid of the flow ``x``. An eddy that is smaller than a cell comes into sight only where the
-        flow draws its waves out: the wavenumber k of an eddy that the strain S carries along changes at the rate -k.S.k / |k|, and across the edge of what the grid
-        resolves only those characteristics come in on which it falls. Their waves stand along the axis on which the flow stretches. So a wave at the angle a from this axis has
-        the amplitude 1 + ``drawn`` cos 2a, and the energy that is born at a place grows with the power ``steep`` of |S(x, t)|. The mean energy stays what it was. What the
-        coarse grid misses in a step is like that and grows by a half in the next step; noise that knows neither the place nor the axis loses a tenth
-        (docs/chaos_loop.md, turns 37 and 38)."""
+    @staticmethod
+    def near(f):
+        """The mean of ``f [.., x, y]`` over a cell and its neighbours (1 2 1 along both sides)."""
+        for axis in (-2, -1):
+            f = 0.5 * f + 0.25 * (jnp.roll(f, 1, axis) + jnp.roll(f, -1, axis))
+        return f
+
+    def there(self, x):
+        """What the flow ``x`` tells a newborn eddy at every place: the strain |S| of the neighbourhood and the axis on which it stretches; the mean square gradient n of
+        the small waves that are there and the axis along which these stand, as long as they agree (1: all alike, 0: none). An axis is the cosine and the sine of twice its angle."""
         a, g = self.look(x), self.g
-        s1, s2 = a["ux"] - a["vy"], a["uy"] + a["vx"]
-        S2 = s1**2 + s2**2
+        strain = self.near(jnp.stack([a["ux"] - a["vy"], a["uy"] + a["vx"]]))
+        S = A.root((strain**2).sum(0)) + 1e-9
+        few = x * (self.shell >= self.small)
+        gx, gy = g.ifft(jnp.stack([g.dx(few), g.dy(few)]))
+        n = self.near(gx**2 + gy**2) + 1e-9
+        return S, strain / S, n, self.near(jnp.stack([gx**2 - gy**2, 2.0 * gx * gy])) / n
+
+    def laid(self, xi, x):
+        """White noise ``xi [x, y]`` laid out as what comes up from below the grid of the flow ``x``. An eddy that is smaller than a cell comes into sight where the
+        flow draws its waves out: the wavenumber k of an eddy that the strain S carries along changes at the rate -k.S.k / |k|, and across the edge of what the grid
+        resolves only those characteristics come in on which it falls. It is a piece of the same filaments as the small waves that can be seen there, so these tell where
+        there is something to come up, and along which axis it stands. The energy that is born at a place grows with the power ``steep`` of the strain and the
+        power ``rife`` of the energy of the small waves' gradient; a wave at the angle a from the axis on which the flow stretches and b from the small waves that are there has the
+        amplitude 1 + ``drawn`` cos 2a + ``along`` g cos 2b (g: how much these agree, ``there``). The mean energy stays what it was. In the box the errors of a step that the
+        deaths leave ask for the small waves' axis and not for the strain's: the flow turns what is born to its own axis by itself (docs/chaos_loop.md, turn 39)."""
+        S, axis, n, own = self.there(x)
+        w = (S**2 / (S**2).mean()) ** (0.5 * self.steep) * (n / n.mean()) ** self.rife if self.placing else jnp.ones_like(S)
         if self.draws:  # cos 2a of every wave: cos 2(its angle) and sin 2(its angle) beside those of the axis
+            g, D = self.g, self.drawn * axis + self.along * own
             f, K2 = g.fft(xi), jnp.maximum(g.K2, 1e-12)
-            turn = s1 * g.ifft(f * (g.KX**2 - g.KY**2) / K2) + s2 * g.ifft(f * 2.0 * g.KX * g.KY / K2)
-            xi = (xi + self.drawn * turn / jnp.sqrt(S2 + 1e-6 * S2.mean() + 1e-30)) / jnp.sqrt(1.0 + 0.5 * self.drawn**2)
-        w = (S2 / S2.mean() + 1e-3) ** (0.5 * self.steep) if self.placing else jnp.ones_like(S2)
+            xi = xi + D[0] * g.ifft(f * (g.KX**2 - g.KY**2) / K2) + D[1] * g.ifft(f * 2.0 * g.KX * g.KY / K2)
+            return A.root(w / (w * (1.0 + 0.5 * (D**2).sum(0))).mean()) * xi
         return A.root(w / w.mean()) * xi
+
+    def shape(self, d):
+        """A change ``d`` of the state as it is found at every place: its wind, its vorticity and the gradient of that. Each number is scored by itself (``generate.births`` with
+        ``given``): the distance of two whole states hardly shows that eddies are born at the wrong place or stand across the ones that are there, the numbers of the places do."""
+        g, psi = self.g, self.g.inv_lap(d)
+        f = g.ifft(jnp.stack([-g.dy(psi), g.dx(psi), d, g.dx(d), g.dy(d)]))
+        return dict(wind=f[:2].ravel(), vorticity=f[2].ravel(), gradient=f[3:].ravel())
 
     def renew(self, key, x, ren, h, quiet=False):
         """Every eddy forgets a share of itself and a random one of the same size takes its place (``Earth.kick``)."""
