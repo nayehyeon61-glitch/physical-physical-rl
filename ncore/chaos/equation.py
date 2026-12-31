@@ -218,7 +218,7 @@ class WithEquation:
         heated(), goes_on(memory)    the same operators for births of heat (birth.heat); how many steps every part of ``chance`` goes on
         able(forms), made(**{form: coefficient})    the same operators that can make births of these ``FORMS``, and that make them so;
                        ``measured`` {form: coefficient} what is known of the forms before the search
-        advance(x, p)  the given equations over the time ``h``
+        advance(x, p, part)  the given equations over the time ``h``, the ``part``-th of the step
         lift(x), resolved(x)  (if they are there) the state as ``advance`` takes it, with more than the terms can see, and what they see of it: during a step the given equations keep what is
                        hidden from the terms
         at(p)          (if it is there) the same operators for the time of the year of ``p``
@@ -506,6 +506,7 @@ class WithEquation:
         up, seen = (same, same) if self.whole else (lift, resolved)  # from where the terms stand to the grid that the given equations run on, and back
 
         def one(s, k):
+            k, part = k
             full, slow, eta, nu = s[:4]
             x, ck = seen(full), c
             if nu is not None and key is not None:
@@ -515,7 +516,7 @@ class WithEquation:
                 eta = keep * eta + np.sqrt(1.0 - keep**2) * jax.random.normal(jax.random.fold_in(k, 10**7), eta.shape)
                 ck = jnp.where(jnp.asarray(self.random), c * jnp.exp(sigma * eta - sigma**2)[self.field_of], c)
             dx = today.change(x, slow, ck, None if key is None else k, None if nu is None else jax.tree.map(jnp.multiply, even, nu))
-            full = self.ops.advance(jax.tree.map(jnp.add, full, up(dx)), p)
+            full = self.ops.advance(jax.tree.map(jnp.add, full, up(dx)), p, part)
             return Pair(full, jax.tree.map(lambda u, v: forget * u + (1.0 - forget) * v, slow, seen(full)), eta, nu), None
 
         last, own, hidden, full = s.last, s.own, s.hidden, lift(s.x)
@@ -523,7 +524,7 @@ class WithEquation:
             (which, h), k = hidden, jax.random.key(1) if key is None else jax.random.fold_in(key, 10**7 + 3)
             goes_on = self.model.renew(jax.random.fold_in(k, 1), h, jnp.clip(c[self.kept], 0.0, 1.0), p)
             full = jax.tree.map(lambda v, u, w: v + (c[self.kept] > 0.0) * jnp.where(which > GOES_ON, w, u), full, goes_on, self.model.first(k, p, which))
-        s = jax.lax.scan(one, Pair(full, lift(s.slow) if self.whole else s.slow, s.sway, s.born), keys)[0]
+        s = jax.lax.scan(one, Pair(full, lift(s.slow) if self.whole else s.slow, s.sway, s.born), (keys, jnp.arange(self.n_eq)))[0]
         if hidden is not None:
             hidden = (begins(GOES_ON), jax.tree.map(jnp.subtract, s.x, lift(resolved(s.x))))
         s = s._replace(x=resolved(s.x), slow=resolved(s.slow) if self.whole else s.slow, hidden=hidden)

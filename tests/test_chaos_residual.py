@@ -364,7 +364,7 @@ def test_what_the_day_before_has_brought_is_known_at_the_start(learnt):
     np.testing.assert_allclose(y.mean(0), res.memory * e[1], atol=5 * float((size / np.sqrt(n)).max()))
     np.testing.assert_allclose(y.std(0), size * np.sqrt(1 - np.asarray(res.memory) ** 2), rtol=0.06)
     # an equation: the same part goes on beside its terms, less of it every day; another analysis reads another error
-    ops = type("Ops", (), dict(delta=1.0, advance=lambda self, x, p: x))()
+    ops = type("Ops", (), dict(delta=1.0, advance=lambda self, x, p, part=0: x))()
     eq = WithEquation(m, ops, (), 1.0, 1)
     eq.lasts, eq.change = res.memory, lambda x, slow, c, key=None, chance=None: jnp.zeros_like(x)
     one = eq.step(Pair(start.x, start.x, last=start.last), None)

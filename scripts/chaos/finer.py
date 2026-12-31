@@ -23,6 +23,7 @@ import numpy as np
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
 from ncore.chaos.era5 import Store  # noqa: E402
 from ncore.chaos.finer import Finer, parted, season, told  # noqa: E402
+from ncore.chaos.hourly import Hourly  # noqa: E402
 from ncore.chaos.models.earth import EarthParams  # noqa: E402
 
 FINE = "https://storage.googleapis.com/weatherbench2/datasets/era5/1959-2022-6h-128x64_equiangular_conservative.zarr"
@@ -168,8 +169,9 @@ def forecasts(a, say):
     low = twin(Blocks(a.url, a.cache)).low
     low.hold(a.parts[1])
     low.follow(a.grid, a.drain)
+    low.interrupted = None if a.hourly is None else Hourly.load(np.load(a.hourly))
     fine, files = low.beyond, sorted(pathlib.Path(a.parts[0]).glob("block*.npz"))
-    f = jax.jit(jax.vmap(lambda v, c: fine.flat(fine.step(fine.unflat(v), EarthParams(context=c)))))
+    f = jax.jit(jax.vmap(lambda v, c: fine.flat(low.march(fine.unflat(v), EarthParams(context=c), None, low.substeps))))
     todo = [q for q in files[a.begin::a.stride] if not (out / q.name).exists()]
     for i, q in enumerate(todo):
         g = np.load(q)
@@ -189,7 +191,8 @@ def forecasts(a, say):
     X, R, context, idx = (np.concatenate(v) for v in (X, R, context, idx))
     good = np.isfinite(X).all(1) & np.isfinite(R).all(1) & ((idx < 0) | (idx <= a.bank_days - 3))
     o = np.flatnonzero(good)[np.argsort(idx[good], kind="stable")]
-    np.savez(a.pairs, X=X[o], R=R[o], idx=idx[o], context=context[o], days=a.bank_days, drain=a.drain, lives=0.0, follow=a.grid, mountains=np.asarray(low.oro))
+    np.savez(a.pairs, X=X[o], R=R[o], idx=idx[o], context=context[o], days=a.bank_days, drain=a.drain, lives=0.0, follow=a.grid, mountains=np.asarray(low.oro),
+             **({} if low.hourly is None else low.hourly.arrays()))
     say(f"{len(o)} pairs of {len(idx)}")
 
 
@@ -269,6 +272,7 @@ def main():
     ap.add_argument("--unseen", help="analysed, past: where the hidden waves of the paths' first days are written")
     ap.add_argument("--pairs", help="join, forecasts: also write the pairs that flow matching learns from")
     ap.add_argument("--drain", type=float, default=0.7)
+    ap.add_argument("--hourly", metavar="FILE", help="forecasts: a core to which this physics is added every hour (scripts/chaos/hourly.py)")
     ap.add_argument("--follow", metavar="GRID", default="", help="join: the pairs are of the core that follows the waves beyond its grid on this finer one (Earth.follow)")
     a, t0 = ap.parse_args(), time.time()
     pathlib.Path(a.out).parent.mkdir(parents=True, exist_ok=True)

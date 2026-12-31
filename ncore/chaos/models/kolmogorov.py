@@ -429,7 +429,7 @@ class BoxOps:
         new = 0.0 if quiet else (A.root(1.0 - keep**2) * size)[self.shell]
         return (self.eddies * ((keep[self.shell] - 1.0) * x + new * xi)).astype(x.dtype)
 
-    def advance(self, x, p):
+    def advance(self, x, p, part=0):
         f = self.m.solver.RK4_CN(control_field=lambda w: sum(self.m._sources(w, p, None)))
         for _ in range(self.every):
             x = f(x)

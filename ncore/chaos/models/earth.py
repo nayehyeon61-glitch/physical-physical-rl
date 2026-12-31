@@ -66,6 +66,7 @@ class EarthParams(NamedTuple):
     ks: float = 1.0 / 4.0
     context: Any = None  # the time of the year (sin, cos), which the environment tells at every step
     actor: Any = None  # the weights of the column's mean net, if an agent has made them its own (``apg``)
+    hour: Any = 0  # the hour of the day (UTC) at which a march begins, for a physics of an hour (``ncore.chaos.hourly``)
 
 
 TRACK_BANDS = ((0, 4), (5, 10), (11, 10**6))  # total wavenumbers of the planetary, the cyclone and the smaller waves
@@ -85,6 +86,13 @@ class Earth(Corrected, Sphere):
     given = None  # a ``Residual`` whose season's part belongs to the given equations (``GlobeOps.finish``)
     rain = None  # the law of the rain that the grid does not see (``ncore.chaos.rain``), if it is known: birth.heat needs it
     physics = False  # and with it the part that the state foretells: the given equations are then P(x) + N(x), as NeuralGCM's are
+    interrupted = None  # a physics of the hour (``ncore.chaos.hourly.Hourly``) for a core whose errors of a day are still to be learnt
+
+    @property
+    def hourly(self):
+        """What is added to the equations every hour. The errors of a day (``residual``, ``given``) were learnt on a core that has it and are nothing without it: they bring it along."""
+        errors = self.given if self.residual is None else self.residual
+        return self.interrupted if errors is None else errors.hourly
 
     def __init__(self, level, lat, zs, grid: str = "T21", layers: int = 8, dt_minutes: float = 30.0, step_hours: float = 24.0, by_scale: bool = True):
         """``level`` (Pa, top first), ``lat`` (radians, south first), ``zs`` ``[lon, lat]`` (the surface's geopotential,
@@ -962,7 +970,11 @@ class GlobeOps:
             out[q] = m.eddies * ((keep - 1.0) * f + root(1.0 - keep**2) * new)
         return self._state(**out)
 
-    def advance(self, x, p):
+    def advance(self, x, p, part=0):
+        """The given equations for the time of one part of a step, its ``part``-th."""
+        if self.m.hourly is not None:
+            assert self.every % self.m.hour_steps == 0, "with a physics of an hour the terms come in whole hours"
+            p = p._replace(hour=p.hour + part * (self.every // self.m.hour_steps))
         return self.m.march(x, p, None, self.every)
 
     @property

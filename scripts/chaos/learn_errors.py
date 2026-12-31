@@ -37,6 +37,7 @@ import numpy as np
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
 from ncore.chaos import tasks  # noqa: E402
+from ncore.chaos.hourly import Hourly  # noqa: E402
 from ncore.chaos.models.earth import TRACK_BANDS  # noqa: E402
 from ncore.chaos.residual import Residual  # noqa: E402
 from ncore.chaos.wide import Versions, Wide  # noqa: E402
@@ -228,6 +229,7 @@ def main():
     say(m_learn, "pairs to learn from,", len(idx) - m_learn, "of the unseen years")
     res, wide, report = Residual(m, TRACK_BANDS), None, {}
     res.drain, res.lives, res.follow, res.mountains = core["drain"], core["lives"], core["follow"], m.oro if ready and "mountains" in f.files else None
+    res.hourly = Hourly.load(f) if ready else None  # the physics of the hour that the core of these pairs had
     if a.wide is not None:
         near, last = Wide(m.zonal, m.weight), int(m_learn * (1.0 - a.hold))
         told, report["neighbours"] = near.fit(m, X[learn], R[learn], context[learn], np.arange(last), np.arange(last, m_learn), jax.random.key(1), log=say, steps=a.wide, lr=a.rate,

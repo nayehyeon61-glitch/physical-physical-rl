@@ -122,6 +122,7 @@ class Residual:
     own = None  # by how much the physics of the members of an ensemble depart from the one foretold here (``ncore.chaos.wide.Versions``)
     lays = False  # the Gaussian that a draw of the columns' flow starts from is laid out by the flow of the forecast first (``begun``)
     reach = 0  # how many cells around it a column is told of as well (``seen``)
+    hourly = None  # what the given equations miss in an hour (``ncore.chaos.hourly``): these are the errors of a day of equations to which it is added every hour
     sent = False  # whether a column is told what the flow sends beyond the grid (``seen``)
 
     # ---- learning
@@ -525,7 +526,7 @@ class Residual:
         if self.keep is not None:
             d.update(keep=np.asarray(self.keep), less=np.asarray(self.less))
         d.update({k: np.asarray(getattr(self, k)) for k in ("memory", "paces", "spared", "fades", "borrowed", "mountains") if getattr(self, k) is not None})
-        for part in (self.wide, self.own):
+        for part in (self.wide, self.own, self.hourly):
             if part is not None:
                 d.update(part.arrays())
         if self.flow is not None:
@@ -547,6 +548,9 @@ class Residual:
         if "wide_zonal" in f.files:
             from ncore.chaos.wide import Wide
             new.wide = Wide.load(f)
+        if "hour_clim" in f.files:
+            from ncore.chaos.hourly import Hourly
+            new.hourly = Hourly.load(f)
         if "own_seasons" in f.files:
             from ncore.chaos.wide import Versions
             new.own = Versions.load(f)

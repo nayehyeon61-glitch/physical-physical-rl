@@ -59,6 +59,7 @@ class Sphere:
     drain, lives = 0.0, 0.0  # above 0: the core without its filter (``cut``)
     beyond = None  # the core on a finer grid on which the waves that this grid cannot hold are followed during a step (``Earth.follow``)
     remat = False  # True: a gradient through a step computes its short steps again instead of keeping them
+    hourly = None  # what the equations miss in an hour, added to them every hour (``ncore.chaos.hourly``)
 
     def __init__(self, grid: str = "T21", layers: int = 8, dt_minutes: float = 30.0, step_hours: float = 24.0, sigma_b: float = 0.7):
         units = scales.units
@@ -174,7 +175,20 @@ class Sphere:
         return time_integration.compose_equations([self.primitive, _Forcing(self, p, a)])
 
     def march(self, x, p: SphereParams, a, n: int, every: int = 4):
-        """``n`` short steps; the reply of the waves beyond the grid is read anew every ``every`` of them. With a core ``beyond`` the state is one of :meth:`lift` and stays one."""
+        """``n`` short steps; the reply of the waves beyond the grid is read anew every ``every`` of them. With a core ``beyond`` the state is one of :meth:`lift` and stays one. With a physics of an
+        hour ``n`` is a whole number of hours, the first of which is ``p.hour``."""
+        if self.hourly is not None:
+            m = self.hour_steps
+            assert n % m == 0, "the physics of an hour is added after whole hours"
+            return jax.lax.scan(lambda x, k: (self.hourly.add(self._march(x, p, a, m, min(every, m)), p.context, (p.hour + k) % 24, self), None), x, jnp.arange(n // m))[0]
+        return self._march(x, p, a, n, every)
+
+    @property
+    def hour_steps(self) -> int:
+        """The short steps of an hour."""
+        return max(1, round(self.day / 24.0 / self.dt))
+
+    def _march(self, x, p, a, n, every):
         if self.beyond is not None:
             return self.beyond.march(x, p, a, n * round(self.dt / self.beyond.dt), every)
         f = time_integration.step_with_filters(time_integration.imex_rk_sil3(self._equation(p, a), self.dt), self.filters)
