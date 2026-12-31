@@ -32,6 +32,7 @@ import argparse
 import json
 import os
 import pathlib
+import pickle
 import sys
 import time
 
@@ -249,9 +250,14 @@ def main():
     res.drain, res.lives, res.follow, res.mountains = core["drain"], core["lives"], core["follow"], m.oro if ready and "mountains" in f.files else None
     res.hourly = Hourly.load(f) if ready else None  # the physics of the hour that the core of these pairs had
     if a.wide is not None:
-        near, last = Wide(m.zonal, m.weight), int(m_learn * (1.0 - a.hold))
-        told, report["neighbours"] = near.fit(m, X[learn], R[learn], context[learn], np.arange(last), np.arange(last, m_learn), jax.random.key(1), log=say, steps=a.wide, lr=a.rate,
-                                              begin=Residual.load(a.go_on).wide.net if a.go_on else None)
+        near, last, kept = Wide(m.zonal, m.weight), int(m_learn * (1.0 - a.hold)), out / "neighbours.pkl"
+        if kept.exists():  # an earlier start of the same learning came this far
+            near, told, report["neighbours"] = pickle.load(open(kept, "rb"))
+            say("the neighbours' part as kept in", kept)
+        else:
+            told, report["neighbours"] = near.fit(m, X[learn], R[learn], context[learn], np.arange(last), np.arange(last, m_learn), jax.random.key(1), log=say, steps=a.wide, lr=a.rate,
+                                                  begin=Residual.load(a.go_on).wide.net if a.go_on else None)
+            pickle.dump((near, told, report["neighbours"]), open(kept, "wb"), protocol=4)
         wide = (near, told)
     report.update(res.fit(X[learn], R[learn], context[learn], jax.random.key(0), None if a.whole else m, patterns=a.patterns, state_patterns=a.state_patterns, lam=a.lam, hold=a.hold,
                           recent=a.recent or None, steps=a.steps, columns=dict(steps=a.steps), wide=wide, log=say))
@@ -274,6 +280,7 @@ def main():
     say(json.dumps(report["unseen_years"]))
     say("relative error by wavenumber", report["relative_error_by_wavenumber"])
     res.save(out / "errors.npz")
+    (out / "neighbours.pkl").unlink(missing_ok=True)
     json.dump(report, open(out / "report.json", "w"), indent=1)
 
 

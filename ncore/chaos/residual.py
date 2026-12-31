@@ -215,13 +215,14 @@ class Residual:
         report["share_in_patterns_looked_at"] = round(1.0 - float((out**2).mean() / (left[last:] ** 2).mean()), 4)
         k0, k1 = jax.random.split(key)
         if cols is not None:
-            q, self.lays = last - first, lays
-            gauss = jax.jit(lambda k, v: jax.lax.map(lambda i: model.to_grid(self.begun(self._gauss(i[0]), i[1], model)).T, (jax.random.split(k, n - first), v), batch_size=64))(
-                k0, f32(x[first:]))
-            field = jax.jit(lambda v: jax.lax.map(lambda i: model.to_grid(i).T, v, batch_size=64))(f32(left[first:] / w))
-            report["column_flow"] = self.local.fit_flow(cols[:q], field[:q], gauss[:q], (cols[q:], field[q:], gauss[q:]), k1, **net)
+            self.lays = lays
+            keys, spans = jax.random.split(k0, n - first), (slice(first, last), slice(last, n))
+            begin = jax.jit(lambda k, v: jax.lax.map(lambda i: model.to_grid(self.begun(self._gauss(i[0]), i[1], model)).T, (k, v), batch_size=64))
+            maps = jax.jit(lambda v: jax.lax.map(lambda i: model.to_grid(i).T, v, batch_size=64))
+            gauss, field = ([f(i) for i in spans] for f in (lambda i: begin(keys[i.start - first:i.stop - first], f32(x[i])), lambda i: maps(f32(left[i] / w))))
+            report["column_flow"] = self.local.fit_flow(cols[0], field[0], gauss[0], (cols[1], field[1], gauss[1]), k1, **net)
             # and its draws get the energy that the error has at every wavenumber
-            draw = jax.jit(lambda g, c: jax.lax.map(lambda i: model.from_grid(self.local.draw(i[0].T, i[1])), (g, c), batch_size=16))(gauss[q:], cols[q:])
+            draw = jax.jit(lambda g, c: jax.lax.map(lambda i: model.from_grid(self.local.draw(i[0].T, i[1])), (g, c), batch_size=16))(gauss[1], cols[1])
             seen, drawn = (np.bincount(self.wavenumber, (np.asarray(v, np.float64) ** 2).mean(0)) for v in (left[last:], np.asarray(draw) * w))
             self.level = f32(np.sqrt(seen / np.maximum(drawn, 1e-30)))
             report["level"] = np.asarray(self.level).round(3).tolist()
@@ -242,16 +243,20 @@ class Residual:
 
     def _fit_columns(self, model, x, left, context, first, last, key, report, net):
         """The numbers of the columns of the pairs from ``first`` on, which the columns' mean is learnt from. What that mean foretells
-        is taken off ``left`` (in units of energy), of all the pairs."""
-        f32, w, q = lambda v: jnp.asarray(v, jnp.float32), self.weight, last - first  # noqa: E731
+        is taken off ``left`` (in units of energy), of all the pairs. The columns are the largest arrays of the learning (sixteen layers, 2,800 days: 2.7 GB in single
+        precision): they are kept in half precision, and those learnt from and those looked at apart, so that none is held twice."""
+        f32, w, spans = lambda v: jnp.asarray(v, jnp.float32), self.weight, (slice(first, last), slice(last, None))  # noqa: E731
         ctx = jnp.zeros((x.shape[0], 0)) if context is None else f32(context)
         column = lambda v: self.seen(model, model.unflat(v[0]), None if context is None else v[1])  # noqa: E731
-        cols = jax.jit(lambda v, c: jax.lax.map(column, (v, c), batch_size=64))(f32(x[first:]), ctx[first:])
-        field = jax.jit(lambda v: jax.lax.map(lambda i: model.to_grid(i).T, v, batch_size=64))(f32(left[first:] / w))  # [n - first, P, C]
-        size = jnp.sqrt((field[:q] ** 2).mean(0)).T  # [C, P]
-        mu, sd = cols[:q:7].mean((0, 1)), cols[:q:7].std((0, 1)) + 1e-6
+        told = jax.jit(lambda v, c: jax.lax.map(lambda i: column(i).astype(jnp.float16), (v, c), batch_size=64))
+        maps = jax.jit(lambda v: jax.lax.map(lambda i: model.to_grid(i).T, v, batch_size=64))
+        cols, field = [told(f32(x[i]), ctx[i]) for i in spans], [maps(f32(left[i] / w)) for i in spans]  # [days, P, F], [days, P, C]
+        size = jnp.sqrt((field[0] ** 2).mean(0)).T  # [C, P]
+        some = f32(cols[0][::7])
+        mu, sd, some = some.mean((0, 1)), some.std((0, 1)) + 1e-6, None
         self.local = Local(jnp.maximum(size, 1e-3 * size.max(1, keepdims=True)), mu, sd, model.channel_weight, model.area)
-        report["column_mean"] = self.local.fit_mean(cols[:q], field[:q], (cols[q:], field[q:]), key, **net)
+        report["column_mean"] = self.local.fit_mean(cols[0], field[0], (cols[1], field[1]), key, **net)
+        del field
         off = np.asarray(jax.jit(lambda v, c: jax.lax.map(lambda i: model.from_grid(self.local.mean(column(i))), (v, c), batch_size=64))(f32(x), ctx), np.float64) * w
         # A column sees nothing of the size of the largest waves. What the net says there is the sum of its small mistakes
         # everywhere, so it is believed wavenumber by wavenumber: as far as it was right about the pairs it had not learnt.

@@ -59,7 +59,7 @@ class Local:
         tx = optax.adamw(sched, weight_decay=weight_decay)
 
         @jax.jit
-        def some(net, opt, key):
+        def some(net, opt, key, data):  # the data as an argument: what a compiled function closes over is written into its program, a copy more of the largest arrays
             def one(carry, k):
                 net, opt = carry
                 k0, k1, k2 = jax.random.split(k, 3)
@@ -75,12 +75,13 @@ class Local:
         judge = [jax.random.key(11 + q) for q in range(4)]
         rows = np.random.default_rng(0)
         ij = [(rows.integers(0, n, 16384), rows.integers(0, P, 16384)) for _ in judge]
-        seen = jax.jit(lambda net: jnp.stack([loss(net, {q: v[i, j] for q, v in look.items()}, j, k) for (i, j), k in zip(ij, judge)]).mean())
+        rate = jax.jit(lambda net, look: jnp.stack([loss(net, {q: v[i, j] for q, v in look.items()}, j, k) for (i, j), k in zip(ij, judge)]).mean())
+        seen = lambda net: rate(net, look)  # noqa: E731
         opt, start = tx.init(net), float(seen(net))
         best = (start, net, 0)
         for s in range(steps // check):
             key, k = jax.random.split(key)
-            net, opt, val = some(net, opt, k)
+            net, opt, val = some(net, opt, k, data)
             now = float(seen(net))
             if log is not None:
                 log(f"{name} step {(s + 1) * check:5d}  learnt {float(val):.4f}  looked at {now:.4f}  (without a net {start:.4f})")
