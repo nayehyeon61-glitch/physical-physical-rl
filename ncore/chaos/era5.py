@@ -116,7 +116,7 @@ class Globe:
         self.p, self.lat, self.packets = np.asarray(p, np.float64), np.asarray(lat, np.float64), packets
         edges = np.concatenate([[0.0], 0.5 * (self.p[1:] + self.p[:-1]), [p_surface]])
         self.dm = (np.diff(edges) / p_surface).astype(np.float32)  # the share of the mass in every layer
-        self.known = (np.arange(len(self.p)) > 0).astype(np.float32)[:, None]  # the levels whose vertical motion is known (``energy_cycle``)
+        self.known = ((np.arange(len(self.p)) > 0) & (edges[1:] > 1.2501e4)).astype(np.float32)[:, None]  # the levels whose vertical motion is known (``energy_cycle``)
         half = 0.5 * np.gradient(self.lat)
         w = np.sin(self.lat + half) - np.sin(self.lat - half)
         self.w_lat = (w / w.sum()).astype(np.float32)
@@ -172,8 +172,8 @@ class Globe:
         Globe). ``prev``: the fields ``dt_days`` earlier, for the heating. Per unit mass: J/kg and W/kg (times ``mass``:
         per m^2). In a steady state G_ZA = C_ZA_EA + C_ZA_ZK, and all that reaches the kinetic energy is dissipated.
 
-        What is made with the vertical motion is summed over the levels below the highest one. The motion comes out of the divergence, and the highest
-        layer reaches from the top of the air to 125 hPa: the divergence that the reanalysis has at one height in it is not the layer's. Waves that travel up
+        What is made with the vertical motion is summed over the levels below 125 hPa. The motion comes out of the divergence, and the highest of eight
+        layers reaches from the top of the air to there: the divergence that the reanalysis has at one height in it is not the layer's. Waves that travel up
         through the tropics have their divergence against their temperature there, and the reading makes -0.36 W/m^2 of it where the reanalysis' own vertical
         motion has -0.02 (docs/chaos_loop.md, turn 52)."""
         zm, cov = (lambda x: x.mean(-2)), (lambda x, y: (Grid.eddy(x) * Grid.eddy(y)).mean(-2))

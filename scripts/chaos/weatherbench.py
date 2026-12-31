@@ -146,12 +146,12 @@ def ours(a, out, say):
     truth, climate, lat, D, H, M = d["truth"], d["climate"], d["lat"], dates(a), a.horizon, a.members
     assert [str(v) for v in D] == d["dates"].tolist(), "the truth was read for other dates"
     w = bench.area(lat)
-    old, meta = load(a.data)
-    m = Earth(np.asarray(meta["level"]), np.asarray(meta["lat"]), old["zs"])
+    (old, meta), res = load(a.data), Residual.load(a.errors)
+    m = Earth(np.asarray(meta["level"]), np.asarray(meta["lat"]), old["zs"], layers=res.layers)
     m.alike = True
     angle = lambda doy: np.stack([np.sin(2 * np.pi * doy / 365.0), np.cos(2 * np.pi * doy / 365.0)], -1).astype(np.float32)  # as ``era5.attractor_from``  # noqa: E731
     start0 = dt.date.fromisoformat(meta["start"])
-    fine, res = None, Residual.load(a.errors)
+    fine = None
     if res.mountains is not None and not a.fine:  # errors that were learnt over other mountains
         m.over(res.mountains)
     if a.fine:  # analyses that hold the waves beyond the grid as well, over the finer model's mountains

@@ -60,13 +60,13 @@ class Blocks:
                 yield (self.s.t0 + dt.timedelta(days=int(self.days * c))).date().toordinal(), f
 
 
-def twin(era):
-    return Finer(era.s.level, era.s.lat, era.s._array("geopotential_at_surface", (0, 0)))
+def twin(era, layers: int = 8):
+    return Finer(era.s.level, era.s.lat, era.s._array("geopotential_at_surface", (0, 0)), layers=layers)
 
 
 def run(a, say):
     era = Blocks(a.url, a.cache)
-    two = twin(era)
+    two = twin(era, a.layers)
     blocks, out = era.between(a.first, a.last), []
     if a.what == "days":
         blocks = blocks[a.begin::a.stride]
@@ -99,7 +99,7 @@ def keep_hidden(file, grid, mountains, days, hidden):
 def hidden(a, say):
     """What days of ERA5 hold on the waves that the coarse grid cannot hold and ``--grid`` can. A forecast from the coarse grid's waves alone does not know them; it can begin with those of another day."""
     era = Blocks(a.url, a.cache)
-    two = twin(era)
+    two = twin(era, a.layers)
     low, first, out = two.low, dt.date.fromisoformat(a.first).toordinal(), []
     c = low._between(a.grid).horizontal
     (A, B), high = c.modal_shape, two.high.coords.horizontal.modal_shape
@@ -123,7 +123,7 @@ def states(a, say):
     out = pathlib.Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     era = Blocks(a.url, a.cache)
-    low = twin(era)
+    low = twin(era, a.layers)
     two, low = low, low.low
     low.follow(a.grid, a.drain)
     fine = low.beyond
@@ -143,7 +143,7 @@ def states(a, say):
 def analysed(a, say):
     """ERA5 itself in the form of ``join``: from the blocks of ``states`` the days on the coarse grid, over the finer model's mountains, with the days that came after them; from ``--from`` on every
     block is a path as well, and what its first day holds beyond the grid is kept in ``--unseen``, from which every run then begins with the waves that were there (Earth.hold)."""
-    low = twin(Blocks(a.url, a.cache)).low
+    low = twin(Blocks(a.url, a.cache), a.layers).low
     low.hold(a.parts[1])  # the mountains of the hidden scales
     low.follow(a.grid, a.drain)
     first, learn = dt.date.fromisoformat(a.bank).toordinal(), dt.date.fromisoformat(a.first).toordinal()
@@ -169,7 +169,7 @@ def forecasts(a, say):
     ERA5 had instead, for ``learn_errors.py --pairs --follow``."""
     out = pathlib.Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    low = twin(Blocks(a.url, a.cache)).low
+    low = twin(Blocks(a.url, a.cache), a.layers).low
     low.hold(a.parts[1])
     low.follow(a.grid, a.drain)
     low.interrupted = None if a.hourly is None else Hourly.load(np.load(a.hourly))
@@ -194,7 +194,7 @@ def forecasts(a, say):
     X, R, context, idx = (np.concatenate(v) for v in (X, R, context, idx))
     good = np.isfinite(X).all(1) & np.isfinite(R).all(1) & ((idx < 0) | (idx <= a.bank_days - 3))
     o = np.flatnonzero(good)[np.argsort(idx[good], kind="stable")]
-    np.savez(a.pairs, X=X[o], R=R[o], idx=idx[o], context=context[o], days=a.bank_days, drain=a.drain, lives=0.0, follow=a.grid, mountains=np.asarray(low.oro),
+    np.savez(a.pairs, X=X[o], R=R[o], idx=idx[o], context=context[o], days=a.bank_days, drain=a.drain, lives=0.0, follow=a.grid, mountains=np.asarray(low.oro), layers=a.layers,
              **({} if low.hourly is None else low.hourly.arrays()))
     say(f"{len(o)} pairs of {len(idx)}")
 
@@ -202,7 +202,7 @@ def forecasts(a, say):
 def far(a, say):
     """What the core of ``forecasts`` does wrong in a day on the waves beyond the coarse grid, learnt from its blocks (the second directory) and those of ``states`` (the first) before ``--to``
     and written to ``--out`` beside the learnt errors ``--errors``, which are those of the same core."""
-    low = twin(Blocks(a.url, a.cache)).low
+    low = twin(Blocks(a.url, a.cache), a.layers).low
     low.hold(a.parts[1])
     low.follow(a.grid, a.drain)
     fine, X, R, context, day = low.beyond, [], [], [], []
@@ -236,7 +236,7 @@ def far(a, say):
 def past(a, say):
     """Paths of the finer grid (``paths`` with a longer --horizon) whose first ``--past`` days are looked at only: what they tell of the waves beyond the coarse grid (``ncore.chaos.finer.told``) is
     written to ``--unseen``, as what the day held with which a run begins, and the rest of the paths to ``--out``, for ``join``."""
-    low = twin(Blocks(a.url, a.cache)).low
+    low = twin(Blocks(a.url, a.cache), a.layers).low
     low.hold(a.parts[1])
     low.follow(a.grid, a.drain)
     g, K = np.load(a.parts[0]), a.past
@@ -256,7 +256,7 @@ def join(a, say):
     from ncore.chaos import tasks
     t = tasks.make("earth", data=a.data, drain=max(a.drain, 1e-9))
     m, att, p, n = t.model, t.attractor, t.p_model, t.attractor.track.shape[0]
-    m.over(twin(Blocks(a.url, a.cache)).low.oro)
+    m.over(twin(Blocks(a.url, a.cache), a.layers).low.oro)
     if a.follow:
         m.follow(a.follow, a.drain)
     first = dt.date.fromisoformat(a.bank).toordinal()
@@ -292,6 +292,7 @@ def main():
     ap.add_argument("what", choices=("days", "paths", "hidden", "states", "analysed", "forecasts", "far", "past", "join"))
     ap.add_argument("parts", nargs="*", help="join: the files of days and paths; analysed, forecasts: the directory of states and the file of hidden; far: the directory of states, the file of hidden and the directory of forecasts; past: the file of paths and the file of hidden")
     ap.add_argument("--errors", metavar="FILE", help="far: the learnt errors (scripts/chaos/learn_errors.py) that get what is learnt here")
+    ap.add_argument("--layers", type=int, default=8, help="of the core, alike for every file that belongs together")
     ap.add_argument("--past", type=int, default=4, help="past: how many days before the start are known")
     ap.add_argument("--out", required=True)
     ap.add_argument("--from", dest="first", default="2010-01-01")

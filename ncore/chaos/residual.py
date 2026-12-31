@@ -110,6 +110,11 @@ class Residual:
         self.flow = self.local = None
         self.trust = self.level = None  # [l] of the columns' nets: how far the mean is believed, the size of the draws
 
+    @property
+    def layers(self) -> int:
+        """On so many layers stands the core whose errors these are."""
+        return int(np.max(self.part)) // 3
+
     keep = less = None  # [D] the share of the forecast's eddies that does not die, and the size of the draws beside it (``let_die``)
     memory = None  # [D] how much of what the draw of a step starts from is still there a step later (``remember``)
     paces = None  # [2, D] the two rates of the forecast's waves that the size of a draw goes with (``keep_pace``)
@@ -390,7 +395,7 @@ class Residual:
         times their energy, and there is no number to fit but the mean. ``x``: the forecasts of the pairs, whose first two kinds of
         ``part`` are the vorticity and the divergence of the layers; ``waves [D]``: the numbers of the travelling waves. This is what makes the
         births on the generated attractor a function of time."""
-        layers = int(self.part.max()) // 3  # vorticity, divergence and temperature of every layer, and the surface pressure
+        layers = self.layers  # vorticity, divergence and temperature of each, and the surface pressure
         rate = np.where(np.asarray(waves), self.weight**2 * self.wavenumber * (self.wavenumber + 1.0), 0.0)  # an energy as an enstrophy
         self.paces = np.stack([np.where(self.part // layers == k, rate, 0.0) for k in (0, 1)])
         each = np.asarray(jax.vmap(self.pace)(jnp.asarray(np.asarray(x) - np.asarray(harmonics(context)) @ np.asarray(self.clim), jnp.float32)))

@@ -165,6 +165,7 @@ def test_the_errors_of_a_day_bring_it_along(earth, tmp_path):
     res.hourly = q
     res.save(tmp_path / "errors.npz")
     m.given = Residual.load(tmp_path / "errors.npz")
+    assert m.given.layers == len(m.sigma)  # the errors know the layers of the core that they are the errors of
     np.testing.assert_allclose(m.hourly(x, NOW, 3, m), p(x, NOW, 3, m), rtol=1e-6)
     m.residual, m.given = m.given, None
     assert m.hourly is m.residual.hourly

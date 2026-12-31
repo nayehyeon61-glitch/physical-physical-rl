@@ -1062,20 +1062,20 @@ def make_task(data: str, grid: str = "T21", layers: int = 8, horizon: int = 16, 
     learnt from the data (``scripts/chaos/learn_errors.py``), which are then made good under the agent's terms.
     ``alike``: read the data's vertical velocity as the model's (see the top of this file). ``drain``, ``lives``: above 0 the
     core runs without its filter (``Sphere.cut``); ``follow``: the finer grid on which the waves beyond the core's are followed (``Earth.follow``). Learnt errors know the core that they are the
-    errors of."""
+    errors of, its layers too."""
     from ncore.chaos.tasks import Task
     fields, meta = load(data)
     if days:
         fields = {k: (v if k == "zs" else v[:days]) for k, v in fields.items()}
-    m = Earth(np.asarray(meta["level"]), np.asarray(meta["lat"]), fields["zs"], grid, layers, by_scale=by_scale)
-    m.alike = alike
     errors = None
     if residual:
         from ncore.chaos.residual import Residual
         errors = Residual.load(residual)
-        drain, lives, follow = errors.drain, errors.lives, errors.follow
-        if errors.mountains is not None:
-            m.over(errors.mountains)
+        layers, drain, lives, follow = errors.layers, errors.drain, errors.lives, errors.follow
+    m = Earth(np.asarray(meta["level"]), np.asarray(meta["lat"]), fields["zs"], grid, layers, by_scale=by_scale)
+    m.alike = alike
+    if errors is not None and errors.mountains is not None:
+        m.over(errors.mountains)
     att, report = bank(m, fields, dt.date.fromisoformat(meta["start"]), horizon, **kw)
     if os.path.exists(os.path.join(data, "rain_law.npz")):
         m.rain = raining.load(os.path.join(data, "rain_law.npz"))

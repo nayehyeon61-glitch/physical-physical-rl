@@ -41,7 +41,7 @@ NAMES = {"T": "temperature", "u": "u_component_of_wind", "v": "v_component_of_wi
 
 def core(a):
     """The coarse core over the finer model's mountains with the waves beyond its grid followed, and which numbers of the finer core are its own."""
-    two = twin(Blocks(FINE, a.cache))
+    two = twin(Blocks(FINE, a.cache), a.layers)
     low = two.low
     low.hold(a.unseen)
     low.follow(a.grid, a.drain)
@@ -176,6 +176,7 @@ def main():
     ap.add_argument("--unseen", required=True, metavar="HIDDEN", help="the waves beyond the grid on days of the attractor, and their mountains (finer.py hidden)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--url", default=HOUR)
+    ap.add_argument("--layers", type=int, default=8)
     ap.add_argument("--grid", default="T31")
     ap.add_argument("--drain", type=float, default=0.7)
     ap.add_argument("--from", dest="begin", default="1980-01-01")

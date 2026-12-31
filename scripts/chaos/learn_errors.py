@@ -131,7 +131,8 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     say = lambda *v: print(f"{time.time() - t0:6.0f}s", *v, flush=True)  # noqa: E731
     ready = bool(a.pairs) and os.path.exists(a.pairs)
-    core = dict(drain=a.drain, lives=a.lives, follow=a.follow)
+    known = np.load(a.pairs) if ready else {}
+    core = dict(drain=a.drain, lives=a.lives, follow=a.follow, layers=int(known["layers"]) if "layers" in known else 8)
     for made in (a.remember, a.pace, a.fade, a.give_back, a.own):  # errors that are learnt already know their core
         core = {k: getattr(Residual.load(made), k) for k in core} if made else core
     task = tasks.make("earth", data=a.data, **core, **(dict(days=400) if ready else {}))  # with the pairs at hand only the model is needed
