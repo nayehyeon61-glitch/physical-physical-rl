@@ -205,14 +205,20 @@ def far(a, say):
     low = twin(Blocks(a.url, a.cache), a.layers).low
     low.hold(a.parts[1])
     low.follow(a.grid, a.drain)
-    fine, X, R, context, day = low.beyond, [], [], [], []
-    for q in sorted(pathlib.Path(a.parts[2]).glob("block*.npz")):
-        g, x = np.load(q), np.load(pathlib.Path(a.parts[0]) / q.name)["x"][1:]
-        X.append(g["X"].astype(np.float32)), R.append((x - g["X"]).astype(np.float32)), context.append(g["context"]), day.append(g["day"])
-    X, R, context, day = (np.concatenate(v) for v in (X, R, context, day))
+    fine, files = low.beyond, sorted(pathlib.Path(a.parts[2]).glob("block*.npz"))
+    of = np.concatenate([[(i, j) for j in range(len(np.load(q)["day"]))] for i, q in enumerate(files)])  # block and place of every forecast
+    day = np.concatenate([np.load(q)["day"] for q in files])
     o = np.argsort(day, kind="stable")
-    o = o[np.isfinite(X[o]).all(1) & np.isfinite(R[o]).all(1)]
-    X, R, context, day = X[o], R[o], context[o], day[o]
+    to = np.empty(len(o), int)
+    to[o] = np.arange(len(o))  # into their order of time at once: with many layers the memory holds these arrays once and not twice
+    day, X, R, context = day[o], *(np.empty((len(o), fine.weight.shape[0]), np.float32) for _ in range(2)), np.empty((len(o), 2), np.float32)
+    for i, q in enumerate(files):
+        g, at = np.load(q), to[of[:, 0] == i]
+        X[at], context[at] = g["X"], g["context"]
+        R[at] = np.load(pathlib.Path(a.parts[0]) / q.name)["x"][1:] - X[at]
+    ok = np.array([np.isfinite(x).all() and np.isfinite(r).all() for x, r in zip(X, R)])
+    if not ok.all():
+        X, R, context, day = X[ok], R[ok], context[ok], day[ok]
     out = np.ones(X.shape[1], bool)
     out[np.asarray(low.flat(low.resolved(fine.unflat(jnp.arange(len(out), dtype=jnp.float32))))).round().astype(int)] = False
     n = int((day < dt.date.fromisoformat(a.last).toordinal()).sum())  # the days after are looked at by nobody but the report below
