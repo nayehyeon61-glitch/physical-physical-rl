@@ -122,6 +122,7 @@ class Residual:
     spared = None  # [D] the share of the forecast's waves that the foretold part takes away: deaths too (``find_deaths``)
     fades = None  # [D] the share that the given equations leave of the forecast's waves, the deaths aside (``let_fade``)
     borrowed = None  # [D] the share of a wave that the foretold part keeps alive in the place of the errors' memory (``give_back``), and what the zonal mean lacks of its slow return (``come_back``)
+    edge = None  # {rows, back, low, high, pull}: how far the zonal mean state goes on the attractor, and what brings it back from outside (``stay_inside``)
     drain, lives, follow = 0.0, 0.0, ""  # above 0: they are the errors of a core without its filter (``Sphere.cut``); a grid's name: with the waves beyond it followed there (``Earth.follow``)
     mountains = None  # they are the errors of a core over these mountains (``Earth.over``); None: over its own
     own = None  # by how much the physics of the members of an ensemble depart from the one foretold here (``ncore.chaos.wide.Versions``)
@@ -426,6 +427,32 @@ class Residual:
         self.borrowed = jnp.asarray(add + (0.0 if self.borrowed is None else np.asarray(self.borrowed)), jnp.float32)
         return dict(pairs=len(pairs), returns=found)
 
+    def stay_inside(self, days, context, slow, keep: float = 0.999, most: float = 0.995, pull: float = 0.5) -> dict:
+        """The edge of the attractor. What the learnt physics says of a zonal mean state that the truth never had is a guess, and where the guess points outwards a free run goes on
+        for ever: on 16 layers the winter stratosphere over the south pole got 60 K too cold, where the coldest winter day of ERA5 in 40 years of every second day was 18 K below the usual one (docs/chaos_loop.md, turn 59). The
+        departures of the numbers ``slow [D]`` from the usual state of the season are written in the patterns that go together on the attractor (the eigenvectors of their covariance,
+        in energy, as many as hold the share ``keep``), and each has the range [low, high] that holds the share ``most`` of the truth's ``days [T, D]`` on either side. Inside of it
+        nothing changes. Of what lies outside the share ``pull`` is taken away in every step, as Li et al. (2022, arXiv 2106.06898) hand a learnt flow over to a contraction by a half
+        outside of the region that it has learnt."""
+        at = np.flatnonzero(slow)
+        w = np.asarray(self.weight)[at]
+        X = (np.asarray(days)[:, at] - np.asarray(harmonics(context), np.float64) @ np.asarray(self.clim, np.float64)[:, at]) * w
+        val, vec = np.linalg.eigh(X.T @ X / len(X))
+        val, vec = val[::-1], vec[:, ::-1]
+        J = int(np.searchsorted(np.cumsum(val) / val.sum(), keep)) + 1
+        score = X @ vec[:, :J]
+        low, high = np.quantile(score, 1.0 - most, axis=0), np.quantile(score, most, axis=0)
+        rows, back = np.zeros((J, len(slow)), np.float32), np.zeros((J, len(slow)), np.float32)
+        rows[:, at], back[:, at] = vec[:, :J].T * w, vec[:, :J].T / w
+        self.edge = {k: jnp.asarray(v, jnp.float32) for k, v in dict(rows=rows, back=back, low=low, high=high, pull=pull).items()}
+        return dict(patterns=J, share_outside=round(float(((score < low) | (score > high)).mean()), 4), taken=round(float((((score - np.clip(score, low, high)) ** 2).sum() / (score**2).sum()) ** 0.5), 4))
+
+    def outside(self, d):
+        """What a step takes from the departure ``d [D]`` from the usual state for lying outside the attractor (``stay_inside``)."""
+        e = self.edge
+        score = e["rows"] @ d
+        return e["pull"] * ((score - jnp.clip(score, e["low"], e["high"])) @ e["back"])
+
     def keep_pace(self, x, context, waves) -> dict:
         """The pace. The density of the draws has the same size on every day, for a net that sees one column knows nothing of the globe's day. In
         ERA5 all that is born in a day, winds and temperatures of all scales, is large or small together: the energy goes with the rate at
@@ -552,6 +579,8 @@ class Residual:
             mean = mean + self.of_member(x, context, own, h)
         if self.borrowed is not None:
             mean = mean - self.borrowed * (x - h @ self.clim)
+        if self.edge is not None:
+            mean = mean - self.outside(x - h @ self.clim)
         dx = season * (h @ self.season) + by(learnt) * mean
         dies, fade = dies and self.keep is not None, not dies
         lost = self.keep if dies else self.fades if fade else None
@@ -581,6 +610,8 @@ class Residual:
         if self.keep is not None:
             d.update(keep=np.asarray(self.keep), less=np.asarray(self.less))
         d.update({k: np.asarray(getattr(self, k)) for k in ("memory", "paces", "spared", "fades", "borrowed", "mountains") if getattr(self, k) is not None})
+        if self.edge is not None:
+            d.update({f"edge_{k}": np.asarray(v) for k, v in self.edge.items()})
         for part in (self.wide, self.own, self.hourly, self.far):
             if part is not None:
                 d.update(part.arrays())
@@ -600,6 +631,8 @@ class Residual:
         new.lives, new.follow = float(f["lives"]) if "lives" in f.files else 0.0, str(f["follow"]) if "follow" in f.files else ""
         for k in cls.ARRAYS + tuple(k for k in ("keep", "less", "memory", "paces", "spared", "fades", "borrowed", "mountains") if k in f.files):
             setattr(new, k, jnp.asarray(f[k]))
+        if "edge_rows" in f.files:
+            new.edge = {k: jnp.asarray(f[f"edge_{k}"]) for k in ("rows", "back", "low", "high", "pull")}
         if "wide_zonal" in f.files:
             from ncore.chaos.wide import Wide
             new.wide = Wide.load(f)

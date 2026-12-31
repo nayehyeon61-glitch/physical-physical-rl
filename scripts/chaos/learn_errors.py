@@ -27,6 +27,10 @@ keeps the forecasts of these days.
     python scripts/chaos/learn_errors.py --data data/era5 --come-back runs/chaos/earth_errors/errors.npz --runs runs/chaos/climate/states_*.npz --first 2922 --pairs data/pairs.npz --out runs/chaos/earth_errors_back
 
 adds what the zonal mean lacks of its slow return to the usual state of the season (``Residual.come_back``): free runs of the equation (``climate.py``) beside the days of ``--pairs`` before ``--first``.
+
+    python scripts/chaos/learn_errors.py --data data/era5 --edge runs/chaos/earth_errors_back/errors.npz --first 2922 --pairs data/pairs.npz --out runs/chaos/earth_errors_edge
+
+adds what brings the zonal mean back from outside the attractor (``Residual.stay_inside``); its range is that of the days of ``--pairs`` before ``--first``.
 """
 import argparse
 import json
@@ -130,13 +134,23 @@ def main():
     ap.add_argument("--give-back", help="errors.npz: learn nothing but the life that its waves have borrowed from the memory of the errors")
     ap.add_argument("--come-back", help="errors.npz: learn nothing but the slow return of the zonal mean that free --runs of the equation lack; needs --pairs")
     ap.add_argument("--runs", nargs="+", default=[], metavar="FILE", help="with --come-back: the states that climate.py has written")
-    ap.add_argument("--first", type=int, default=0, help="with --remember, --pace, --own, --fade, --give-back and --come-back: the first day that the nets have not learnt")
+    ap.add_argument("--edge", help="errors.npz: learn nothing but the range of the zonal mean on the attractor, outside of which it is brought back; needs --pairs")
+    ap.add_argument("--first", type=int, default=0, help="with --remember, --pace, --own, --fade, --give-back, --come-back and --edge: the first day that the nets have not learnt")
     a = ap.parse_args()
     if a.whole and a.wide is not None:
         ap.error("--wide goes with the columns, not with --whole")
     out, t0 = pathlib.Path(a.out), time.time()
     out.mkdir(parents=True, exist_ok=True)
     say = lambda *v: print(f"{time.time() - t0:6.0f}s", *v, flush=True)  # noqa: E731
+    if a.edge:  # nor is the core needed here
+        res, f = Residual.load(a.edge), np.load(a.pairs)
+        K, days = res.layers, np.flatnonzero(f["idx"] < (a.first or np.inf))
+        slow = (res.wide.zonal == 0) & (((res.part < K) & (res.wavenumber > 0)) | ((res.part >= 2 * K) & (res.part < 3 * K)))
+        report = res.stay_inside(f["X"][days], f["context"][days], slow)
+        say(f"the edge of the attractor for {int(slow.sum())} numbers of the zonal mean, from {len(days)} days: {report}")
+        res.save(out / "errors.npz")
+        json.dump(report, open(out / "edge.json", "w"), indent=1)
+        return
     if a.come_back:  # the core is not needed
         res, f, runs = Residual.load(a.come_back), np.load(a.pairs), [np.load(v) for v in a.runs]
         runs = [(x, start + 1 + np.arange(len(x))) for v in runs for x, start in zip(v["flat"], v["starts"])]

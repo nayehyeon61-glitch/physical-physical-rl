@@ -190,6 +190,32 @@ def test_the_zonal_mean_comes_back_as_slowly_as_the_truth(tmp_path):
     assert far(run(0.02 + add)) == pytest.approx(far(run(0.1)), rel=0.12) and far(run(0.02)) > 1.7 * far(run(0.1))
 
 
+def test_what_leaves_the_attractor_is_brought_back_and_nothing_else(tmp_path):
+    """The zonal mean of the truth stays within a few of its own sizes. Inside of its range the edge adds nothing, for a state far outside it takes the given share of what lies outside
+    away, and a learnt part that points outwards there no longer runs away. The other waves are never touched."""
+    rng, zonal, C = np.random.default_rng(4), np.tile([0, 0, 1, -1], 3), np.zeros((3, 12))
+    days = np.where(zonal == 0, 1.0 + 0.2 * np.arange(12), 6.0) * rng.normal(size=(4000, 12)) / Toy.weight
+    res = Residual(Toy, ((1, 1), (2, 2), (3, 3)))
+    context = np.zeros((4000, 2), np.float32)
+    res.fit(days[:500], 1e-3 * rng.normal(size=(500, 12)), context[:500], jax.random.key(0), patterns=10, state_patterns=12, flow_patterns=2, flow_state=1, steps=0)
+    res.season, res.clim, res.mean = jnp.asarray(C, jnp.float32), jnp.asarray(C, jnp.float32), jnp.zeros_like(res.mean)
+    found = res.stay_inside(days, context, zonal == 0, keep=0.9999, most=0.995, pull=0.5)
+    assert found["patterns"] == (zonal == 0).sum() and found["share_outside"] == pytest.approx(0.01, abs=0.003)
+    res.save(tmp_path / "e.npz")
+    res = Residual.load(tmp_path / "e.npz")
+    add = lambda v: np.asarray(res.increment(jnp.asarray(v / Toy.weight, jnp.float32), context[0])) * Toy.weight
+    one = np.eye(12)[0]
+    assert np.abs(add(1.5 * one)).max() < 1e-5 and np.abs(add(50.0 * np.eye(12)[2])).max() < 1e-5
+    assert add(20.0 * one)[0] == pytest.approx(-0.5 * (20.0 - 2.6), rel=0.05)
+
+    def run(edge):
+        x = one * 2.0
+        for z in rng.normal(size=(300, 12)):
+            x = x + 0.08 * x * (zonal == 0) + 0.1 * z + (add(x) if edge else 0.0)
+        return np.abs(x[zonal == 0]).max()
+    assert run(True) < 12.0 and run(False) > 1e3  # the widest range is 2.6 x 2.8
+
+
 def test_the_law_is_one_at_rest_and_sees_scales_only_by_numbers_without_units():
     turn, size = jnp.asarray([0.1, 0.7, 0.7]), jnp.asarray([0.3, 0.3, 0.6])
     season, noise, mean = law(jnp.zeros(len(LAW)), turn, size)
