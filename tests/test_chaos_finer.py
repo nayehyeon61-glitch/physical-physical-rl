@@ -14,6 +14,7 @@ import jax.numpy as jnp  # noqa: E402
 from ncore.chaos import generate  # noqa: E402
 from ncore.chaos.finer import Finer, in_place, season, told  # noqa: E402
 from ncore.chaos.models.earth import Earth, EarthParams, GlobeOps, bank  # noqa: E402
+from ncore.chaos.wide import Far, Wide  # noqa: E402
 
 LEVEL = np.array([50, 200, 500, 850, 1000.0]) * 100.0
 rows = lambda n: np.radians(-90.0 + 180.0 / n * (np.arange(n) + 0.5))  # noqa: E731
@@ -149,7 +150,7 @@ def test_the_followed_waves_are_a_term_with_an_equation_of_its_own():
     assert c[i] == pytest.approx(1.0, abs=2e-3) and np.asarray(fit.taken(c, [(1, 21)])).ravel()[0] > 0.999  # that core is the truth here, so nothing is left
 
 
-def test_a_run_begins_with_waves_beyond_the_grid_and_keeps_them(tmp_path):
+def test_a_run_begins_with_waves_beyond_the_grid_and_keeps_them(tmp_path, monkeypatch):
     """beyond.kept: two steps of the equation are two steps of the finer grid from the waves that are seen and those that were drawn; without the term they are not there, and forgotten in between."""
     from ncore.chaos import equation as Q
     n, p = 32, EarthParams(context=jnp.array([0.0, 1.0]))
@@ -194,6 +195,21 @@ def test_a_run_begins_with_waves_beyond_the_grid_and_keeps_them(tmp_path):
     first = jax.jit(g.step)(g.wake(jax.random.key(0), x), p, None, jax.random.key(1))
     np.testing.assert_allclose(of(first.x), of(one.x), atol=2e-4 * step)
     np.testing.assert_allclose(of(jax.jit(g.step)(first, p, None, jax.random.key(2)).x), of(two.x), atol=2e-4 * step)
+    # what a day's forecast of the hidden waves is known to lack is given to them at its end, by the equation and by the flow matching model: here so much that they are gone
+    fine, knows = far.model.beyond, copy.copy(far)
+    beyond, gone = np.ones(len(fine.weight), bool), copy.copy(far.model)
+    beyond[np.asarray(m.flat(far.model.resolved(fine.unflat(jnp.arange(len(beyond), dtype=jnp.float32))))).round().astype(int)] = False
+    zeros, units = np.zeros((3, len(beyond))), Wide(fine.zonal, fine.weight).at
+    gone.given, gone.physics = SimpleNamespace(far=Far(fine.zonal, beyond, zeros, zeros, fine.weight, [(-np.eye(len(q))[:, beyond[q]], np.zeros((len(q), beyond[q].sum()))) for q, _ in units]), hourly=None), True
+    left = gone.put_right(Y, jax.tree.map(jnp.subtract, Y, far.model.lift(far.model.resolved(Y))), p, gone.given)
+    assert np.abs(np.asarray(fine.flat(left)) * np.asarray(fine.weight)).max() < 1e-5 * step
+    assert gone.put_right(Y, left, p) is left
+    monkeypatch.setattr(GlobeOps, "finish", lambda self, x, p, own=None: x)  # nothing for the waves of the grid
+    knows.model = gone
+    end = jax.jit(knows.step)(start, p, jnp.array([1.0, 1.0]), jax.random.key(1))
+    np.testing.assert_allclose(of(end.x), of(one.x), atol=2e-4 * step)
+    assert np.abs(np.asarray(fine.flat(end.hidden[1])) * np.asarray(fine.weight)).max() < 1e-5 * step < np.abs(np.asarray(fine.flat(one.hidden[1])) * np.asarray(fine.weight)).max()
+    monkeypatch.undo()
     without = run(start, p, jnp.array([1.0, 0.0]), jax.random.key(1))
     np.testing.assert_allclose(of(without.x), of(far.model.step(x, p)), atol=2e-4 * step)
     # with beyond.kept below 1 a part of them dies and others of the attractor are born in its place, the mean and the energy stay

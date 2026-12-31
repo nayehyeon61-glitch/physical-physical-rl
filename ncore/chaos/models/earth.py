@@ -430,8 +430,13 @@ class Earth(Corrected, Sphere):
         """:meth:`step` of a core that follows the waves beyond the grid, from a state that holds the waves ``h`` there: the state a step later, and its own waves beyond the grid."""
         full = self.march(jax.tree.map(jnp.add, self.lift(x if key is None or a is None else self.kick(key, x, a)), h), p, a, self.substeps)
         y = self.resolved(full)
-        h = jax.tree.map(jnp.subtract, full, self.lift(y))
+        h = self.put_right(full, jax.tree.map(jnp.subtract, full, self.lift(y)), p, self.residual)
         return y if self.residual is None else self.make_good(y, p.context, a, None if key is None else jax.random.fold_in(key, 1), p.actor), h
+
+    def put_right(self, full, h, p, errors=None):
+        """The waves ``h`` that the grid cannot hold at the end of a step, whose whole state is ``full``, with what the learnt ``errors`` (``Residual.far``) foretell of theirs added."""
+        far = None if errors is None else errors.far
+        return h if far is None else jax.tree.map(jnp.add, h, self.beyond.unflat(far(self.beyond.flat(full), p.context)))
 
     def perturb(self, key, x, size):
         """Add a random large-scale rotational wind (total wavenumbers 1-6, the same in every layer) that moves the

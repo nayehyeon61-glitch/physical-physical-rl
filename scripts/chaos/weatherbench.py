@@ -296,8 +296,11 @@ def ours(a, out, say):
                 s = step(eq, s, P0._replace(context=jnp.asarray(year)[e, h]), jax.random.fold_in(k, h + 1), c)
                 at = jnp.asarray(year)[e, h + 1]
                 own = [q(s.x, at) for q in (read, broad) if q is not None]
-                if wide is not None:  # if the waves beyond the grid are there to be read
-                    own.append(wide(jax.tree.map(jnp.add, there.lift(s.x), s.hidden[1]), at) if (follow or wake is not None) and isinstance(s.hidden, tuple) else own[-1])
+                if wide is not None and (follow or wake is not None) and isinstance(s.hidden, tuple):  # the waves beyond the grid are there to be read, renewed by chance as the next step does it
+                    hidden = there.renew(jax.random.fold_in(k, 10**8 + h), s.hidden[1], jnp.clip(c[eq.kept], 0.0, 1.0) if follow else a.kept, P0._replace(context=at))
+                    own.append(wide(jax.tree.map(jnp.add, there.lift(s.x), hidden), at))
+                elif wide is not None:
+                    own.append(own[-1])
                 return s, jnp.stack(own)
 
             return jax.lax.scan(go, pair, jnp.arange(H))[1]

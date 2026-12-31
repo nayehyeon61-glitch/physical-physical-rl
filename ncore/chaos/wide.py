@@ -257,6 +257,57 @@ class _Of:
         return self.f[self.prefix + k if k in self.files else k]
 
 
+class Far:
+    """What the given equations do wrong in a step on the waves that the grid cannot hold and that a core follows on a finer one (``Earth.follow``): the season's error, and what the whole
+    state of the finer core, the seen waves and the hidden ones, foretells of the rest with a linear operator, one complex matrix for every zonal wavenumber as in :class:`Wide`."""
+
+    def __init__(self, zonal, out, season, clim, weight, matrix):
+        """``zonal, weight [D']``: of the finer core's numbers; ``out [D']``: those that the grid cannot hold; ``season, clim [3, D']``: the harmonics of the error and of the forecast;
+        ``matrix``: for every zonal wavenumber (re, im) from all of its numbers to those of ``out``."""
+        self.zonal, self.out = np.asarray(zonal), np.asarray(out, bool)
+        self.season, self.clim, self.weight = (jnp.asarray(v, jnp.float32) for v in (season, clim, weight))
+        self.at = [(p, q, *(None if i is None else np.flatnonzero(self.out[i]) for i in (p, q))) for p, q in Wide(zonal, np.ones(len(self.zonal))).at]
+        self.matrix = matrix
+
+    def __call__(self, x, context=None):
+        """The change ``[D']`` of the forecast ``x [D']`` of the finer core: 0 on the waves that the grid holds."""
+        h = harmonics(context)
+        a, d = (x - h @ self.clim) * self.weight, jnp.zeros_like(x)
+        for (p, q, i, j), (re, im) in zip(self.at, self.matrix):
+            if len(i) and q is None:
+                d = d.at[p[i]].set(a[p] @ re)
+            elif len(i):
+                d = d.at[p[i]].set(a[p] @ re + a[q] @ im).at[q[j]].set(a[q] @ re - a[p] @ im)
+        return h @ self.season + d / self.weight
+
+    @classmethod
+    def learn(cls, model, out, x, r, context, learnt, looked, log=None, **kw):
+        """``model``: the finer core; ``x, r [n, D']``: its forecasts of a step and what came less the forecast; ``learnt``: the rows to learn from, ``looked``: those that say how strong the
+        penalties are and how far the operator is believed."""
+        out, r = np.asarray(out, bool), np.where(out, r, 0.0).astype(np.float32)
+        of = Wide(model.zonal, model.weight)
+        of.fit(model, x, r, context, learnt, looked, None, steps=0, log=log, **kw)
+        H = np.broadcast_to(np.asarray(harmonics(context), np.float64), (len(x), 1 if context is None else 3))
+        trust, matrix = np.asarray(of.trust_operator), []
+        for (p, _), (re, im) in zip(of.at, of.matrix):
+            i = np.flatnonzero(out[p])
+            matrix.append(tuple(jnp.asarray(np.asarray(v)[:, i] * trust[p[i]]) for v in (re, im)))
+        return cls(model.zonal, out, np.linalg.lstsq(H[learnt], np.asarray(r[learnt], np.float64), rcond=None)[0], of.clim, model.weight, matrix)
+
+    # ---- keeping
+    def arrays(self) -> dict:
+        return dict(far_zonal=self.zonal, far_out=self.out, **{f"far_{k}": np.asarray(getattr(self, k)) for k in ("season", "clim", "weight")},
+                    **{f"far_{name}": np.concatenate([np.asarray(m[i]).ravel() for m in self.matrix]) for i, name in enumerate(("re", "im"))})
+
+    @classmethod
+    def load(cls, f):
+        new = cls(*(f[f"far_{k}"] for k in ("zonal", "out", "season", "clim", "weight")), None)
+        shapes = [(len(p), len(i)) for p, _, i, _ in new.at]
+        ends = np.cumsum([0] + [a * b for a, b in shapes])
+        new.matrix = list(zip(*([jnp.asarray(f[f"far_{k}"][a:b].reshape(n)) for a, b, n in zip(ends, ends[1:], shapes)] for k in ("re", "im"))))
+        return new
+
+
 class Versions:
     """What separate parts of the years teach about the given equations' errors: ``versions(x, context, g [V])`` is by how much the physics of one
     member of an ensemble departs from the physics that all of them share,

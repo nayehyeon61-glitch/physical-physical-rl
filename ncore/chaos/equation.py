@@ -526,7 +526,10 @@ class WithEquation:
             full = jax.tree.map(lambda v, u, w: v + (c[self.kept] > 0.0) * jnp.where(which > GOES_ON, w, u), full, goes_on, self.model.first(k, p, which))
         s = jax.lax.scan(one, Pair(full, lift(s.slow) if self.whole else s.slow, s.sway, s.born), (keys, jnp.arange(self.n_eq)))[0]
         if hidden is not None:
-            hidden = (begins(GOES_ON), jax.tree.map(jnp.subtract, s.x, lift(resolved(s.x))))
+            hidden = jax.tree.map(jnp.subtract, s.x, lift(resolved(s.x)))
+            if getattr(self.model, "physics", False):  # N(x) of the hidden waves, if it has been learnt
+                hidden = self.model.put_right(s.x, hidden, p, self.model.given)
+            hidden = (begins(GOES_ON), hidden)
         s = s._replace(x=resolved(s.x), slow=resolved(s.slow) if self.whole else s.slow, hidden=hidden)
         physics = () if own is None or own.shape[0] < 2 or "physics" not in self.owns else (c[self.owns["physics"]] * own[1:],)
         x = self.ops.finish(s.x, p, *physics) if hasattr(self.ops, "finish") else s.x

@@ -8,6 +8,7 @@
 spread over the time ``--horizon`` days at T42. Of all states the waves of T21 are kept. A day at T42 takes 2 to 4 s on four cores; two or three runs side by side with other ``--begin`` use them best.
 ``join`` puts the parts together in the rows of the bank of ERA5's days, the file that ``find_equation.py globe --finer`` reads, and with ``--pairs`` makes the pairs from which ``learn_errors.py --pairs``
 teaches flow matching what the finer grid knows more than the coarse core with the deaths ``--drain``.
+``forecasts`` makes the day-long forecasts from ERA5's own hidden waves, and ``far`` learns from them what is wrong with these waves after a day (turns 46 and 56 of docs/chaos_loop.md).
 """
 import argparse
 import concurrent.futures
@@ -25,6 +26,8 @@ from ncore.chaos.era5 import Store  # noqa: E402
 from ncore.chaos.finer import Finer, parted, season, told  # noqa: E402
 from ncore.chaos.hourly import Hourly  # noqa: E402
 from ncore.chaos.models.earth import EarthParams  # noqa: E402
+from ncore.chaos.residual import Residual  # noqa: E402
+from ncore.chaos.wide import Far  # noqa: E402
 
 FINE = "https://storage.googleapis.com/weatherbench2/datasets/era5/1959-2022-6h-128x64_equiangular_conservative.zarr"
 FIELDS = {"u": "u_component_of_wind", "v": "v_component_of_wind", "T": "temperature", "ps": "surface_pressure"}
@@ -196,6 +199,40 @@ def forecasts(a, say):
     say(f"{len(o)} pairs of {len(idx)}")
 
 
+def far(a, say):
+    """What the core of ``forecasts`` does wrong in a day on the waves beyond the coarse grid, learnt from its blocks (the second directory) and those of ``states`` (the first) before ``--to``
+    and written to ``--out`` beside the learnt errors ``--errors``, which are those of the same core."""
+    low = twin(Blocks(a.url, a.cache)).low
+    low.hold(a.parts[1])
+    low.follow(a.grid, a.drain)
+    fine, X, R, context, day = low.beyond, [], [], [], []
+    for q in sorted(pathlib.Path(a.parts[2]).glob("block*.npz")):
+        g, x = np.load(q), np.load(pathlib.Path(a.parts[0]) / q.name)["x"][1:]
+        X.append(g["X"].astype(np.float32)), R.append((x - g["X"]).astype(np.float32)), context.append(g["context"]), day.append(g["day"])
+    X, R, context, day = (np.concatenate(v) for v in (X, R, context, day))
+    o = np.argsort(day, kind="stable")
+    o = o[np.isfinite(X[o]).all(1) & np.isfinite(R[o]).all(1)]
+    X, R, context, day = X[o], R[o], context[o], day[o]
+    out = np.ones(X.shape[1], bool)
+    out[np.asarray(low.flat(low.resolved(fine.unflat(jnp.arange(len(out), dtype=jnp.float32))))).round().astype(int)] = False
+    n = int((day < dt.date.fromisoformat(a.last).toordinal()).sum())  # the days after are looked at by nobody but the report below
+    k = int(0.9 * n)
+    say(f"{k} days to learn from, {n - k} to look at, {len(day) - n} unseen; {out.sum()} of {len(out)} numbers beyond the grid")
+    errors = Residual.load(a.errors)
+    if (errors.follow, round(errors.drain, 6)) != (a.grid, round(a.drain, 6)):
+        raise SystemExit(f"the errors {a.errors} are of another core ({errors.follow}, {errors.drain})")
+    errors.far = Far.learn(fine, out, X[:n], R[:n], context[:n], np.arange(k), np.arange(k, n), log=say)
+    if n < len(day):
+        made = np.asarray(jax.jit(lambda v, c: jax.lax.map(lambda q: errors.far(*q), (v, c), batch_size=32))(jnp.asarray(X[n:]), jnp.asarray(context[n:])))
+        kind, l, w = np.minimum(np.asarray(fine.part) // (int(np.asarray(fine.part).max()) // 3), 3), np.asarray(fine.wavenumber), np.asarray(fine.weight)
+        for name, v in (("vorticity", 0), ("divergence", 1), ("temperature", 2), ("surface pressure", 3)):
+            left = [round(float((((R[n:] - made) * w)[:, i] ** 2).sum() / ((R[n:] * w)[:, i] ** 2).sum()), 3) for i in (out & (kind == v) & (l >= a) & (l <= b) for a, b in ((22, 25), (26, 30)))]
+            say(f"{name}: share of the error left on the unseen days, n 22-25 and 26-30", *left)
+    pathlib.Path(a.out).parent.mkdir(parents=True, exist_ok=True)
+    errors.save(a.out)
+    say(a.out)
+
+
 def past(a, say):
     """Paths of the finer grid (``paths`` with a longer --horizon) whose first ``--past`` days are looked at only: what they tell of the waves beyond the coarse grid (``ncore.chaos.finer.told``) is
     written to ``--unseen``, as what the day held with which a run begins, and the rest of the paths to ``--out``, for ``join``."""
@@ -252,8 +289,9 @@ def join(a, say):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("what", choices=("days", "paths", "hidden", "states", "analysed", "forecasts", "past", "join"))
-    ap.add_argument("parts", nargs="*", help="join: the files of days and paths; analysed, forecasts: the directory of states and the file of hidden; past: the file of paths and the file of hidden")
+    ap.add_argument("what", choices=("days", "paths", "hidden", "states", "analysed", "forecasts", "far", "past", "join"))
+    ap.add_argument("parts", nargs="*", help="join: the files of days and paths; analysed, forecasts: the directory of states and the file of hidden; far: the directory of states, the file of hidden and the directory of forecasts; past: the file of paths and the file of hidden")
+    ap.add_argument("--errors", metavar="FILE", help="far: the learnt errors (scripts/chaos/learn_errors.py) that get what is learnt here")
     ap.add_argument("--past", type=int, default=4, help="past: how many days before the start are known")
     ap.add_argument("--out", required=True)
     ap.add_argument("--from", dest="first", default="2010-01-01")
@@ -277,7 +315,7 @@ def main():
     a, t0 = ap.parse_args(), time.time()
     pathlib.Path(a.out).parent.mkdir(parents=True, exist_ok=True)
     say = lambda *v: print(f"{time.time() - t0:6.0f}s", *v, flush=True)  # noqa: E731
-    {"join": join, "hidden": hidden, "states": states, "analysed": analysed, "forecasts": forecasts, "past": past}.get(a.what, run)(a, say)
+    {"join": join, "hidden": hidden, "states": states, "analysed": analysed, "forecasts": forecasts, "far": far, "past": past}.get(a.what, run)(a, say)
 
 
 if __name__ == "__main__":

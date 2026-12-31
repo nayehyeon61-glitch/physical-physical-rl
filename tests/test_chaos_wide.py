@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 from ncore.chaos.residual import Residual
-from ncore.chaos.wide import Versions, Wide
+from ncore.chaos.wide import Far, Versions, Wide
 
 LON, LAT = 16, 8
 
@@ -122,3 +122,24 @@ def test_it_is_a_part_of_the_errors_that_are_learnt(curved, tmp_path):
     res.save(tmp_path / "errors.npz")
     again = Residual.load(tmp_path / "errors.npz")
     np.testing.assert_allclose(again.increment(jnp.asarray(x[1100]), jnp.asarray(c[1100]), model=m), season[0] + mean[0], atol=1e-4)
+
+
+def test_the_waves_beyond_the_grid_are_put_right_by_the_whole_state(tmp_path):
+    """The smallest waves are left behind and lack what the large ones of the same zonal wavenumber should have given them: the operator tells both, and leaves the waves of the grid alone."""
+    m, out = Belt(), Belt.wavenumber > 3
+    x, r, c = world()
+    for k in (2, -2):
+        near, far = [np.flatnonzero((Belt.zonal == k) & (Belt.wavenumber == l))[0] for l in (3, 5)]
+        r[:, far] += 0.5 * x[:, near]
+    learnt, looked, new = np.split(np.arange(1200), [900, 1050])
+    f = Far.learn(m, out, x[:1050], r[:1050], c[:1050], learnt, looked)
+    made = np.asarray(jax.vmap(f)(jnp.asarray(x[new]), jnp.asarray(c[new])))
+    assert (made[:, ~out] == 0.0).all()
+    left = ((made - r[new])[:, out] ** 2).sum(0) / (r[new][:, out] ** 2).sum(0)
+    assert left[r[new][:, out].std(0) > 0.1].max() < 0.05
+    res = Residual(m, ((0, 3), (4, 7)))
+    for k in res.ARRAYS:
+        setattr(res, k, np.zeros(1))
+    res.far = f
+    res.save(tmp_path / "errors.npz")
+    np.testing.assert_allclose(Residual.load(tmp_path / "errors.npz").far(jnp.asarray(x[-1]), jnp.asarray(c[-1])), made[-1], atol=1e-5)
