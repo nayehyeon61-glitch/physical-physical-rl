@@ -57,16 +57,17 @@ def world(n=1200, curved=0.0, seed=0):
 
 
 def test_every_member_of_an_ensemble_has_a_physics_of_its_own(tmp_path):
-    """Four parts of the years that leave the waves behind by different distances: the members' physics differ as much as the parts', and in the mean over
-    the members nothing is added."""
+    """Four parts of the years that leave the waves behind by different distances and bring the global mean back at different rates: the members' physics differ as much as the parts', and in
+    the mean over the members nothing is added. In a run the members differ in all but how they bring the global mean back."""
     m, left = Belt(), (0.2, 0.4, 0.6, 0.8)
+    missed = lambda v, d: turn(v, d) - v - d * v * (Belt.wavenumber == 0)  # noqa: E731
     rng = np.random.default_rng(3)
     waves = (rng.normal(size=(1500, 36)) * 3.0 / (1.0 + Belt.wavenumber)).astype(np.float32)
-    r = np.concatenate([turn(v, d) - v for v, d in zip(np.split(waves, 5), left + (0.5,))]).astype(np.float32)
+    r = np.concatenate([missed(v, d) for v, d in zip(np.split(waves, 5), left + (0.5,))]).astype(np.float32)
     own = Versions.learn(m, waves, r, None, np.split(np.arange(1200), 4), np.arange(1200, 1500))
     x = jnp.asarray(waves[1300])
     each = np.stack([np.asarray(of(x)) + np.asarray(season[0]) for of, season in zip(own.operators, own.seasons)])
-    behind = np.stack([turn(waves[1300], d) - waves[1300] for d in left])
+    behind = np.stack([missed(waves[1300], d) for d in left])
     assert min(np.corrcoef(u, v)[0, 1] for u, v in zip(each, behind)) > 0.97
     g = jnp.asarray(rng.normal(size=(4000, 4)), jnp.float32)
     made = np.asarray(jax.vmap(lambda q: own(x, None, q))(g))
@@ -77,9 +78,14 @@ def test_every_member_of_an_ensemble_has_a_physics_of_its_own(tmp_path):
     res.fit(waves[:300], r[:300], None, jax.random.key(0), None, patterns=8, state_patterns=10, flow_patterns=2, flow_state=2, steps=0)
     alone = res.increment(x, None, model=m)
     res.own = own
-    np.testing.assert_allclose(res.increment(x, None, model=m, own=0.5 * g[0]), alone + 0.5 * made[0], atol=1e-4)
+    usual = jnp.asarray(np.where(Belt.wavenumber == 0, np.asarray(res.clim)[0], waves[1300]), jnp.float32)  # they see the usual global mean, whatever it is: how it comes back is one for all of them
+    departs = 0.5 * np.asarray(own(usual, None, g[0]))
+    np.testing.assert_allclose(res.increment(x, None, model=m, own=0.5 * g[0]), alone + departs, atol=1e-4)
+    warm = x.at[0].add(5.0)
+    assert np.abs(np.asarray(own(warm, None, g[0]) - own(x, None, g[0]))).max() > 0.05  # what the parts of the years say of it differs
+    np.testing.assert_allclose(res.increment(warm, None, model=m, own=0.5 * g[0]) - res.increment(warm, None, model=m), departs, atol=1e-4)
     res.save(tmp_path / "errors.npz")
-    np.testing.assert_allclose(Residual.load(tmp_path / "errors.npz").increment(x, None, model=m, own=0.5 * g[0]), alone + 0.5 * made[0], atol=1e-4)
+    np.testing.assert_allclose(Residual.load(tmp_path / "errors.npz").increment(x, None, model=m, own=0.5 * g[0]), alone + departs, atol=1e-4)
 
 
 def test_the_operator_moves_the_waves_on():

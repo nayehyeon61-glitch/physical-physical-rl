@@ -481,6 +481,12 @@ class Residual:
         the condition leaves the flow the rest to learn (Lee et al. 2026, arXiv 2602.05951)."""
         return model.lay(gauss, model.unflat(x)) if self.lays else gauss
 
+    def blind(self, x, h):
+        """The state as the members' own physics sees it: with the usual global means (temperature of every layer, surface pressure). Nothing but the learnt physics brings these back in a
+        free run, for the equations keep them, and how fast is what separate decades agree about least (volcanoes, trends): among members whose physics differed there too, three in ten
+        had a layer that heated itself, and ran away in weeks to months (docs/chaos_loop.md, turn 60). Their physics still differ in how much they heat."""
+        return jnp.where(jnp.asarray(self.wavenumber) == 0, h @ self.clim, x)
+
     def increment(self, x, context=None, season=1.0, learnt=1.0, noise=None, key=None, model=None, flow_steps: int = 8, actor=None, dies: bool = True, gauss=None, own=None):
         """The change of the state ``[D]`` at the end of a step, from the forecast's vector ``x``: ``season`` times the
         season's part, ``learnt`` times the part that the forecast foretells and, with a ``key``, a draw of what is left
@@ -500,7 +506,7 @@ class Residual:
         if not dies and self.spared is not None:
             mean = mean + self.spared * (x - h @ self.clim)
         if own is not None and self.own is not None:
-            mean = mean + self.own(x, context, own)
+            mean = mean + self.own(self.blind(x, h), context, own)
         if self.borrowed is not None:
             mean = mean - self.borrowed * (x - h @ self.clim)
         dx = season * (h @ self.season) + by(learnt) * mean
