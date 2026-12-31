@@ -214,6 +214,12 @@ def test_what_leaves_the_attractor_is_brought_back_and_nothing_else(tmp_path):
             x = x + 0.08 * x * (zonal == 0) + 0.1 * z + (add(x) if edge else 0.0)
         return np.abs(x[zonal == 0]).max()
     assert run(True) < 12.0 and run(False) > 1e3  # the widest range is 2.6 x 2.8
+    # and what is learnt is asked at the edge: far outside it says what it says there
+    res.mean = jnp.asarray(rng.normal(size=res.mean.shape), jnp.float32)
+    told = lambda v: add(v) + np.asarray(res.outside(jnp.asarray(v / Toy.weight, jnp.float32))) * Toy.weight  # noqa: E731
+    pattern = np.asarray(res.edge["back"])[0] * Toy.weight  # along one pattern, or the others are not yet at their own edges
+    far = told(20.0 * pattern)
+    assert np.allclose(far, told(40.0 * pattern), atol=1e-4) and np.abs(told(1.0 * pattern) - told(2.0 * pattern)).max() > 1e-3
 
 
 def test_the_law_is_one_at_rest_and_sees_scales_only_by_numbers_without_units():

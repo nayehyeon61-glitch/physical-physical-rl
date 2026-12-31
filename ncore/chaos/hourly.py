@@ -49,6 +49,7 @@ class Hourly:
     ``weights``: ``mean [72, D]`` of the errors (in units of 1 / ``UNIT`` of their energy's root), ``net``, ``trust [D]``."""
 
     ARRAYS = ("clim", "mu", "sd", "odd", "size")
+    within = None  # the state at which it is asked, from the state and its season (``Residual.within``); None: the state itself
     UNIT = 30.0  # so that a step of the learning that suits the net's weights suits the means as well
 
     def __init__(self, weights=None, **arrays):
@@ -86,7 +87,8 @@ class Hourly:
 
     def add(self, X, context, hour, model):
         """The state ``X`` (as ``model.lift`` makes it) with the physics of the hour."""
-        return jax.tree.map(jnp.add, X, model.lift(model.unflat(self(model.flat(model.resolved(X)), context, hour, model))))
+        x = model.flat(model.resolved(X))
+        return jax.tree.map(jnp.add, X, model.lift(model.unflat(self(x if self.within is None else self.within(x, context), context, hour, model))))
 
     @staticmethod
     def begin(key, model, width: int = 96, near: int = 3, places: int = 8):
