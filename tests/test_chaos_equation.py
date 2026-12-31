@@ -571,3 +571,18 @@ def test_actors_that_are_alike_are_an_ensemble_of_one_equation(box):
     # among members that damp their eddies too much the one that does not is the better one by its balances, by the density and by what changes in it
     assert ((worth[4] - worth[3])[:, 0].mean(0) > 0.0).all()
     np.testing.assert_allclose(worth[4][:, 1:, 0], worth[3][:, 1:, 0], atol=1e-5)  # the balances of the others are their own
+
+
+def test_a_search_keeps_what_it_is_told_to_give(monkeypatch):
+    """The search of turn 46 on ERA5 ran without the learnt physics, because --finer silently put another value in the place of --given."""
+    import importlib.util
+    import pathlib
+    import sys
+    spec = importlib.util.spec_from_file_location("find_equation", pathlib.Path(__file__).parents[1] / "scripts/chaos/find_equation.py")
+    search = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(search)
+
+    def given(*more):
+        monkeypatch.setattr(sys, "argv", ["find_equation.py", "globe", "--errors", "e.npz", "--out", "o", *more])
+        return search.parsed(search.options()).given
+    assert [given(), given("--finer", "f.npz"), given("--finer", "f.npz", "--given", "physics")] == ["season", "nothing", "physics"]

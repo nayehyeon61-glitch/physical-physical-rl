@@ -443,6 +443,7 @@ def globe(a, say):
         say(f"from {len(rows)} of these days the finer grid's next day, from {len(begun)} of the unseen ones its path")
     core = copy.copy(gen)
     core.residual, core.given, core.physics = None, None if a.given == "nothing" else gen.residual, a.given == "physics"
+    say("beside the primitive equations stands", {"nothing": "nothing", "season": "the error that comes back every year", "physics": "the learnt physics N(x)"}[a.given])
     if a.finer:  # the judge may stand on another core than the equation; beside the learnt physics it is theirs
         core.cut(0.0 if a.given == "nothing" else gen.residual.drain)
         core.beyond = None
