@@ -250,7 +250,13 @@ def ours(a, out, say):
     if found is not None:
         assert len(terms) == len(law), "the equation was found with another vocabulary"
         names = [v.name for v in terms]
-        laws["P + eps(t) C (found)"] = np.array([law[v] for v in names])
+        c = np.array([law[v] for v in names])
+        if a.moving:  # the strengths of every interval of time, the last ones for the days after them
+            e = found["epsilon"]["by interval"]
+            c = np.repeat(c[None], H, 0)
+            for v, factor in e["factor"].items():
+                c[:, names.index(v)] *= np.asarray(factor)[np.searchsorted(e["marks"], np.arange(H), side="right") - 1]
+        laws["P + eps(t) C (found)"] = c
         for q in a.law:  # further equations: name=term:strength,term:strength
             name, body = q.split("=")
             c = np.zeros(len(terms))
@@ -262,11 +268,12 @@ def ours(a, out, say):
     yesterday = None  # what the day before every date has brought that nothing had foretold
     if a.yesterday:
         yesterday = jnp.asarray(res.yesterday(core, EarthParams(), states, angle(np.array([(first + dt.timedelta(days=int(v))).timetuple().tm_yday - 1 for v in days])), order[:, -1]), jnp.float32)
-    begun = None  # what a finer grid's first day adds to every date's
+    begun = None  # what a finer grid's first days add to every date's
     if a.first_day:
         g = np.load(a.first_day)
         row = {int(v): i for i, v in enumerate(g["day"])}
-        begun = jnp.asarray(g["add"][[row[v.toordinal()] for v in D]], jnp.float32)
+        begun = g["add"][[row[v.toordinal()] for v in D]]  # [E, days, D]
+        begun = jnp.asarray(np.concatenate([begun, np.zeros((len(D), H, begun.shape[-1]))], 1)[:, :H], jnp.float32)
     year = angle(np.array([[(v + dt.timedelta(days=h)).timetuple().tm_yday - 1 for h in range(H + 1)] for v in D]))
     eps = float(a.eps)
 
@@ -305,10 +312,11 @@ def ours(a, out, say):
             if wake is not None:
                 pair = wake(jax.random.fold_in(k, 10**7), pair)
 
-            def go(s, h):
+            def go(s, h, c=c):
+                c = c[h] if c.ndim == 2 else c
                 s = step(eq, s, P0._replace(context=jnp.asarray(year)[e, h]), jax.random.fold_in(k, h + 1), c)
                 if begun is not None:
-                    s = s._replace(x=m.unflat(m.flat(s.x) + jnp.where(h == 0, 1.0, 0.0) * begun[e]))
+                    s = s._replace(x=m.unflat(m.flat(s.x) + begun[e, h]))
                 at = jnp.asarray(year)[e, h + 1]
                 own = [q(s.x, at) for q in (read, broad) if q is not None]
                 if wide is not None and (follow or wake is not None) and isinstance(s.hidden, tuple):  # the waves beyond the grid are there to be read, renewed by chance as the next step does it
@@ -325,14 +333,14 @@ def ours(a, out, say):
         N, each = len(D) * M, max(1, a.batch // parts())
         run = spread(lambda e, k, c: jax.lax.map(lambda q: one(q[:2], q[2]), (e, k, c), batch_size=each))
         who = jnp.repeat(jnp.arange(len(D)), M), jax.random.split(jax.random.key(a.seed), N)
-        return lambda c: np.asarray(run(*who, jnp.tile(jnp.asarray(c, jnp.float32), (N, 1)))).reshape((len(D), M, H, len(ways), len(bench.NAMES), 64, 32))
+        return lambda c: np.asarray(run(*who, jnp.repeat(jnp.asarray(c, jnp.float32)[None], N, 0))).reshape((len(D), M, H, len(ways), len(bench.NAMES), 64, 32))
 
     beyond = next((i for i, v in enumerate(terms) if v.name == "z:beyond"), None)
     for what, model in (("law", core), ("physics", column)):
         if what in a.what:
             runs = {}
             for name, c in laws.items():
-                side = beyond is not None and bool(c[beyond] > 0)
+                side = beyond is not None and bool(np.all(c[..., beyond] > 0))
                 if side not in runs:
                     runs[side] = forecasts(model, lambda eq, s, p, k, c: eq.step(s, p, c, k), follow=side)
                 score(name if what == "law" else name.replace("the season's errors", "N(x)").replace("P + eps", "P + N(x) + eps"), runs[side], c)
@@ -407,7 +415,8 @@ def main():
     ap.add_argument("--grow", type=float, help="ours: random stresses grow as this power of the flow's own (WithEquation.settled)")
     ap.add_argument("--waves", type=float, help="ours: newborn eddies are the living waves with new phases, alike at latitudes closer than this many degrees (GlobeOps.rephased)")
     ap.add_argument("--yesterday", action="store_true", help="ours: every forecast begins with the error that the day before its date has brought, as far as the errors remember (Residual.yesterday)")
-    ap.add_argument("--first-day", metavar="FILE", help="ours: what the first day on a finer grid adds to the forecasts of the dates, {day [E] (ordinals), add [E, D]} (turn 64)")
+    ap.add_argument("--moving", action="store_true", help="ours: the equation found with its strengths by interval of time, eps(t)")
+    ap.add_argument("--first-day", metavar="FILE", help="ours: what the first day on a finer grid adds to the forecasts of the dates, {day [E] (ordinals), add [E, days, D]} (turns 64, 65)")
     ap.add_argument("--new", action="store_true", help="ours: leave out the models whose scores --out holds already")
     ap.add_argument("--members", type=int, default=4)
     ap.add_argument("--eps", type=float, default=0.05, help="ours: the size of the start's perturbation, as in the search")
