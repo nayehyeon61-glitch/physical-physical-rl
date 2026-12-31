@@ -433,7 +433,7 @@ class Residual:
         departures of the numbers ``slow [D]`` from the usual state of the season are written in the patterns that go together on the attractor (the eigenvectors of their covariance,
         in energy, as many as hold the share ``keep``), and each has the range [low, high] that holds the share ``most`` of the truth's ``days [T, D]`` on either side. Inside of it
         nothing changes. Of what lies outside the share ``pull`` is taken away in every step, as Li et al. (2022, arXiv 2106.06898) hand a learnt flow over to a contraction by a half
-        outside of the region that it has learnt. And the learnt physics is asked at the edge, never outside of it (``within``): the way back is then the given equations' own."""
+        outside of the region that it has learnt."""
         at = np.flatnonzero(slow)
         w = np.asarray(self.weight)[at]
         X = (np.asarray(days)[:, at] - np.asarray(harmonics(context), np.float64) @ np.asarray(self.clim, np.float64)[:, at]) * w
@@ -444,8 +444,7 @@ class Residual:
         low, high = np.quantile(score, 1.0 - most, axis=0), np.quantile(score, most, axis=0)
         rows, back = np.zeros((J, len(slow)), np.float32), np.zeros((J, len(slow)), np.float32)
         rows[:, at], back[:, at] = vec[:, :J].T * w, vec[:, :J].T / w
-        self.edge = {k: jnp.asarray(v, jnp.float32) for k, v in dict(rows=rows, back=back, low=low, high=high, pull=pull, ask=1.0).items()}
-        self._hour_within()
+        self.edge = {k: jnp.asarray(v, jnp.float32) for k, v in dict(rows=rows, back=back, low=low, high=high, pull=pull).items()}
         return dict(patterns=J, share_outside=round(float(((score < low) | (score > high)).mean()), 4), taken=round(float((((score - np.clip(score, low, high)) ** 2).sum() / (score**2).sum()) ** 0.5), 4))
 
     def outside(self, d):
@@ -453,18 +452,6 @@ class Residual:
         e = self.edge
         score = e["rows"] @ d
         return e["pull"] * ((score - jnp.clip(score, e["low"], e["high"])) @ e["back"])
-
-    def within(self, x, context):
-        """The state at which the learnt physics is asked: ``x [D]`` itself, or the nearest one on the attractor's edge (``stay_inside``)."""
-        if self.edge is None or "ask" not in self.edge:
-            return x
-        return x - self.outside(x - harmonics(context) @ self.clim) / self.edge["pull"]
-
-    def _hour_within(self):
-        """The physics of the hour is asked in the same way."""
-        if self.hourly is not None and self.edge is not None and "ask" in self.edge:
-            self.hourly = copy.copy(self.hourly)
-            self.hourly.within = self.within
 
     def keep_pace(self, x, context, waves) -> dict:
         """The pace. The density of the draws has the same size on every day, for a net that sees one column knows nothing of the globe's day. In
@@ -579,18 +566,17 @@ class Residual:
         (``Versions``)."""
         by = lambda v: jnp.asarray(v)[self.wavenumber] if jnp.ndim(v) else v  # noqa: E731
         h = harmonics(context)
-        ask = self.within(x, context)
-        z = (ask - h @ self.clim) @ self.to_z
+        z = (x - h @ self.clim) @ self.to_z
         mean, column = z @ self.mean, None
         if self.local is not None:
-            column = self.seen(model, model.unflat(ask), context)
+            column = self.seen(model, model.unflat(x), context)
             mean = mean + model.from_grid(self.local.mean(column, actor)) * self.trust[self.wavenumber]
         if self.wide is not None:
-            mean = mean + self.wide(ask, context, model)
+            mean = mean + self.wide(x, context, model)
         if not dies and self.spared is not None:
             mean = mean + self.spared * (x - h @ self.clim)
         if own is not None and self.own is not None:
-            mean = mean + self.of_member(ask, context, own, h)
+            mean = mean + self.of_member(x, context, own, h)
         if self.borrowed is not None:
             mean = mean - self.borrowed * (x - h @ self.clim)
         if self.edge is not None:
@@ -646,14 +632,13 @@ class Residual:
         for k in cls.ARRAYS + tuple(k for k in ("keep", "less", "memory", "paces", "spared", "fades", "borrowed", "mountains") if k in f.files):
             setattr(new, k, jnp.asarray(f[k]))
         if "edge_rows" in f.files:
-            new.edge = {k: jnp.asarray(f[f"edge_{k}"]) for k in ("rows", "back", "low", "high", "pull", "ask") if f"edge_{k}" in f.files}
+            new.edge = {k: jnp.asarray(f[f"edge_{k}"]) for k in ("rows", "back", "low", "high", "pull")}
         if "wide_zonal" in f.files:
             from ncore.chaos.wide import Wide
             new.wide = Wide.load(f)
         if "hour_clim" in f.files:
             from ncore.chaos.hourly import Hourly
             new.hourly = Hourly.load(f)
-            new._hour_within()
         if "far_out" in f.files:
             from ncore.chaos.wide import Far
             new.far = Far.load(f)
