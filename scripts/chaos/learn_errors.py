@@ -23,6 +23,10 @@ reads from the same days what the given equations lose of a wave beside its deat
 
 takes out of what is foretold the life that the waves have borrowed there from the memory of the errors (``Residual.give_back``), from every day after ``--first``. ``--pairs``
 keeps the forecasts of these days.
+
+    python scripts/chaos/learn_errors.py --data data/era5 --come-back runs/chaos/earth_errors/errors.npz --runs runs/chaos/climate/states_*.npz --first 2922 --pairs data/pairs.npz --out runs/chaos/earth_errors_back
+
+adds what the zonal mean lacks of its slow return to the usual state of the season (``Residual.come_back``): free runs of the equation (``climate.py``) beside the days of ``--pairs`` before ``--first``.
 """
 import argparse
 import json
@@ -123,13 +127,26 @@ def main():
     ap.add_argument("--fade", help="errors.npz: learn nothing but what its given equations lose beside the deaths")
     ap.add_argument("--small", type=int, default=11, help="with --fade: only waves of this total wavenumber or more can die")
     ap.add_argument("--give-back", help="errors.npz: learn nothing but the life that its waves have borrowed from the memory of the errors")
-    ap.add_argument("--first", type=int, default=0, help="with --remember, --pace, --own, --fade and --give-back: the first day that the nets have not learnt")
+    ap.add_argument("--come-back", help="errors.npz: learn nothing but the slow return of the zonal mean that free --runs of the equation lack; needs --pairs")
+    ap.add_argument("--runs", nargs="+", default=[], metavar="FILE", help="with --come-back: the states that climate.py has written")
+    ap.add_argument("--first", type=int, default=0, help="with --remember, --pace, --own, --fade, --give-back and --come-back: the first day that the nets have not learnt")
     a = ap.parse_args()
     if a.whole and a.wide is not None:
         ap.error("--wide goes with the columns, not with --whole")
     out, t0 = pathlib.Path(a.out), time.time()
     out.mkdir(parents=True, exist_ok=True)
     say = lambda *v: print(f"{time.time() - t0:6.0f}s", *v, flush=True)  # noqa: E731
+    if a.come_back:  # the core is not needed
+        res, f, runs = Residual.load(a.come_back), np.load(a.pairs), [np.load(v) for v in a.runs]
+        runs = [(x, start + 1 + np.arange(len(x))) for v in runs for x, start in zip(v["flat"], v["starts"])]
+        K, zonal = res.layers, res.wide.zonal == 0
+        slow = zonal & (((res.part < K) & (res.wavenumber > 0)) | ((res.part >= 2 * K) & (res.part < 3 * K)))  # the wind (its vorticity) and the temperature
+        report = res.come_back(f["X"], f["idx"], runs, slow, a.first or None)
+        for q, r in report["returns"].items():
+            say(f"part {q}: added to the return of the zonal mean, 1/day, for the globe's mean and n 1-2, 3-5, 6-10, 11 and more: {r}")
+        res.save(out / "errors.npz")
+        json.dump(report, open(out / "back.json", "w"), indent=1)
+        return
     ready = bool(a.pairs) and os.path.exists(a.pairs)
     known = np.load(a.pairs) if ready else {}
     core = dict(drain=a.drain, lives=a.lives, follow=a.follow, layers=int(known["layers"]) if "layers" in known else 8)

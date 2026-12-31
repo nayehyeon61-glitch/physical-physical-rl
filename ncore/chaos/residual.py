@@ -121,7 +121,7 @@ class Residual:
     wide = None  # what the neighbours foretell (``ncore.chaos.wide.Wide``)
     spared = None  # [D] the share of the forecast's waves that the foretold part takes away: deaths too (``find_deaths``)
     fades = None  # [D] the share that the given equations leave of the forecast's waves, the deaths aside (``let_fade``)
-    borrowed = None  # [D] the share of a wave that the foretold part keeps alive in the place of the errors' memory (``give_back``)
+    borrowed = None  # [D] the share of a wave that the foretold part keeps alive in the place of the errors' memory (``give_back``), and what the zonal mean lacks of its slow return (``come_back``)
     drain, lives, follow = 0.0, 0.0, ""  # above 0: they are the errors of a core without its filter (``Sphere.cut``); a grid's name: with the waves beyond it followed there (``Earth.follow``)
     mountains = None  # they are the errors of a core over these mountains (``Earth.over``); None: over its own
     own = None  # by how much the physics of the members of an ensemble depart from the one foretold here (``ncore.chaos.wide.Versions``)
@@ -385,6 +385,42 @@ class Residual:
         self.borrowed = jnp.asarray(share.ravel()[g], jnp.float32)
         return dict(remembers=rho.round(3).tolist(), borrowed=share.round(4).tolist())
 
+    def come_back(self, days, when, runs, slow, before=None, gap: int = 7, over: float = 1.1) -> dict:
+        """The slow return. How fast the zonal mean state comes back to the usual one of the season, a hundredth to a tenth a day, is lost among the other errors of a single day, so what
+        was learnt from forecasts of a day brings it back too slowly, and in months of free runs it wanders far (docs/chaos_loop.md, turn 60). The rate is read from days that are ``gap``
+        apart, in the truth and in free runs of the equation. Where the runs wander more than ``over`` times as far as the truth, by variable, layer and band of the total wavenumber, the
+        rate that they lack is added to the learnt part, together with the borrowed life (``give_back``), which has the same form.
+
+        ``days [T, D], when [T]``: states of the truth and the whole numbers of their days; ``runs``: the states of free runs ``[(states [T', D], their days [T'])]``; ``slow [D]``: True
+        for the numbers in question (the zonal mean of the wind and the temperature; the divergence follows them within a day); ``before``: the truth's rate is read from the days before
+        this one (what is usual is, too)."""
+        at = np.flatnonzero(slow)
+        l, part = self.wavenumber[at], self.part[at]
+        year = lambda d: np.stack([np.ones(len(d))] + [f(2.0 * np.pi * k * np.asarray(d) / 365.25) for k in (1, 2, 3) for f in (np.sin, np.cos)], 1)  # noqa: E731
+        when, X = np.asarray(when), np.asarray(days)[:, at].astype(np.float64)
+        if before is not None:
+            X, when = X[when < before], when[when < before]
+        usual = np.linalg.lstsq(year(when), X, rcond=None)[0]
+        X, row = X - year(when) @ usual, {int(d): i for i, d in enumerate(when)}
+        pairs = np.array([(i, row[d + gap]) for d, i in row.items() if d + gap in row])
+        R = [np.asarray(x)[10:, at] - year(d[10:]) @ usual for x, d in runs]  # the first days still hold the start
+        truth, free = (X[pairs[:, 0]], X[pairs[:, 1]]), (np.concatenate([x[:-gap] for x in R]), np.concatenate([x[gap:] for x in R]))
+        rate = lambda a, b: -np.log(max((a * b).sum() / max((a**2).sum(), 1e-30), 1e-2)) / gap  # noqa: E731
+        edges = [e for e in ((1, 2), (3, 5), (6, 10), (11, int(l.max()))) if e[0] <= e[1]]
+        add, found = np.zeros(len(self.wavenumber)), {}
+
+        def lacks(m):
+            far = np.sqrt((free[0][:, m] ** 2).sum(1).mean() / max((X[:, m] ** 2).sum(1).mean(), 1e-30)) if m.any() else 0.0
+            return max(0.0, rate(*(v[:, m] for v in truth)) - rate(*(v[:, m] for v in free))) if far > over else 0.0
+
+        for q in np.unique(part):
+            here = part == q
+            r = [lacks(here & (l >= lo) & (l <= hi)) for lo, hi in edges]
+            v = np.where(l[here] == 0, lacks(here & (l == 0)), np.interp(l[here], [0.5 * (lo + hi) for lo, hi in edges], r))
+            add[at[here]], found[int(q)] = v, np.round([lacks(here & (l == 0)), *r], 4).tolist()
+        self.borrowed = jnp.asarray(add + (0.0 if self.borrowed is None else np.asarray(self.borrowed)), jnp.float32)
+        return dict(pairs=len(pairs), returns=found)
+
     def keep_pace(self, x, context, waves) -> dict:
         """The pace. The density of the draws has the same size on every day, for a net that sees one column knows nothing of the globe's day. In
         ERA5 all that is born in a day, winds and temperatures of all scales, is large or small together: the energy goes with the rate at
@@ -481,11 +517,13 @@ class Residual:
         the condition leaves the flow the rest to learn (Lee et al. 2026, arXiv 2602.05951)."""
         return model.lay(gauss, model.unflat(x)) if self.lays else gauss
 
-    def blind(self, x, h):
-        """The state as the members' own physics sees it: with the usual global means (temperature of every layer, surface pressure). Nothing but the learnt physics brings these back in a
-        free run, for the equations keep them, and how fast is what separate decades agree about least (volcanoes, trends): among members whose physics differed there too, three in ten
-        had a layer that heated itself, and ran away in weeks to months (docs/chaos_loop.md, turn 60). Their physics still differ in how much they heat."""
-        return jnp.where(jnp.asarray(self.wavenumber) == 0, h @ self.clim, x)
+    def of_member(self, x, context, own, h):
+        """What the physics of one member of an ensemble adds to the physics that all of them share (``Versions``). It neither sees nor changes the global means (temperature of every
+        layer, surface pressure): the equations keep them, so that in a free run nothing but the learnt physics brings them back, and what separate decades say of it differs most
+        (volcanoes, trends). Among members that differed there too three in ten had a layer that heated itself and ran away within three months, and the others settled at means of
+        their own up to 5 K from ERA5's (docs/chaos_loop.md, turn 60)."""
+        mean = jnp.asarray(self.wavenumber) == 0
+        return jnp.where(mean, 0.0, self.own(jnp.where(mean, h @ self.clim, x), context, own))
 
     def increment(self, x, context=None, season=1.0, learnt=1.0, noise=None, key=None, model=None, flow_steps: int = 8, actor=None, dies: bool = True, gauss=None, own=None):
         """The change of the state ``[D]`` at the end of a step, from the forecast's vector ``x``: ``season`` times the
@@ -506,7 +544,7 @@ class Residual:
         if not dies and self.spared is not None:
             mean = mean + self.spared * (x - h @ self.clim)
         if own is not None and self.own is not None:
-            mean = mean + self.own(self.blind(x, h), context, own)
+            mean = mean + self.of_member(x, context, own, h)
         if self.borrowed is not None:
             mean = mean - self.borrowed * (x - h @ self.clim)
         dx = season * (h @ self.season) + by(learnt) * mean

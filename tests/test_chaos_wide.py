@@ -78,8 +78,8 @@ def test_every_member_of_an_ensemble_has_a_physics_of_its_own(tmp_path):
     res.fit(waves[:300], r[:300], None, jax.random.key(0), None, patterns=8, state_patterns=10, flow_patterns=2, flow_state=2, steps=0)
     alone = res.increment(x, None, model=m)
     res.own = own
-    usual = jnp.asarray(np.where(Belt.wavenumber == 0, np.asarray(res.clim)[0], waves[1300]), jnp.float32)  # they see the usual global mean, whatever it is: how it comes back is one for all of them
-    departs = 0.5 * np.asarray(own(usual, None, g[0]))
+    usual = jnp.asarray(np.where(Belt.wavenumber == 0, np.asarray(res.clim)[0], waves[1300]), jnp.float32)  # they neither see the global mean nor change it: how it comes back is one for all of them
+    departs = 0.5 * np.asarray(own(usual, None, g[0])) * (Belt.wavenumber > 0)
     np.testing.assert_allclose(res.increment(x, None, model=m, own=0.5 * g[0]), alone + departs, atol=1e-4)
     warm = x.at[0].add(5.0)
     assert np.abs(np.asarray(own(warm, None, g[0]) - own(x, None, g[0]))).max() > 0.05  # what the parts of the years say of it differs

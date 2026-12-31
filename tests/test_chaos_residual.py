@@ -168,6 +168,28 @@ def test_the_memory_of_the_errors_is_counted_once(tmp_path):
     assert once == pytest.approx(truth, rel=0.12) and energy(run(by(again))) > 1.8 * truth
 
 
+def test_the_zonal_mean_comes_back_as_slowly_as_the_truth(tmp_path):
+    """The truth's zonal mean comes back by 0.1 a day, that of the free runs by 0.02, and it wanders twice as far; the other waves of both are the same. What is added is the rate that
+    lacks, in the zonal mean alone, and runs with it wander as far as the truth."""
+    rng, n, zonal = np.random.default_rng(3), 20000, np.tile([0, 0, 1, -1], 3)
+
+    def run(back, n=n):
+        x, out = np.zeros(12), []
+        for z in rng.normal(size=(n, 12)):
+            out.append(x)
+            x = (1.0 - np.where(zonal == 0, back, 0.1)) * x + z
+        return np.array(out) / Toy.weight
+
+    res = Residual(Toy, ((1, 1), (2, 2), (3, 3)))
+    days, when = run(0.1) + 5.0 * np.sin(2 * np.pi * np.arange(n) / 365.25)[:, None], np.arange(n)
+    res.season = res.clim = jnp.zeros((3, 12))
+    res.come_back(days, when, [(run(0.02), np.arange(n))], zonal == 0, before=15000)
+    add = np.asarray(res.borrowed)
+    assert np.allclose(add[zonal == 0], 0.08, atol=0.025) and (add[zonal != 0] == 0).all()
+    far = lambda v: float(np.abs(v[:, zonal == 0] * Toy.weight[zonal == 0]).mean())  # noqa: E731
+    assert far(run(0.02 + add)) == pytest.approx(far(run(0.1)), rel=0.12) and far(run(0.02)) > 1.7 * far(run(0.1))
+
+
 def test_the_law_is_one_at_rest_and_sees_scales_only_by_numbers_without_units():
     turn, size = jnp.asarray([0.1, 0.7, 0.7]), jnp.asarray([0.3, 0.3, 0.6])
     season, noise, mean = law(jnp.zeros(len(LAW)), turn, size)
