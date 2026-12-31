@@ -55,6 +55,17 @@ def test_the_energy_cycle_runs_forward_in_a_growing_wave(globe):
     assert float(flat["energy"][plane.ENERGY_KEYS.index("C_ZA_EA")]) == pytest.approx(float(flat["geometry"][6:8].sum()), rel=0.01)
 
 
+def test_the_energy_cycle_does_not_ask_the_top_layer_for_its_vertical_motion(globe):
+    """The air of the highest layer may rise and sink as it will: the reading does not know it, and no conversion changes. One layer lower it counts."""
+    now, prev = state(), state(shift=0.1)
+    cold = np.asarray(now["T"] - now["T"].mean(-2, keepdims=True))  # what rises there is cold: the sign of waves that come from below
+    top, next_ = ({**now, "w": now["w"] + jnp.asarray(0.05 * cold * (np.arange(len(LEVEL)) == i)[:, None, None], jnp.float32)} for i in (0, 1))
+    a, b, c = (globe.energy_cycle(f, prev) for f in (now, top, next_))
+    for k in a:
+        assert float(b[k]) == pytest.approx(float(a[k]), rel=1e-5, abs=1e-12)
+    assert float(c["C_EA_EK"]) < float(a["C_EA_EK"])
+
+
 def test_phase_speed_and_the_lean_with_height(globe):
     c = 0.1  # radians of longitude per day to the east
     for m in (2, 4, 6):

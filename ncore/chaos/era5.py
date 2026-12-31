@@ -116,6 +116,7 @@ class Globe:
         self.p, self.lat, self.packets = np.asarray(p, np.float64), np.asarray(lat, np.float64), packets
         edges = np.concatenate([[0.0], 0.5 * (self.p[1:] + self.p[:-1]), [p_surface]])
         self.dm = (np.diff(edges) / p_surface).astype(np.float32)  # the share of the mass in every layer
+        self.known = (np.arange(len(self.p)) > 0).astype(np.float32)[:, None]  # the levels whose vertical motion is known (``energy_cycle``)
         half = 0.5 * np.gradient(self.lat)
         w = np.sin(self.lat + half) - np.sin(self.lat - half)
         self.w_lat = (w / w.sum()).astype(np.float32)
@@ -158,17 +159,23 @@ class Globe:
     def heating(self, f: dict, prev: dict, dt_days: float = 1.0):
         """The zonal-mean heating ``[level, lat]`` (K/s) that the state asks for: the residual of the thermodynamic
         equation, d[T]/dt + mean and eddy advection - the adiabatic warming. For the reanalysis this is the sun's
-        radiation, the release of latent heat and the heat from the ground together."""
+        radiation, the release of latent heat and the heat from the ground together. (At the highest level it is not to be
+        trusted, see ``energy_cycle``; the levels below take the eddies' vertical flux there as 0.)"""
         zm, cov = (lambda x: x.mean(-2)), (lambda x, y: (Grid.eddy(x) * Grid.eddy(y)).mean(-2))
         T, v, w = f["T"], f["v"], f["w"]
-        Tz, vz, wz, vT, wT = zm(T), zm(v), zm(w), cov(v, T), cov(w, T)
+        Tz, vz, wz, vT, wT = zm(T), zm(v), zm(w), cov(v, T), cov(w, T) * self.known
         return ((Tz - zm(prev["T"])) / (dt_days * 86400.0) + vz * (Tz @ self.ddphi) / RADIUS + wz * (self.ddp @ Tz - KAPPA * Tz / self.pl)
                 + ((vT * self.cos) @ self.ddphi) / (RADIUS * self.cos) + self.ddp @ wT - KAPPA * wT / self.pl)
 
     def energy_cycle(self, f: dict, prev: dict | None = None, dt_days: float = 1.0) -> dict:
         """f: u, v (m/s), T (K), w (omega, Pa/s) ``[level, lon, lat]``, optional ps (Pa, with the orography given to the
         Globe). ``prev``: the fields ``dt_days`` earlier, for the heating. Per unit mass: J/kg and W/kg (times ``mass``:
-        per m^2). In a steady state G_ZA = C_ZA_EA + C_ZA_ZK, and all that reaches the kinetic energy is dissipated."""
+        per m^2). In a steady state G_ZA = C_ZA_EA + C_ZA_ZK, and all that reaches the kinetic energy is dissipated.
+
+        What is made with the vertical motion is summed over the levels below the highest one. The motion comes out of the divergence, and the highest
+        layer reaches from the top of the air to 125 hPa: the divergence that the reanalysis has at one height in it is not the layer's. Waves that travel up
+        through the tropics have their divergence against their temperature there, and the reading makes -0.36 W/m^2 of it where the reanalysis' own vertical
+        motion has -0.02 (docs/chaos_loop.md, turn 52)."""
         zm, cov = (lambda x: x.mean(-2)), (lambda x, y: (Grid.eddy(x) * Grid.eddy(y)).mean(-2))
         ddphi = lambda x: x @ self.ddphi  # noqa: E731
         u, v, T, w = f["u"], f["v"], f["T"], f["w"]
@@ -177,18 +184,19 @@ class Globe:
         Td, wd = Tz - Tg, wz - (wz * self.w_lat).sum(-1, keepdims=True)
         above = self.above(f)
         mean = lambda a: self.mean(a * above)  # noqa: E731
+        known = lambda a: mean(a * self.known)  # noqa: E731
         o = {"E_ZA": 0.5 * CP * mean(gamma * Td**2), "E_EA": 0.5 * CP * mean(gamma * cov(T, T)),
              "E_EK": 0.5 * mean(cov(u, u) + cov(v, v)), "E_ZK": 0.5 * mean(uz**2 + vz**2),
-             "C_ZA_EA": -CP * mean(gamma * (cov(v, T) * ddphi(Tz) / RADIUS + self.pk * cov(w, T) * (self.ddp @ (Td / self.pk)))),
-             "C_EA_EK": -R_DRY * mean(cov(w, T) / self.pl), "C_ZA_ZK": -R_DRY * mean(wd * Td / self.pl),
-             "C_EK_ZK": mean(cov(u, v) * self.cos * ddphi(uz / self.cos) / RADIUS + cov(v, v) * ddphi(vz) / RADIUS - vz * cov(u, u) * self.tan / RADIUS
-                             + cov(w, u) * (self.ddp @ uz) + cov(w, v) * (self.ddp @ vz))}
+             "C_ZA_EA": -CP * (mean(gamma * cov(v, T) * ddphi(Tz) / RADIUS) + known(gamma * self.pk * cov(w, T) * (self.ddp @ (Td / self.pk)))),
+             "C_EA_EK": -R_DRY * known(cov(w, T) / self.pl), "C_ZA_ZK": -R_DRY * known(wd * Td / self.pl),
+             "C_EK_ZK": mean(cov(u, v) * self.cos * ddphi(uz / self.cos) / RADIUS + cov(v, v) * ddphi(vz) / RADIUS - vz * cov(u, u) * self.tan / RADIUS)
+             + known(cov(w, u) * (self.ddp @ uz) + cov(w, v) * (self.ddp @ vz))}
         zero = 0.0 * o["E_ZK"]
         o["G_ZA"], o["C_TOPO"], o["S_HEAT"] = zero, zero, zero
         if prev is not None:
             Q = self.heating(f, prev, dt_days)
-            o["G_ZA"] = CP * mean(gamma * (Q - (Q * self.w_lat).sum(-1, keepdims=True)) * Td)
-            o["S_HEAT"] = -CP * mean((Q - mean(Q) / mean(1.0 + 0.0 * Q)) / Tz)  # heat in where it is warm, out where it is cold: > 0
+            o["G_ZA"] = CP * known(gamma * (Q - (Q * self.w_lat).sum(-1, keepdims=True)) * Td)
+            o["S_HEAT"] = -CP * known((Q - known(Q) / known(1.0 + 0.0 * Q)) / Tz)  # heat in where it is warm, out where it is cold: > 0
         if "ps" in f and self.h is not None:  # the pressure drag of the mountains on the atmosphere, -[p_s dh/dx], times [u] at the ground
             drag = -(Grid.eddy(f["ps"]) * self.dhdx).mean(-2)
             o["C_TOPO"] = (uz[-1] * drag * self.w_lat).sum() / self.mass

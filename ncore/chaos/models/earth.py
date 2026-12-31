@@ -965,12 +965,6 @@ class GlobeOps:
     def advance(self, x, p):
         return self.m.march(x, p, None, self.every)
 
-    def lift(self, x):
-        return self.m.lift(x)
-
-    def resolved(self, x):
-        return self.m.resolved(x)
-
     @property
     def versions(self) -> int:
         """How many versions of the learnt physics a member can be made of (0: all members have the same)."""

@@ -459,7 +459,7 @@ def test_the_eddies_beyond_the_boxs_grid_can_be_followed(box):
     far = eq.following(48)
     low, fine = far.model, far.model.beyond
     x = states[0]
-    assert m.beyond is None and m.lift(x) is x and fine.grid.nx == 48 and far.ops.m is low
+    assert m.beyond is None and m.lift(x) is x and fine.grid.nx == 48 and far.ops.m is fine
     X, Y = np.meshgrid(*(2.0 * np.pi * np.arange(n) / n for n in (32, 32)), indexing="ij")
     X2, Y2 = np.meshgrid(*(2.0 * np.pi * np.arange(n) / n for n in (48, 48)), indexing="ij")
     wave = lambda a, b: 1.5 * np.cos(3 * a - 2 * b) + 0.5 * np.sin(5 * b)  # noqa: E731
@@ -493,13 +493,51 @@ def test_the_eddies_beyond_the_boxs_grid_can_be_followed(box):
     few = Q.WithEquation(mine, BoxOps(mine, 3), [t for t in terms if t.name in ("z:hyper.one", "z:beyond", "z:beyond.kept")], tau=2.0, every=3)
     known, blind = (Q.Fit(few, Q.Pair(seen[20:36], seen[20:36], hidden=h), seen[21:37], P, jax.random.key(0), batch=16, beyond=48) for h in (jnp.arange(16), None))
     left = [1.0 - np.asarray(f.taken(f.strengths([few.beyond]), [(1, 99)])).ravel()[0] for f in (known, blind)]
-    assert known.strengths([few.beyond])[few.beyond] == pytest.approx(1.0, abs=2e-3) and left[0] < 1e-3 < 0.1 * left[1]
+    assert known.strengths([few.beyond])[few.beyond] == 1.0 and left[0] < 1e-3 < 0.1 * left[1]
+    alone, beside = known.strengths([0]), known.strengths([0, few.beyond])  # a damping makes up for what the grid cuts off; beside the followed eddies, read where these end, there is nothing left for it
+    assert few.term_names[0] == "z:hyper.one" and alone[0] > 2e-3 and abs(beside[0]) < 0.1 * alone[0] and known.score(beside) > known.score(alone) + 1.0
     others = jax.vmap(lambda k: low.renew(k, hidden[40], 0.5))(jax.random.split(jax.random.key(0), 200))
     np.testing.assert_allclose(low.renew(jax.random.key(0), hidden[40], 1.0), hidden[40], atol=1e-3)
     k = np.asarray(jnp.round(jnp.sqrt(fine.grid.K2)))
     mean, at = np.asarray(low.unseen.mean(0)), (k == 11) & (np.abs(np.asarray(hidden[40])) > 0)  # the first shell with waves of the finer grid alone
     goes = 0.5 ** ((np.sqrt(np.asarray(fine.grid.K2)) / low.grid.KX[low.grid.mask > 0].max()) ** A.RENEWED)
     np.testing.assert_allclose(np.asarray(others.mean(0))[at], (mean + goes * (np.asarray(hidden[40]) - mean))[at], atol=0.25 * np.abs(np.asarray(hidden)).max(0)[at].max())
+
+
+def test_a_run_that_has_been_opened_can_be_opened_again():
+    """Judges and equations open the same start one after the other: what a run holds beyond the grid by then does not hide which first waves are its own."""
+    assert int(Q.begins()) == -1 and int(Q.begins(Q.begins(7))) == 7
+    assert int(Q.begins((Q.begins(3), jnp.zeros((2, 4))))) == 3
+
+
+def test_the_other_terms_stand_where_the_followed_grid_ends(box, tmp_path):
+    """``WithEquation.whole``: what dies and is born at the end of a grid does so at the end of the finer one if that is where the equation ends, by the same law of k / k_c."""
+    m, _, states = box
+    terms = [t for t in Q.vocabulary(("z",)) if t.name in ("z:renew.8", "z:hyper.one")] + [Q.Term("beyond", "", "a")]
+    eq = Q.WithEquation(m, BoxOps(m, 3), terms, tau=2.0, every=3)
+    far, c = eq.following(48), law(eq, renew_8=0.8, beyond=1.0)
+    fine = far.model.beyond
+    X = jax.lax.scan(lambda v, _: (fine.step(v, P), None), far.model.lift(states[5]), None, length=12)[0]
+    x = far.model.resolved(X)
+    draws = lambda e, v: np.asarray(jax.vmap(lambda k: e.change(v, v, c, k))(jax.random.split(jax.random.key(0), 300)))  # noqa: E731
+    share = []  # what a renewal at the end of a grid makes new of every wavenumber, beside what is there
+    for e, v, g, n in ((eq, x, m, 32), (far, X, fine, 48)):
+        d = draws(e, v)
+        shell, on = np.round(np.sqrt(np.asarray(g.grid.K2))).astype(int), np.asarray(e.ops.eddies)
+        by = lambda q: np.bincount(shell[on], np.asarray(q)[on], minlength=40)  # noqa: E731
+        share.append((by((np.abs(d) ** 2).mean(0)) / np.maximum(by(np.abs(np.asarray(v)) ** 2), 1e-30)) / (2.0 * 0.64 * e.h * np.r_[np.asarray(e.ops.turn(v)), np.zeros(40)][:40]))
+    assert share[0][10] == pytest.approx(1.0, rel=0.15) and share[1][16] == pytest.approx(1.0, rel=0.15)
+    assert share[1][10] == pytest.approx((10 / 16) ** 8, rel=0.15) and share[1][8] < 0.03 * share[0][8]
+    still = far.step(Q.Pair(x, x), P, 0.0 * c)  # a step ends on the seen grid, with the slow part of the flow there
+    np.testing.assert_allclose(still.x, far.model.resolved(fine.step(far.model.lift(x), P)), atol=1e-3 * float(jnp.abs(x).max()))
+    assert still.slow.shape == x.shape and 0.0 < float(jnp.abs(still.slow - x).max()) < float(jnp.abs(still.x - x).max())
+    fit = Q.Fit(eq, Q.Pair(states[:12], states[:12]), states[1:13], P, jax.random.key(0), batch=12, beyond=48)
+    fit.save(tmp_path / "fit.npz")
+    same = Q.Fit.load(tmp_path / "fit.npz", eq)
+    for structure in ((0, 1), (0, 1, eq.beyond)):
+        a = fit.strengths(structure)
+        np.testing.assert_allclose(same.strengths(structure), a, rtol=1e-6)
+        assert same.score(a) == pytest.approx(fit.score(a), rel=1e-6)
 
 
 def test_an_actor_is_worth_what_it_brings_to_its_ensemble(box):

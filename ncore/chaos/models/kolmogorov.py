@@ -430,17 +430,14 @@ class BoxOps:
         return (self.eddies * ((keep[self.shell] - 1.0) * x + new * xi)).astype(x.dtype)
 
     def advance(self, x, p):
-        m = self.m if self.m.beyond is None else self.m.beyond
-        f = m.solver.RK4_CN(control_field=lambda w: sum(m._sources(w, p, None)))
+        f = self.m.solver.RK4_CN(control_field=lambda w: sum(self.m._sources(w, p, None)))
         for _ in range(self.every):
             x = f(x)
         return x
 
-    def lift(self, x):
-        return self.m.lift(x)
-
-    def resolved(self, x):
-        return self.m.resolved(x)
+    def farther(self, model):
+        """These operators at the end of the grid on which the ``model`` follows the eddies beyond its own (``Kolmogorov.follow``)."""
+        return BoxOps(model.beyond, self.every).made(placing=self.placing, draws=self.draws, held=self.held)
 
 
 # ---- the model with too coarse a grid, and the bank of a truth on a fine one

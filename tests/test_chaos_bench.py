@@ -82,3 +82,51 @@ def test_what_the_state_does_not_say_is_learnt_with_the_season(model):
     y = np.asarray(jax.jit(jax.vmap(read.fit(raw, truth, ctx).dress))(jnp.asarray(raw), jnp.asarray(ctx)))
     err = np.sqrt(((y - truth) ** 2).mean((0, 2, 3)))
     assert (err < np.array([0.1, 0.02, 0.02, 0.02, 0.05, 0.2, 0.02, 0.02])).all(), err
+
+
+def test_a_value_of_the_reanalysis_is_the_mean_over_its_cell(model):
+    """A state analysed from cells of half the width: what the reading says of a cell is the mean over the middles of its halves, along both axes."""
+    width = 2.0 * np.pi / 64
+    read, at = bench.Reading(model, LAT, full=True, cell=np.degrees(width) / 2), bench.Reading(model, LAT, full=True)
+    n = model.coords.horizontal.nodal_shape[0]
+    own, cells = 2.0 * np.pi * np.arange(n) / n, width * np.arange(64)
+    for m in (0, 1, 7, 21):
+        assert np.allclose(read.over @ np.cos(m * own + 0.4), np.cos(m * width / 4) * np.cos(m * cells + 0.4), atol=2e-5), m
+    f = np.sin(np.asarray(model.lat)) ** 3  # a smooth field
+    mean = lambda q: 0.5 * sum(np.sin(q + s * width / 4) ** 3 * np.cos(q + s * width / 4) for s in (-1, 1)) / (np.cos(q) * np.cos(width / 4))  # noqa: E731
+    assert np.abs(f @ read.back - mean(np.asarray(LAT)))[1:-1].max() < 1e-4
+    assert at.over is None and np.abs(f @ at.back - np.sin(LAT) ** 3).max() < 0.02
+
+
+def test_the_column_of_air_tells_more(model, tmp_path):
+    """With ``full`` a variable goes with the whole column, and the model that follows the waves beyond its grid is read with them."""
+    n = 80
+    turn = 2.0 * np.pi * np.arange(n) / 40.0
+    ctx = np.stack([np.sin(turn), np.cos(turn)], -1).astype(np.float32)
+    raw_of = lambda read, m, f: np.asarray(jax.jit(lambda q: jax.lax.map(lambda v: read.physical(m(v)), q))({k: jnp.asarray(np.stack([v[k] for v in f])) for k in ("u", "v", "T", "ps")}))  # noqa: E731
+    f = [day(i, c=0.7) for i in range(n)]
+    wide, thin = bench.Reading(model, LAT, full=True), bench.Reading(model, LAT)
+    raw = raw_of(wide, model.from_data, f)
+    assert raw.shape == (n, len(wide.raw), 64, 32) and np.isfinite(raw).all()
+    assert np.allclose(raw[:, :5], raw_of(thin, model.from_data, f)[:, :5], rtol=1e-5)  # what follows from the state by itself is the same
+    raw = raw + np.random.default_rng(1).normal(size=raw.shape).astype(np.float32)
+    get = lambda k: raw[:, wide.raw.index(k)]  # noqa: E731
+    truth = np.stack([get("z500") + 2.0 * get("wet8"), get("t850") - 0.3 * get("T7") + 0.2 * get("T5") + 1.0, get("u850") + 0.1 * get("v7"), get("v850"), get("T8") + 0.5 * get("wet8"),
+                      get("msl") - get("T6"), get("u8") - 0.2 * get("T7"), get("v8")], 1)
+    late = np.arange(n) >= 60  # days that it has not seen
+    y = np.asarray(jax.jit(jax.vmap(wide.fit(raw[~late], truth[~late], ctx[~late], 1e-6).dress))(jnp.asarray(raw[late]), jnp.asarray(ctx[late])))
+    err = np.sqrt(((y - truth[late]) ** 2).mean((0, 2, 3)))
+    assert err.max() < 0.1, err
+    wide.save(tmp_path / "wide.npz")
+    assert np.allclose(bench.Reading(model, LAT, full=True).load(tmp_path / "wide.npz").coef["t850"], wide.coef["t850"])
+    with pytest.raises(AssertionError):
+        thin.load(tmp_path / "wide.npz")
+    import copy
+    finer = copy.copy(model)
+    finer.follow("T31")
+    far = bench.Reading(finer.beyond, LAT, full=True)
+    x = model.from_data({k: jnp.asarray(v) for k, v in f[0].items()})
+    one, two = np.asarray(jax.jit(wide.physical)(x)), np.asarray(jax.jit(lambda x: far.physical(finer.lift(x)))(x))
+    low = ZS < 100.0
+    for k, most in (("t850", 0.5), ("u850", 0.5), ("v850", 0.5), ("T5", 0.2), ("u6", 0.5), ("turn7", 0.5)):  # the two grids end at different latitudes: next to the poles the winds differ most
+        assert np.abs(one - two)[wide.raw.index(k)][low].max() < most, k

@@ -17,7 +17,11 @@ u850, v850 and the pressure at sea level follow from it by hydrostatics and inte
 the same way every year (the water's part of the thickness, the cut mountains) is a map with the season's march, taken from the years the model
 has learnt from. The air at 2 m and the wind at 10 m are no variables of this model: they are read from its lowest two
 layers with a regression in every cell, on the same years. A state of the analysis read in this way has an error too (``floor``),
-which no forecast of the model gets below."""
+which no forecast of the model gets below.
+
+That error is not small: on the first day it was 39 to 84 % of the squared error of a whole forecast (turn 50 of the loop). With ``full`` every
+variable gets a regression on the column of air it stands in (the water that the model does not know goes with the warmth and the lift of the air),
+and a model that follows the waves beyond its grid is read with them (a ``model`` of the finer grid, whose states are ``lift(x) + h``)."""
 from __future__ import annotations
 
 import jax
@@ -85,21 +89,48 @@ def beside(one: dict, other: dict, key: str = "crps"):
     return 100.0 * half * d.mean(0) / m, 100.0 * half * d.std(0, ddof=1) / np.sqrt(len(d)) / m
 
 
+def smooth(own, at) -> np.ndarray:
+    """``[len(own), *at.shape]`` the cubic splines through one row of ``own`` each, at the rows ``at``."""
+    from scipy.interpolate import CubicSpline
+    order = np.argsort(own)
+    y = np.empty((len(own),) + np.shape(at))
+    y[order] = np.moveaxis(CubicSpline(own[order], np.eye(len(own)))(at), -1, 0)
+    return y
+
+
 class Reading:
     """The variables of ``VARIABLES`` from a state of ``Earth``, on the rows ``lat`` of the reanalysis."""
     OWN = ("z500", "t850", "u850", "v850", "msl")  # follow from the state; the others from the fields after them
     LOW = {"t2m": ("T8", "T7"), "u10": ("u8", "v8"), "v10": ("u8", "v8")}
     RAW = OWN + ("T8", "T7", "u8", "v8")
+    WET = ("T8", "T7", "T6", "T5", "T4", "wet8", "wet7", "down7", "turn7")  # what the water in the air goes with
+    FULL = {"z500": ("z500", "msl", *WET), "t850": ("t850", "msl", *WET), "u850": ("u850", "u8", "u7", "u6", "v8", "v7"), "v850": ("v850", "v8", "v7", "v6", "u8", "u7"),
+            "msl": ("msl", "z500", *WET), "t2m": ("msl", "u8", "v8", *WET), "u10": ("u850", "u8", "u7", "v8", "T8", "T7", "msl"), "v10": ("v850", "v8", "v7", "u8", "T8", "T7", "msl")}
 
-    def __init__(self, model, lat, points: int = 16):
-        self.m, self.points = model, points
+    def __init__(self, model, lat, points: int = 16, full: bool = False, cell: float = 0.0):
+        """``full``: every variable is regressed on its column. ``cell``: the width (degrees) of the cells that the model's states were analysed from, where these are finer than those of ``lat``:
+        a value of the reanalysis is the mean over its cell."""
+        self.m, self.points, self.full = model, points, full
+        self.uses = self.FULL if full else self.LOW
+        self.raw = self.OWN + (("T8", "T7", "T6", "T5", "T4", "wet8", "wet7", "down7", "turn7", "u8", "u7", "u6", "v8", "v7", "v6") if full else ("T8", "T7", "u8", "v8"))
         self.back = np.stack([np.interp(np.asarray(lat), np.asarray(model.lat), row) for row in np.eye(len(model.lat))]).astype(np.float32)  # x @ back
+        self.over, rows = None, 2 * len(lat)  # across @ x: from the model's meridians to those of the reanalysis
+        n = model.coords.horizontal.nodal_shape[0]
+        if cell or n != rows:
+            wide = 2.0 * np.pi / rows
+            aside = 0.5 * (wide - np.radians(cell)) if cell else 0.0  # the mean over a cell of two such halves is the mean of what stands in their middles
+            m, far = np.arange(1, (n - 1) // 2 + 1), wide * np.arange(rows)[:, None] - 2.0 * np.pi / n * np.arange(n)[None]
+            self.over = ((1.0 + 2.0 * (np.cos(m * far[..., None]) * np.cos(m * aside)).sum(-1)) / n).astype(np.float32)
+            at, own = np.asarray(lat, np.float64), np.asarray(model.lat, np.float64)
+            y = np.stack([np.clip(at - aside, own.min(), own.max()), np.clip(at + aside, own.min(), own.max())])
+            g = np.stack([np.cos(at - aside), np.cos(at + aside)]).clip(1e-6)
+            self.back = np.einsum("ho,iho->io", g / g.sum(0), smooth(own, y)).astype(np.float32)
         self.coef = None  # {variable: [regressors, lon, lat]}
 
     def physical(self, x):
         """``[RAW, lon, lat]`` what the state says by itself, on the model's own mountains."""
         m = self.m
-        _, u, v, T, ps = m._nodal(x)
+        aux, u, v, T, ps = m._nodal(x)
         u, v, T, ps = u / m.ms, v / m.ms, T / m.K, ps[0] / m.Pa
         K, shape = T.shape[0], ps.shape
         ln = jnp.log(jnp.asarray(m.sigma, jnp.float32))[:, None] + jnp.log(ps).reshape(1, -1)  # ln p of the layers in every column
@@ -118,8 +149,14 @@ class Reading:
         ground = col(T)[-1] * jnp.exp(warm * (lp[0] - ln[-1]))
         one = jnp.full((1, lp.shape[1]), p850)
         out = [GRAVITY * h + R_DRY * thick, at(col(T), one, warm)[0], at(col(u), one)[0], at(col(v), one)[0],
-               ps.reshape(-1) * jnp.exp(GRAVITY * h / (R_DRY * (ground + 0.5 * LAPSE * h))), T[-1].reshape(-1), T[-2].reshape(-1), u[-1].reshape(-1), v[-1].reshape(-1)]
-        return jnp.stack([y.reshape(shape) @ self.back for y in out])
+               ps.reshape(-1) * jnp.exp(GRAVITY * h / (R_DRY * (ground + 0.5 * LAPSE * h)))]
+        wet = lambda t: 1e-3 * 611.2 * jnp.exp(17.67 * (t - 273.15) / jnp.maximum(t - 29.65, 50.0))  # what vapour the air could hold (kPa)  # noqa: E731
+        day = m.day / 86400.0 * 1.0e5  # rates in 1e-5 /s
+        beside = {**{f"T{k + 1}": T[k] for k in range(K)}, **{f"u{k + 1}": u[k] for k in range(K)}, **{f"v{k + 1}": v[k] for k in range(K)}}
+        if self.full:
+            beside.update({"wet8": wet(T[-1]), "wet7": wet(T[-2]), "down7": aux.divergence[-2] * day, "turn7": aux.vorticity[-2] * day})
+        out = jnp.stack([y.reshape(shape) for y in out] + [beside[k].reshape(shape) for k in self.raw[len(self.OWN):]])
+        return (out if self.over is None else jnp.einsum("oi,kil->kol", self.over, out)) @ self.back
 
     def fit(self, raw, truth, contexts, ridge: float = 1e-4):
         """``raw [N, RAW, lon, lat]`` (``physical`` of analysed states), ``truth [N, V, lon, lat]``, ``contexts [N, 2]``: in every cell the season's
@@ -129,8 +166,8 @@ class Reading:
         for i, name in enumerate(NAMES):
             own = name in self.OWN
             X = [np.broadcast_to(S[:, k, None, None], raw.shape[:1] + raw.shape[2:]) for k in range(S.shape[1])]
-            X += [] if own else [np.asarray(raw[:, self.RAW.index(f)], np.float64) for f in self.LOW[name]]
-            y = np.asarray(truth[:, i], np.float64) - (raw[:, self.RAW.index(name)] if own else 0.0)
+            X += [np.asarray(raw[:, self.raw.index(f)], np.float64) for f in self.uses.get(name, ())]
+            y = np.asarray(truth[:, i], np.float64) - (raw[:, self.raw.index(name)] if own else 0.0)
             X = np.stack(X)  # [q, N, lon, lat]
             mu = np.where(np.arange(len(X)) < S.shape[1], 0.0, 1.0)[:, None, None] * X.mean(1)  # the regressors about their means: a well-posed solution
             Z = X - mu[:, None]
@@ -147,20 +184,18 @@ class Reading:
         s, out = harmonics(jnp.asarray(context)), []
         for name in NAMES:
             c = jnp.asarray(self.coef[name])
-            y = jnp.tensordot(s, c[: s.shape[0]], 1)
-            if name in self.OWN:
-                out.append(raw[self.RAW.index(name)] + y)
-            else:
-                out.append(y + sum(c[s.shape[0] + j] * raw[self.RAW.index(f)] for j, f in enumerate(self.LOW[name])))
+            y = jnp.tensordot(s, c[: s.shape[0]], 1) + (raw[self.raw.index(name)] if name in self.OWN else 0.0)
+            out.append(y + sum(c[s.shape[0] + j] * raw[self.raw.index(f)] for j, f in enumerate(self.uses.get(name, ()))))
         return jnp.stack(out)
 
     def __call__(self, x, context):
         return self.dress(self.physical(x), context)
 
     def save(self, path):
-        np.savez(path, back=self.back, **self.coef)
+        np.savez(path, back=self.back, full=self.full, **self.coef)
 
     def load(self, path):
         d = np.load(path)
+        assert bool(d["full"] if "full" in d.files else False) == self.full, "the reading was learnt with other regressors"
         self.coef = {k: d[k] for k in NAMES}
         return self

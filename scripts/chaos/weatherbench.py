@@ -166,34 +166,49 @@ def ours(a, out, say):
         there_on = lambda days: [jnp.concatenate(v) if isinstance(v[0], jax.Array) else jax.tree.map(lambda *u: jnp.concatenate(u), *v)  # noqa: E731
                                  for v in zip(*(halves(jnp.asarray(q)) for q in np.array_split(fine_days(a.fine, days)[1], max(1, len(days) // 64))))]
         fine = there_on([d.toordinal() for d in D])  # the waves that are seen, and those that are not, of every date
-        m.begun = dict(h=fine[1], context=jnp.asarray(angle(np.array([d.timetuple().tm_yday for d in D]))))
-        say(f"the hidden waves of {len(D)} dates are known")
+        if a.told:
+            m.hold(a.unseen, a.told)
+        elif not a.untold:
+            m.begun = dict(h=fine[1], context=jnp.asarray(angle(np.array([d.timetuple().tm_yday for d in D]))))
+        say(f"the hidden waves of {len(D)} dates are " + ("told by the days before" if a.told else "drawn from the attractor" if a.untold else "known"))
     # ---- the reading, on the years that the errors were learnt from
-    read, kept = bench.Reading(m, lat), pathlib.Path(a.reading or out / "reading.npz")
-    physical = jax.jit(lambda f: jax.lax.map(lambda q: read.physical(m.from_data(q)), f, batch_size=32))
-    raws = lambda fields, idx: np.concatenate([np.asarray(physical({k: jnp.asarray(np.asarray(fields[k][j])) for k in ("u", "v", "T", "ps")})) for j in np.array_split(idx, max(1, len(idx) // 128))])  # noqa: E731
-    if kept.exists():
-        read.load(kept)
-        report = json.load(open(kept.with_suffix(".json")))
-    else:
-        level = [int(round(v / 100)) for v in meta["level"]].index(850)
-        era = {n: (np.load(pathlib.Path(a.weather) / f"era_{n}.npy", mmap_mode="r") if n not in ("t850", "u850", "v850") else None) for n in bench.NAMES}
-        pick = lambda idx: np.stack([np.asarray(era[n][idx]) if era[n] is not None else np.asarray(old[{"t": "T", "u": "u", "v": "v"}[n[0]]][idx][:, level]) for n in bench.NAMES], 1)  # noqa: E731
-        doy = day_of_year(start0, old["u"].shape[0])
-        cut = (dt.date(2018, 1, 1) - start0).days
+    cell = 180.0 / 64 if fine is not None else 0.0  # what the finer analyses are the means of
+    read = bench.Reading(m, lat)
+    broad = bench.Reading(m, lat, full=True, cell=cell) if a.column else None  # with the column of air
+    wide = bench.Reading(there.beyond, lat, full=True, cell=cell) if a.column and fine is not None else None  # for the models that know the waves beyond the grid
+    level = [int(round(v / 100)) for v in meta["level"]].index(850)
+    era = {n: (np.load(pathlib.Path(a.weather) / f"era_{n}.npy", mmap_mode="r") if n not in ("t850", "u850", "v850") else None) for n in bench.NAMES}
+    pick = lambda idx: np.stack([np.asarray(era[n][idx]) if era[n] is not None else np.asarray(old[{"t": "T", "u": "u", "v": "v"}[n[0]]][idx][:, level]) for n in bench.NAMES], 1)  # noqa: E731
+    doy, cut = day_of_year(start0, old["u"].shape[0]), (dt.date(2018, 1, 1) - start0).days
+
+    def taught(read, kept, words):
+        """The reading from the file ``kept``, or learnt now and written there."""
+        if kept.exists():
+            read.load(kept)
+            return say(words, json.load(open(kept.with_suffix(".json")))["floor"])
         idx, new = np.arange(0, cut, a.reading_every), np.arange(cut, old["u"].shape[0], 7)
+        physical = jax.jit(lambda f: jax.lax.map(lambda q: read.physical(m.from_data(q)), f, batch_size=32))
+        raws = lambda idx: np.concatenate([np.asarray(physical({k: jnp.asarray(np.asarray(old[k][j])) for k in ("u", "v", "T", "ps")})) for j in np.array_split(idx, max(1, len(idx) // 128))])  # noqa: E731
         if fine is not None:  # of the days that are there
             have = np.unique(np.concatenate([np.load(f)["day"] for f in pathlib.Path(a.fine).glob("block*.npz")])) - start0.toordinal()
-            idx, new = have[(have >= 0) & (have < cut)][::max(1, a.reading_every // 2)], have[(have >= cut) & (have < old["u"].shape[0])][::3]
-            seen = jax.jit(lambda v: jax.lax.map(lambda q: read.physical(m.unflat(q)), v, batch_size=32))
-            raws = lambda _, i: np.concatenate([np.asarray(seen(there_on(q + start0.toordinal())[0])) for q in np.array_split(i, max(1, len(i) // 128))])  # noqa: E731
-        read.fit(raws(old, idx), pick(idx), angle(doy[idx]))
+            idx, new = have[(have >= 0) & (have < cut)][::max(1, a.reading_every // 2) if read.full is False else 1], have[(have >= cut) & (have < old["u"].shape[0])][::3]
+            seen = jax.jit(lambda v: jax.lax.map(lambda q: read.physical(read.m.unflat(q)), v, batch_size=32))
+            days = lambda q: fine_days(a.fine, q + start0.toordinal())[1] if read is wide else there_on(q + start0.toordinal())[0]  # noqa: E731
+            raws = lambda i: np.concatenate([np.asarray(seen(jnp.asarray(days(q)))) for q in np.array_split(i, max(1, len(i) // 128))])  # noqa: E731
+        read.fit(raws(idx), pick(idx), angle(doy[idx]), a.ridge if read.full else 1e-4)
         read.save(kept)
-        y = np.asarray(jax.jit(jax.vmap(read.dress))(jnp.asarray(raws(old, new)), jnp.asarray(angle(doy[new]))))
+        y = np.asarray(jax.jit(jax.vmap(read.dress))(jnp.asarray(raws(new)), jnp.asarray(angle(doy[new]))))
         e = [bench.measures(y[i][None], pick(new)[i], np.zeros_like(y[i]), w)["mse"] for i in range(0, len(new), 4)]
         report = dict(floor=dict(zip(bench.NAMES, np.sqrt(np.mean(e, 0)).round(3).tolist())), days=len(idx))
         json.dump(report, open(kept.with_suffix(".json"), "w"))
-    say("an analysed state read as the weather has the RMSE", report["floor"])
+        say(words, report["floor"])
+
+    kept = pathlib.Path(a.reading or out / "reading.npz")
+    ways = {"": read, "column": broad, "wide": wide}  # the readings, and the directories below OUT for their scores
+    for way, words in (("", "an analysed state read as the weather has the RMSE"), ("column", "with a regression on the column"), ("wide", "and with the waves beyond the grid")):
+        if ways[way] is not None:
+            taught(ways[way], kept.with_name(f"{kept.stem}_{way}.npz") if way else kept, words)
+    ways = [way for way, one in ways.items() if one is not None]
     # ---- the states of the dates, with the slow part of the flow before them
     new, info = load(a.starts_data) if a.starts_data else (old, meta)
     first = dt.date.fromisoformat(info["start"])
@@ -244,12 +259,14 @@ def ours(a, out, say):
 
     kept = lambda name: out / f"{name.replace(' ', '_').replace('/', '_')}.npz"  # noqa: E731
 
-    def score(name, run, *c):  # the forecasts are [E, M, H, V, lon, lat]
+    def score(name, run, *c):  # the forecasts are [E, M, H, ways, V, lon, lat]
         if a.new and kept(name).exists():
             return
         t = time.time()
         y = run(*c)
-        np.savez(kept(name), **record([[bench.measures(y[e, :, h], truth[e, h + 1], climate[e, h + 1], w) for h in range(H)] for e in range(len(D))]))
+        for i, way in reversed(list(enumerate(ways))):  # the first one last: its file says that all is done
+            (out / way).mkdir(exist_ok=True)
+            np.savez(out / way / kept(name).name, **record([[bench.measures(y[e, :, h, i], truth[e, h + 1], climate[e, h + 1], w) for h in range(H)] for e in range(len(D))]))
         say(f"{name}: {len(D)} dates x {M} members x {H} days in {time.time() - t:.0f}s")
 
     def forecasts(model, step, wake=None, follow=False):
@@ -277,14 +294,18 @@ def ours(a, out, say):
 
             def go(s, h):
                 s = step(eq, s, P0._replace(context=jnp.asarray(year)[e, h]), jax.random.fold_in(k, h + 1), c)
-                return s, read(s.x, jnp.asarray(year)[e, h + 1])
+                at = jnp.asarray(year)[e, h + 1]
+                own = [q(s.x, at) for q in (read, broad) if q is not None]
+                if wide is not None:  # if the waves beyond the grid are there to be read
+                    own.append(wide(jax.tree.map(jnp.add, there.lift(s.x), s.hidden[1]), at) if (follow or wake is not None) and isinstance(s.hidden, tuple) else own[-1])
+                return s, jnp.stack(own)
 
             return jax.lax.scan(go, pair, jnp.arange(H))[1]
 
         N, each = len(D) * M, max(1, a.batch // parts())
         run = spread(lambda e, k, c: jax.lax.map(lambda q: one(q[:2], q[2]), (e, k, c), batch_size=each))
         who = jnp.repeat(jnp.arange(len(D)), M), jax.random.split(jax.random.key(a.seed), N)
-        return lambda c: np.asarray(run(*who, jnp.tile(jnp.asarray(c, jnp.float32), (N, 1)))).reshape((len(D), M, H, len(bench.NAMES), 64, 32))
+        return lambda c: np.asarray(run(*who, jnp.tile(jnp.asarray(c, jnp.float32), (N, 1)))).reshape((len(D), M, H, len(ways), len(bench.NAMES), 64, 32))
 
     beyond = next((i for i, v in enumerate(terms) if v.name == "z:beyond"), None)
     for what, model in (("law", core), ("physics", column)):
@@ -343,8 +364,14 @@ def main():
     ap.add_argument("--starts-data", help="ours: ERA5 of the dates and the 15 days before them, if they are not in --data")
     ap.add_argument("--fine", metavar="DIR", help="ours: ERA5's days with the waves beyond the grid (scripts/chaos/finer.py states), the dates and days to learn the reading from; an equation with "
                     "beyond.kept then begins with the hidden waves that were there")
+    ap.add_argument("--untold", action="store_true", help="ours, with --fine: no forecast is told the waves beyond the grid of its date: it begins with those of a day of the attractor at that time of the year")
+    ap.add_argument("--told", metavar="FILE", help="ours, with --fine: the forecasts begin with the waves beyond the grid of this file, those that the seen waves of the days before tell of "
+                    "(scripts/chaos/finer.py past)")
     ap.add_argument("--unseen", metavar="FILE", help="ours, with --fine: the waves beyond the grid on days of the attractor, and their mountains (scripts/chaos/finer.py hidden)")
     ap.add_argument("--beyond", metavar="GRID", default="T31", help="ours: the grid of the term beyond")
+    ap.add_argument("--column", action="store_true", help="ours: read the forecasts in other ways too: every variable with a regression on its column of air "
+                    "(scores in OUT/column), and with --fine also with the waves beyond the grid that a model carries (OUT/wide)")
+    ap.add_argument("--ridge", type=float, default=0.001, help="ours, with --column: how strongly the regressors are held back")
     ap.add_argument("--kept", type=float, default=0.77, help="ours, with --fine: the flow matching model keeps this share of the waves at the edge of the grid from day to day (Earth.renew)")
     ap.add_argument("--weather", help="ours: directory with era_{z500,t2m,msl,u10,v10}.npy for the days of --data, to learn the reading")
     ap.add_argument("--reading", help="ours: where the reading is kept")
