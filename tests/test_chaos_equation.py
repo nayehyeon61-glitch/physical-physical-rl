@@ -445,6 +445,29 @@ def test_every_term_is_tried_once_and_a_search_goes_on():
     assert set(known) <= set(archive) and not (set(asked) - {()}) & set(known)
 
 
+def test_a_term_at_the_strength_nothing_gives_up_its_place():
+    """Terms 0 and 1 are worth something, and the fit puts 2 and 3 at nothing: {0, 2, 3} at the limit of three terms is {0} with the same return and room for 1, at no run's cost."""
+    from ncore.chaos.structure import Scored, _cut, _random_edit, bare
+    K, price, asked = 6, 0.1, []
+
+    def score(masks, key):
+        m = np.asarray(masks)
+        asked.extend(tuple(np.nonzero(q)[0].tolist()) for q in m)
+        c = m * np.array([1.0, 1.0, 0.0, 0.0, -1.0, -1.0])
+        ret = c.sum(1)
+        return ret - price * m.sum(1), ret, np.zeros((len(m), 3)), c
+
+    c = np.array([1.0, 0, 0, 0, 0, 0])
+    short = bare({(0, 2, 3): Scored(1.0 - 3 * price, 1.0, np.zeros(3), c), (0, 2): Scored(0.9 - 2 * price, 0.9, np.zeros(3), 0.9 * c), (0, 1): Scored(0.0, 0.2, np.zeros(3), c + np.eye(K)[1])}, price)
+    assert list(short) == [(0,)] and short[(0,)].ret == 1.0 and np.isclose(short[(0,)].score, 1.0 - price)  # the better of the two that are the same without them
+    archive, _, _ = search(score, K, jax.random.key(3), rounds=2, children=6, max_len=3, train_steps=5, log=None, begin=[(0, 2, 3)], price=price)
+    assert (0,) in archive and max(archive, key=lambda s: archive[s].score) == (0, 1)
+    rng = np.random.default_rng(0)  # what is too long loses any term but the new one, not always the last of the vocabulary
+    kept = [_cut(rng, (0, 1, 2, 5), 3, keep=(1,)) for _ in range(60)]
+    assert all(len(s) == 3 and 1 in s for s in kept) and {5 in s for s in kept} == {True, False} and {0 in s for s in kept} == {True, False}
+    assert all(len(_random_edit(rng, (0, 1, 5), K, 3)) <= 3 for _ in range(60))
+
+
 def test_a_member_has_an_epsilon_of_its_own(box):
     """One factor of the mean 1 on the rate of all that dies and is born, kept for the whole run; what is no part of the chaos stays as it is."""
     m, _, states = box

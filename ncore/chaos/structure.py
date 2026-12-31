@@ -65,7 +65,27 @@ def _random_edit(rng, s, n_terms, max_len):
         s.pop(int(rng.integers(len(s))))
     else:
         s[int(rng.integers(len(s)))] = int(rng.integers(n_terms))
-    return tuple(sorted(set(s)))[:max_len]
+    return _cut(rng, s, max_len, keep=s[-1:] if move == "ins" else ())
+
+
+def _cut(rng, s, max_len, keep=()):
+    """At most ``max_len`` terms: what is too many goes by lot, not by its place in the vocabulary (the last terms of it would go from every full structure into which one is put), and never ``keep``."""
+    s = set(s)
+    while len(s) > max_len:
+        s.remove(int(rng.choice(sorted(s - set(keep)))))
+    return tuple(sorted(s))
+
+
+def bare(archive, price: float):
+    """A term at the strength nothing says nothing: the equation without it is the same one and has the same return, and it is cheaper by the ``price`` of the term. Those of
+    these shorter equations that ``archive`` does not hold, with their scores, which need no run. They have room for terms where the longer ones stood at the limit."""
+    out = {}
+    for s, v in archive.items():
+        c = tuple(i for i in s if v.strengths[i] != 0)
+        w = v._replace(score=v.score + price * (len(s) - len(c)))
+        if len(c) < len(s) and c not in archive and (c not in out or w.score > out[c].score):
+            out[c] = w
+    return out
 
 
 class Quadratic:
@@ -200,7 +220,7 @@ class Critic:
 
 
 def search(score_fn, n_terms: int, key, rounds: int = 8, children: int = 32, parents: int = 6, explore: float = 0.3, train_steps: int = 150,
-           max_len: int = 6, names=None, log=print, begin=(), again=None, critic: bool = False, wishes: int = 256, noise: float = 0.1, known=None, every: bool = False):
+           max_len: int = 6, names=None, log=print, begin=(), again=None, critic: bool = False, wishes: int = 256, noise: float = 0.1, known=None, every: bool = False, price: float | None = None):
     """Returns the archive {structure (sorted tuple of term indices): Scored}, the flow and one line of numbers per round.
     ``begin``: structures that are scored first (the closures that are already known, or what an earlier stage has found).
     ``again(archive)``: new scores for some of the structures, asked for whenever the archive has grown and before the policy learns
@@ -209,7 +229,8 @@ def search(score_fn, n_terms: int, key, rounds: int = 8, children: int = 32, par
     edits that have made a structure better), and what would be random edits are its draws. ``noise``: the standard error of a score, for the critic.
     ``known``: the archive of an earlier search, to go on from in the place of ``begin``. ``every``: before the last round the best structure is given, one at a time, every term that no
     structure has had so far. Edits drawn from what has done well leave terms out for good: of 49 terms a search of 48 structures had never tried nine, and one of them was worth most of
-    what the equation it found lacked (docs/chaos_loop.md, turn 62; early commitment, Landajuela et al. 2021, arXiv 2107.09158)."""
+    what the equation it found lacked (docs/chaos_loop.md, turn 62; early commitment, Landajuela et al. 2021, arXiv 2107.09158).
+    ``price``: what a term costs in the score. If it is told, a scored structure with terms at the strength nothing also stands in the archive without them (``bare``)."""
     flow = EditFlow(n_terms, max_len, key=key)
     rng = np.random.default_rng(int(jax.random.randint(key, (), 0, 2**31 - 1)))
     name = lambda s: "{" + ", ".join(names[i] if names else str(i) for i in s) + "}"  # noqa: E731
@@ -241,6 +262,12 @@ def search(score_fn, n_terms: int, key, rounds: int = 8, children: int = 32, par
         archive.update({s: v for s, v in evaluate(some + [()] * (children - len(some)), k).items() if s in some})
     if again is not None:
         archive.update(again(archive))
+    if price is not None:
+        short = bare(archive, price)
+        archive.update(short)
+        if short and log is not None:
+            best = max(short, key=lambda s: short[s].score)
+            log(f"{len(short)} structures without their terms at the strength nothing; the best of them {short[best].score:.2f}  {name(best)}")
     history = []
     for r in range(rounds):
         if every and r == rounds - 1:
@@ -250,12 +277,14 @@ def search(score_fn, n_terms: int, key, rounds: int = 8, children: int = 32, par
                 archive.update({s: v for s, v in evaluate(rest[i:i + children] + [()] * (children - len(rest[i:i + children])), k).items() if s in rest})
             if rest and again is not None:
                 archive.update(again(archive))
+            if price is not None:
+                archive.update(bare(archive, price))
             if rest and log is not None:
                 log(f"{len(rest)} terms that had never been tried, each with the best structure (score {before:.2f}):", *[f"\n        {archive[s].score:.2f}  {name(s)}" for s in sorted(rest, key=lambda s: -archive[s].score)])
         key, k0, k1, k2 = jax.random.split(key, 4)
         top = sorted(archive, key=lambda s: -archive[s].score)[:parents]
         ps = [top[i % len(top)] for i in range(children)]
-        kids = [tuple(sorted(set(c)))[:max_len] for c in flow.propose([list(p) for p in ps], k0, ctx=[archive[p].parts for p in ps])]
+        kids = [_cut(rng, c, max_len) for c in flow.propose([list(p) for p in ps], k0, ctx=[archive[p].parts for p in ps])]
         random = rng.random(children) < (1.0 if r == 0 else explore)
         judge = Critic(archive, n_terms, noise) if critic else None
         other = lambda p: judge.climb(p, judge.draw(rng), max_len) if critic and rng.random() < judge.trust else _random_edit(rng, p, n_terms, max_len)  # noqa: B023, E731
@@ -272,6 +301,8 @@ def search(score_fn, n_terms: int, key, rounds: int = 8, children: int = 32, par
             archive.update({s: v for s, v in evaluate(pad, k1).items() if s in new})
             if again is not None:
                 archive.update(again(archive))
+            if price is not None:
+                archive.update(bare(archive, price))
         better = [archive[c].score > archive[p].score for p, c in zip(ps, kids)]
         best = max(archive, key=lambda s: archive[s].score)
         for p, c, b in zip(ps, kids, better):

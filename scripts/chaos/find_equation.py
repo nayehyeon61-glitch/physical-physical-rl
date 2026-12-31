@@ -588,6 +588,7 @@ def options():
     ap.add_argument("--every-term", action="store_true", help="before the last round the best equation is given, one at a time, each term of the vocabulary that no equation has had so far")
     ap.add_argument("--go-on", metavar="FILE", help="equation.json of an earlier search with the same settings: its scored equations are the beginning of this one (give its --units too, so that scores can be compared)")
     ap.add_argument("--finalists", type=int, default=3)
+    ap.add_argument("--prune", action="store_true", help="a scored equation with terms at the strength nothing also counts as the one without them, which leaves room for others below --max-terms")
     ap.add_argument("--long", type=int, default=0, help="the best structures of every round also run free for so many steps, and their reward on the attractor counts as much as the forecast's")
     ap.add_argument("--long-skip", type=int, default=20, help="the first steps of the free runs, which do not count")
     ap.add_argument("--long-starts", type=int, default=4)
@@ -767,7 +768,7 @@ def main():
                                                                          np.array([v["strengths"].get(x, 0.0) for x in short])) for v in r["archive"]}
         say(f"goes on from the {len(before)} structures of {a.go_on}")
     archive, flow, history = search(score, eq.n_terms, jax.random.key(a.seed), rounds=0 if a.structure else a.rounds, children=a.children, max_len=a.max_terms, names=short, log=say,
-                                    begin=begin, again=again if a.long else None, critic=a.critic, noise=noise, known=before, every=a.every_term)
+                                    begin=begin, again=again if a.long else None, critic=a.critic, noise=noise, known=before, every=a.every_term, price=a.penalty if a.prune else None)
     if a.critic:  # what it has learnt about the terms of the best equations, and about their pairs
         judge = Critic(archive, eq.n_terms, noise)
         _, one, two = judge.weights()
