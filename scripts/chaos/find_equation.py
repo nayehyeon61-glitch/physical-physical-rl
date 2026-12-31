@@ -328,10 +328,15 @@ def table(run, laws, starts, a, members, seed=7, first=None):
     """Every equation on the same starts with the same noise: return, its gain over the first (or over the returns ``first``), scores by
     scale, parts."""
     names = list(laws)
-    J = max(np.asarray(laws[n]).shape[0] if np.ndim(laws[n]) == 2 else 1 for n in names)
-    ret, info = run(np.stack([laws[n] if np.ndim(laws[n]) == 2 else np.repeat(np.asarray(laws[n])[None], J, 0) for n in names]) if J > 1 else np.stack([laws[n] for n in names]),
-                    jax.random.split(jax.random.key(seed), len(starts)), starts)
+    ret, info = run(together(laws.values()), jax.random.split(jax.random.key(seed), len(starts)), starts)
     return {n: summary(ret[i], {k: v[i] for k, v in info.items()}, ret[0] if first is None else np.asarray(first), a.marks, members) for i, n in enumerate(names)}
+
+
+def together(laws):
+    """``[B, K]``, or ``[B, J, K]`` if the strengths of one of them change from interval to interval."""
+    laws = [np.asarray(v) for v in laws]
+    J = max([len(v) for v in laws if v.ndim == 2], default=0)
+    return np.stack([np.repeat(v[None], J, 0) if J and v.ndim == 1 else v for v in laws])
 
 
 def versus(res, one, other):
@@ -642,7 +647,7 @@ def options():
     ap.add_argument("--without", nargs="*", default=[], help="globe: births and their forms that the search does without (names without the field): every term of the vocabulary costs time in every run")
     ap.add_argument("--stop-after-fit", action="store_true")
     ap.add_argument("--share-fit", metavar="DIR", help="globe: a new directory, with which several processes with the same options and --stop-after-fit read the errors of one step together")
-    ap.add_argument("--only-test", nargs="*", help="no search: test the known equations and these (terms joined by +; hyper.one=0.015+renew.8=0.5 for strengths other than those of the fit)")
+    ap.add_argument("--only-test", nargs="*", help="no search: test the known equations and these (terms joined by +; hyper.one=0.015+renew.8=0.5 for strengths other than those of the fit; equation.json for what a search has found, equation.json#epsilon with its strengths by interval)")
     ap.add_argument("--test-span", type=int, nargs=2, metavar=("FIRST", "LAST"), help="globe: days between which the test begins (the last fifth, which nothing was "
                     "learnt from, if not given); for a choice that must not see the test, days of the pairs that ``learn_errors.py`` only looked at")
     ap.add_argument("--units", type=float, nargs=4, metavar="SE", help="with --votes: the standard errors of the parts as an earlier search has measured them; with --only-test: score the "
@@ -681,12 +686,15 @@ def main():
         laws = {k: (pb.fit.strengths([index[x] for x in v]) if v else np.zeros(eq.n_terms)) for k, v in known.items() if a.known is None or k in ("nothing", *a.known)}
         for q in a.only_test:
             laws[q] = law_of(q.split("@")[0], index, pb.fit)
-        for k, c in laws.items():
+        for k, c in ((k, c if c.ndim == 1 else c.mean(0)) for k, c in laws.items()):
             say(f"{k:28s} {({short[i]: round(float(c[i]), 4) for i in np.nonzero(c)[0]})}  one step: takes off {np.round(pb.fit.taken(c, pb.bands), 3)}  likelihood {pb.fit.score(c):.3f}")
         if a.votes and a.units:  # as a search with these options scores them: the same starts, noise and units
-            ret, info = voted(pb, a, pb.runner(pb.att, a.members, a.horizon, a.batch), None, say)(np.stack(list(laws.values())), *episodes(pb, a)[1:])
+            ret, info = voted(pb, a, pb.runner(pb.att, a.members, a.horizon, a.batch), None, say)(together(laws.values()), *episodes(pb, a)[1:])
+            least = min(len(laws) - 1, len(laws) - len(a.only_test))  # the first of those that were asked for
             for i, (k, c) in enumerate(laws.items()):
-                say(f"{k:28s} score {ret[i].mean() - a.penalty * np.count_nonzero(c):.2f} (return {ret[i].mean():.2f}); its votes {np.round(info['votes'][:, i], 1).tolist()}")
+                d = ret[i] - ret[least]
+                say(f"{k:28s} score {ret[i].mean() - a.penalty * np.count_nonzero(c.any(0) if c.ndim == 2 else c):.2f} (return {ret[i].mean():.2f}, beside {list(laws)[least]} "
+                    f"{d.mean():+.2f} +- {d.std(ddof=1) / np.sqrt(len(d)):.2f}); its votes {np.round(info['votes'][:, i], 1).tolist()}")
         res = judge_all(pb, truth, gen, laws, a, say)
         json.dump(dict(args=vars(a), laws={k: v.tolist() for k, v in laws.items()}, terms=names, test=res), open(out / "known.json", "w"), indent=1)
         if a.brief:
@@ -694,7 +702,7 @@ def main():
         run = pb.runner(pb.att, a.members, a.horizon, a.batch)
         starts = np.asarray(pb.learn)[:: max(1, len(pb.learn) // 24)][:24]
         laws = {k: v for k, v in laws.items() if "@" not in k}
-        ret, info = run(np.stack(list(laws.values())), jax.random.split(jax.random.key(11), len(starts)), starts)
+        ret, info = run(together(laws.values()), jax.random.split(jax.random.key(11), len(starts)), starts)
         for i, k in enumerate(laws):
             d = ret[i] - ret[0]
             say(f"on the generated attractor  {k:28s} return {ret[i].mean():.3f}  gain {d.mean():+.3f} +- {d.std(ddof=1) / np.sqrt(len(d)):.3f}  track {info['r_track'][i].mean():.3f}")
@@ -857,7 +865,21 @@ def variant(eq, options, states):
 
 
 def law_of(text, index, fit):
-    """``hyper.one=0.015+renew.8=0.5``: the strengths of an equation written out; a term without a number has that of the fit of one step."""
+    """``hyper.one=0.015+renew.8=0.5``: the strengths of an equation written out; a term without a number has that of the fit of one step.
+    ``equation.json``: the equation that a search has found; ``equation.json#epsilon``: with its strengths by interval, ``[J, K]``."""
+    if ".json" in text:
+        path, _, moving = text.partition("#")
+        r = json.load(open(path))
+        c = np.zeros(len(index))
+        for x, v in Q.recorded(r).items():
+            c[index[x.split(":", 1)[1] if x not in index else x]] = v
+        if not moving:
+            return c
+        e = r["epsilon"]["by interval"]
+        c = np.repeat(c[None], len(e["marks"]), 0)
+        for x, v in e["factor"].items():
+            c[:, index[x]] *= v
+        return c
     parts = [q.partition("=") for q in text.split("+")]
     c = np.array(fit.strengths([index[x] for x, _, _ in parts]), np.float64)
     for x, _, v in parts:

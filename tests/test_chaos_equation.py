@@ -1,5 +1,6 @@
 """The equation of the chaos effect: the vocabulary, the runner, the fit of the strengths and the generated attractor."""
 import copy
+import json
 import tempfile
 from types import SimpleNamespace
 
@@ -614,14 +615,32 @@ def test_actors_that_are_alike_are_an_ensemble_of_one_equation(box):
     np.testing.assert_allclose(worth[4][:, 1:, 0], worth[3][:, 1:, 0], atol=1e-5)  # the balances of the others are their own
 
 
-def test_a_search_keeps_what_it_is_told_to_give(monkeypatch):
-    """The search of turn 46 on ERA5 ran without the learnt physics, because --finer silently put another value in the place of --given."""
+def script():
     import importlib.util
     import pathlib
-    import sys
     spec = importlib.util.spec_from_file_location("find_equation", pathlib.Path(__file__).parents[1] / "scripts/chaos/find_equation.py")
     search = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(search)
+    return search
+
+
+def test_a_found_equation_stands_beside_others_with_its_strengths_by_interval(tmp_path):
+    search, index = script(), {"renew.2": 0, "z:beyond": 1, "z:birth.4": 2}
+    found = dict(terms=["renew.2", "z:beyond", "z:birth.4"], strengths=[0.5, 1.0, 0.0], args={},
+                 epsilon={"by interval": dict(marks=[0, 1, 2], factor={"renew.2": [2.0, 1.0, 0.5]})})
+    file = tmp_path / "equation.json"
+    file.write_text(json.dumps(found))
+    fixed, moving = (search.law_of(f"{file}{q}", index, None) for q in ("", "#epsilon"))
+    np.testing.assert_allclose(fixed, [0.5, 1.0, 0.0])
+    np.testing.assert_allclose(moving, [[1.0, 1.0, 0.0], [0.5, 1.0, 0.0], [0.25, 1.0, 0.0]])
+    both = search.together([fixed, moving])
+    assert both.shape == (2, 3, 3) and (both[0] == fixed).all() and search.together([fixed, fixed]).shape == (2, 3)
+
+
+def test_a_search_keeps_what_it_is_told_to_give(monkeypatch):
+    """The search of turn 46 on ERA5 ran without the learnt physics, because --finer silently put another value in the place of --given."""
+    import sys
+    search = script()
 
     def given(*more):
         monkeypatch.setattr(sys, "argv", ["find_equation.py", "globe", "--errors", "e.npz", "--out", "o", *more])
