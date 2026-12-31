@@ -200,13 +200,16 @@ class Critic:
 
 
 def search(score_fn, n_terms: int, key, rounds: int = 8, children: int = 32, parents: int = 6, explore: float = 0.3, train_steps: int = 150,
-           max_len: int = 6, names=None, log=print, begin=(), again=None, critic: bool = False, wishes: int = 256, noise: float = 0.1):
+           max_len: int = 6, names=None, log=print, begin=(), again=None, critic: bool = False, wishes: int = 256, noise: float = 0.1, known=None, every: bool = False):
     """Returns the archive {structure (sorted tuple of term indices): Scored}, the flow and one line of numbers per round.
     ``begin``: structures that are scored first (the closures that are already known, or what an earlier stage has found).
     ``again(archive)``: new scores for some of the structures, asked for whenever the archive has grown and before the policy learns
     from it: a second look, too dear for every structure, at those that seem to be the best.
     ``critic``: as far as a ``Critic`` of all that has been scored can be trusted, the flow is taught by it (``wishes`` pairs per round at the most, beside the
-    edits that have made a structure better), and what would be random edits are its draws. ``noise``: the standard error of a score, for the critic."""
+    edits that have made a structure better), and what would be random edits are its draws. ``noise``: the standard error of a score, for the critic.
+    ``known``: the archive of an earlier search, to go on from in the place of ``begin``. ``every``: before the last round the best structure is given, one at a time, every term that no
+    structure has had so far. Edits drawn from what has done well leave terms out for good: of 49 terms a search of 48 structures had never tried nine, and one of them was worth most of
+    what the equation it found lacked (docs/chaos_loop.md, turn 62; early commitment, Landajuela et al. 2021, arXiv 2107.09158)."""
     flow = EditFlow(n_terms, max_len, key=key)
     rng = np.random.default_rng(int(jax.random.randint(key, (), 0, 2**31 - 1)))
     name = lambda s: "{" + ", ".join(names[i] if names else str(i) for i in s) + "}"  # noqa: E731
@@ -218,9 +221,15 @@ def search(score_fn, n_terms: int, key, rounds: int = 8, children: int = 32, par
         out = [np.asarray(v) for v in score_fn(jnp.asarray(masks), k)]
         return {s: Scored(float(out[0][i]), float(out[1][i]), out[2][i], out[3][i]) for i, s in enumerate(structs)}
 
+    def untried():
+        """The best structure with room, and each term that has never been tried."""
+        rest = [i for i in range(n_terms) if not any(i in s for s in archive)]
+        room = sorted((s for s in archive if len(s) < max_len), key=lambda s: -archive[s].score)
+        return [tuple(sorted((*room[0], i))) for i in rest] if room else []
+
     key, k = jax.random.split(key)
-    first = [()] + [tuple(sorted(set(b))) for b in begin]
-    archive = {}
+    first = [] if known else [()] + [tuple(sorted(set(b))) for b in begin]
+    archive = dict(known or {})
     for i in range(0, len(first), children):
         some = first[i:i + children]
         for _ in range(20 * children):  # what the first batch leaves empty goes to random edits of them
@@ -234,6 +243,15 @@ def search(score_fn, n_terms: int, key, rounds: int = 8, children: int = 32, par
         archive.update(again(archive))
     history = []
     for r in range(rounds):
+        if every and r == rounds - 1:
+            rest, before = untried(), max(v.score for v in archive.values())
+            for i in range(0, len(rest), children):
+                key, k = jax.random.split(key)
+                archive.update({s: v for s, v in evaluate(rest[i:i + children] + [()] * (children - len(rest[i:i + children])), k).items() if s in rest})
+            if rest and again is not None:
+                archive.update(again(archive))
+            if rest and log is not None:
+                log(f"{len(rest)} terms that had never been tried, each with the best structure (score {before:.2f}):", *[f"\n        {archive[s].score:.2f}  {name(s)}" for s in sorted(rest, key=lambda s: -archive[s].score)])
         key, k0, k1, k2 = jax.random.split(key, 4)
         top = sorted(archive, key=lambda s: -archive[s].score)[:parents]
         ps = [top[i % len(top)] for i in range(children)]

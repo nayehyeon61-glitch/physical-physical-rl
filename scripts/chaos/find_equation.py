@@ -37,7 +37,7 @@ from ncore.chaos import equation as Q  # noqa: E402
 from ncore.chaos import generate  # noqa: E402
 from ncore.chaos.env import DENSITY, EnsembleEnv, EnvConfig, on_attractor  # noqa: E402
 from ncore.chaos.spread import parts, spread  # noqa: E402
-from ncore.chaos.structure import Critic, search  # noqa: E402
+from ncore.chaos.structure import Critic, Scored, search  # noqa: E402
 
 PARTS = ("r_given", "r_inside", "r_change")  # the balances of the given equations, inside the attractor, structures that die and are born
 READ = ("r_track", "r_energy", "r_cycle", "r_scale", "r_geometry", "r_wave", "r_entropy")
@@ -585,6 +585,8 @@ def options():
     ap.add_argument("--population", type=int, default=12)
     ap.add_argument("--tune", type=int, default=6)
     ap.add_argument("--sigma", type=float, default=0.4)
+    ap.add_argument("--every-term", action="store_true", help="before the last round the best equation is given, one at a time, each term of the vocabulary that no equation has had so far")
+    ap.add_argument("--go-on", metavar="FILE", help="equation.json of an earlier search with the same settings: its scored equations are the beginning of this one (give its --units too, so that scores can be compared)")
     ap.add_argument("--finalists", type=int, default=3)
     ap.add_argument("--long", type=int, default=0, help="the best structures of every round also run free for so many steps, and their reward on the attractor counts as much as the forecast's")
     ap.add_argument("--long-skip", type=int, default=20, help="the first steps of the free runs, which do not count")
@@ -758,8 +760,14 @@ def main():
         asked = [tuple(sorted(index[x] for x in q.split("+"))) for q in a.structure]
         begin = sorted(set(begin + asked))
     noise = 1.0 if a.votes else 0.1  # the standard error of a score
+    before = None
+    if a.go_on:
+        r = json.load(open(a.go_on))
+        before = {tuple(sorted(index[x] for x in v["structure"])): Scored(v["score"], v["ret"], np.array(v.get("parts") or [0.0] * len(PARTS)),
+                                                                         np.array([v["strengths"].get(x, 0.0) for x in short])) for v in r["archive"]}
+        say(f"goes on from the {len(before)} structures of {a.go_on}")
     archive, flow, history = search(score, eq.n_terms, jax.random.key(a.seed), rounds=0 if a.structure else a.rounds, children=a.children, max_len=a.max_terms, names=short, log=say,
-                                    begin=begin, again=again if a.long else None, critic=a.critic, noise=noise)
+                                    begin=begin, again=again if a.long else None, critic=a.critic, noise=noise, known=before, every=a.every_term)
     if a.critic:  # what it has learnt about the terms of the best equations, and about their pairs
         judge = Critic(archive, eq.n_terms, noise)
         _, one, two = judge.weights()
@@ -821,7 +829,7 @@ def main():
                                                                             path=np.exp(paths[k]).tolist()) for k, v in in_time.items()},
                    one_step=dict(found=pb.fit.taken(coeff, pb.bands), score=pb.fit.score(coeff)), history=history,
                    free=[dict(structure=[short[i] for i in s], on_attractor=v, not_lost=e) for s, (v, e) in stay.items()],
-                   archive=[dict(structure=[short[i] for i in s], score=v.score, ret=v.ret, strengths={short[i]: float(v.strengths[i]) for i in s}, one_step=pb.fit.score(fitted(s)) if s else None)
+                   archive=[dict(structure=[short[i] for i in s], score=v.score, ret=v.ret, parts=np.asarray(v.parts).tolist(), strengths={short[i]: float(v.strengths[i]) for i in s}, one_step=pb.fit.score(fitted(s)) if s else None)
                             for s, v in archive.items()]), open(out / "equation.json", "w"), indent=1)
 
 

@@ -427,6 +427,24 @@ def test_the_critic_finds_two_terms_that_help_only_together():
     assert set((1, 3, 5)) <= set(max(archive, key=lambda s: archive[s].score))
 
 
+def test_every_term_is_tried_once_and_a_search_goes_on():
+    """Twenty terms, of which one that nothing points to is worth most: a short search leaves it out, and with ``every`` it cannot. A search that goes on scores nothing twice."""
+    K, asked = 20, []
+
+    def score(masks, key):
+        asked.extend(tuple(np.nonzero(m)[0].tolist()) for m in np.asarray(masks))
+        r = np.asarray(masks) @ np.where(np.arange(K) == 17, 5.0, np.where(np.arange(K) == 2, 1.0, -0.1))
+        return r, r, np.zeros((len(r), 3)), np.asarray(masks)
+
+    how = dict(children=4, train_steps=2, max_len=4, log=None)
+    known, _, _ = search(score, K, jax.random.key(1), rounds=1, begin=[(2,)], **how)
+    assert not any(17 in s for s in known)
+    del asked[:]
+    archive, _, history = search(score, K, jax.random.key(2), rounds=1, known=known, every=True, **how)
+    assert {i for s in archive for i in s} == set(range(K)) and 17 in max(archive, key=lambda s: archive[s].score) and len(history) == 1
+    assert set(known) <= set(archive) and not (set(asked) - {()}) & set(known)
+
+
 def test_a_member_has_an_epsilon_of_its_own(box):
     """One factor of the mean 1 on the rate of all that dies and is born, kept for the whole run; what is no part of the chaos stays as it is."""
     m, _, states = box
