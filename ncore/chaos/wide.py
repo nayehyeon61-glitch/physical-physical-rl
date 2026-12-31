@@ -104,24 +104,35 @@ class Wide:
         self.clim = jnp.asarray(clim, jnp.float32)
         self.group = np.unique(np.asarray(model.part) * (int(np.max(model.wavenumber)) + 1) + np.asarray(model.wavenumber), return_inverse=True)[1]
         say = log or (lambda *_: None)
-        y = (np.asarray(r) - H @ season).astype(np.float32)
-        a, b = ((np.asarray(x) - H @ clim) * w).astype(np.float32), y * w.astype(np.float32)
-        linear = self._fit_operator(a, b, learnt, looked, np.asarray(model.wavenumber), lams, folds)
-        share = lambda v, i: round(1.0 - float(((b[i] - v[i]) ** 2).sum() / (b[i] ** 2).sum()), 4)  # noqa: E731
+        # each of these arrays can take more than a gigabyte (a finer grid, sixteen layers): they are made some rows at a time and none is kept longer than it is used
+        rows = lambda i: np.array_split(i, max(1, len(i) // 256))  # noqa: E731
+        y, a, b = (np.empty(np.shape(x), np.float32) for _ in range(3))
+        for i in rows(np.arange(n)):
+            y[i], a[i] = np.asarray(r[i]) - H[i] @ season, (np.asarray(x[i]) - H[i] @ clim) * w
+            b[i] = y[i] * w.astype(np.float32)
+        more = net.get("steps", 1) or begin is not None  # a net beside the operator
+        y = y if more else None
+        linear, a = self._fit_operator(a, b, learnt, looked, np.asarray(model.wavenumber), lams, folds), None
+        share = lambda v, i: round(1.0 - float(sum(((b[j] - v[j]) ** 2).sum(dtype=np.float64) for j in rows(i)) / sum((b[j] ** 2).sum(dtype=np.float64) for j in rows(i))), 4)  # noqa: E731
         report = dict(operator=[share(linear, learnt), share(linear, looked)])
         say("of the error beyond its season the operator foretells (learnt, by folds; looked at)", *report["operator"])
-        curved, self.trust_net = np.zeros_like(linear), jnp.zeros(len(w))
-        if net.get("steps", 1) or begin is not None:
+        curved, self.trust_net = None, jnp.zeros(len(w))
+        if more:
             report["net_step"] = self._fit_net(model, x, y, context, learnt, looked, key, begin, say, **net)
             curved = self._net_of(model, x, context) * w.astype(np.float32)
             report["net"] = [share(curved, learnt), share(curved, looked)]
             say("the net", *report["net"])
-        t = self._weigh(np.stack([linear[looked], curved[looked]]), b[looked])
+        t = self._weigh(np.stack([linear[looked], np.zeros_like(linear[looked]) if curved is None else curved[looked]]), b[looked])
         self.trust_operator, self.trust_net = (jnp.asarray(v, jnp.float32) for v in t)
-        out = linear * t[0].astype(np.float32) + curved * t[1].astype(np.float32)
+        out = linear
+        out *= t[0].astype(np.float32)
+        if curved is not None:
+            curved *= t[1].astype(np.float32)
+            out += curved
         report["both"] = [share(out, learnt), share(out, looked)]
         say("both", *report["both"])
-        return out / w.astype(np.float32), report
+        out /= w.astype(np.float32)
+        return out, report
 
     def _fit_operator(self, a, b, learnt, looked, l, lams, folds):
         """The matrices from the anomalies ``a`` and the errors ``b`` (in units of energy); ``l [D]`` the total wavenumbers, each of which gets the penalty that foretells
