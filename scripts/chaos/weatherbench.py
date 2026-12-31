@@ -262,6 +262,11 @@ def ours(a, out, say):
     yesterday = None  # what the day before every date has brought that nothing had foretold
     if a.yesterday:
         yesterday = jnp.asarray(res.yesterday(core, EarthParams(), states, angle(np.array([(first + dt.timedelta(days=int(v))).timetuple().tm_yday - 1 for v in days])), order[:, -1]), jnp.float32)
+    begun = None  # what a finer grid's first day adds to every date's
+    if a.first_day:
+        g = np.load(a.first_day)
+        row = {int(v): i for i, v in enumerate(g["day"])}
+        begun = jnp.asarray(g["add"][[row[v.toordinal()] for v in D]], jnp.float32)
     year = angle(np.array([[(v + dt.timedelta(days=h)).timetuple().tm_yday - 1 for h in range(H + 1)] for v in D]))
     eps = float(a.eps)
 
@@ -302,6 +307,8 @@ def ours(a, out, say):
 
             def go(s, h):
                 s = step(eq, s, P0._replace(context=jnp.asarray(year)[e, h]), jax.random.fold_in(k, h + 1), c)
+                if begun is not None:
+                    s = s._replace(x=m.unflat(m.flat(s.x) + jnp.where(h == 0, 1.0, 0.0) * begun[e]))
                 at = jnp.asarray(year)[e, h + 1]
                 own = [q(s.x, at) for q in (read, broad) if q is not None]
                 if wide is not None and (follow or wake is not None) and isinstance(s.hidden, tuple):  # the waves beyond the grid are there to be read, renewed by chance as the next step does it
@@ -400,6 +407,7 @@ def main():
     ap.add_argument("--grow", type=float, help="ours: random stresses grow as this power of the flow's own (WithEquation.settled)")
     ap.add_argument("--waves", type=float, help="ours: newborn eddies are the living waves with new phases, alike at latitudes closer than this many degrees (GlobeOps.rephased)")
     ap.add_argument("--yesterday", action="store_true", help="ours: every forecast begins with the error that the day before its date has brought, as far as the errors remember (Residual.yesterday)")
+    ap.add_argument("--first-day", metavar="FILE", help="ours: what the first day on a finer grid adds to the forecasts of the dates, {day [E] (ordinals), add [E, D]} (turn 64)")
     ap.add_argument("--new", action="store_true", help="ours: leave out the models whose scores --out holds already")
     ap.add_argument("--members", type=int, default=4)
     ap.add_argument("--eps", type=float, default=0.05, help="ours: the size of the start's perturbation, as in the search")

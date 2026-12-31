@@ -23,6 +23,7 @@ import numpy as np
 from dinosaur import time_integration
 
 from ncore.chaos.models.earth import Earth, EarthParams
+from ncore.chaos.wide import Wide
 
 
 class Finer:
@@ -119,3 +120,37 @@ def in_place(att, m, file):
     at = (starts[:, None] + np.arange(H + 1)).ravel()
     states = jax.tree.map(lambda v, x: v.at[jnp.asarray(starts)].set(x), states, unflat(jnp.asarray(f["paths"][:, 0])))
     return att._replace(states=states, track=att.track.at[jnp.asarray(at)].set(track)), (rows, unflat(jnp.asarray(f["after"]))), starts
+
+
+class FirstDay:
+    """What a day on the finer grid tells of the error that the learnt physics leaves on the coarse one (turn 64). The waves between the two grids are known at the beginning of a forecast and lost
+    after a day or two, so the finer grid is wanted for the first day only.
+
+    The error left after a day is foretold from ``d`` = (the day on the finer grid) - (the day on the coarse one), both of the same analysis, less its season, by one matrix for every zonal
+    wavenumber (``Wide``). What comes out is added to the state after the first day of every member."""
+
+    PENALTIES = (0.1, 0.3, 1.0, 3.0, 10.0, 30.0, 100.0, 300.0, 1000.0, 3000.0)
+
+    def __init__(self, zonal, weight, wavenumber):
+        self.w, self.wavenumber, self.wide = np.asarray(weight, np.float32), np.asarray(wavenumber), Wide(zonal, weight)
+
+    def fit(self, d, left, context, look: float = 0.15, folds: int = 5):
+        """``d, left [n, D]`` in the order of time and ``context [n, 2]``; the last share ``look`` of the days picks the penalties. Returns by how much of itself the energy of the error
+        gets smaller on the days learnt from (by folds) and on those looked at."""
+        n = len(d)
+        H, cut = self._season(context), int((1 - look) * n)
+        fit = lambda v: np.linalg.lstsq(H, v.astype(np.float64), rcond=None)[0]  # noqa: E731
+        self.usual = fit(d * self.w)
+        a, b = (d * self.w - H @ self.usual).astype(np.float32), (left * self.w - H @ fit(left * self.w)).astype(np.float32)
+        out = self.wide._fit_operator(a, b, np.arange(cut), np.arange(cut, n), self.wavenumber, self.PENALTIES, folds)
+        return [1.0 - float(((b[r] - out[r]) ** 2).sum() / (b[r] ** 2).sum()) for r in (slice(0, cut), slice(cut, n))]
+
+    @staticmethod
+    def _season(context):
+        c = np.asarray(context, np.float64)
+        return np.concatenate([np.ones((len(c), 1)), c], 1)
+
+    def __call__(self, d, context):
+        """What to add to the forecasts ``[n, D]`` after their first day."""
+        a = (d * self.w - self._season(context) @ self.usual).astype(np.float32)
+        return np.asarray(jax.vmap(self.wide.operator)(jnp.asarray(a))) / self.w

@@ -4,6 +4,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from ncore.chaos.finer import FirstDay
 from ncore.chaos.residual import Residual
 from ncore.chaos.wide import Far, Versions, Wide
 
@@ -149,3 +150,20 @@ def test_the_waves_beyond_the_grid_are_put_right_by_the_whole_state(tmp_path):
     res.far = f
     res.save(tmp_path / "errors.npz")
     np.testing.assert_allclose(Residual.load(tmp_path / "errors.npz").far(jnp.asarray(x[-1]), jnp.asarray(c[-1])), made[-1], atol=1e-5)
+
+
+def test_the_first_day_on_a_finer_grid_tells_what_the_coarse_one_lost():
+    """The finer grid moves the waves on by a quarter of a cell and has a season of its own; the error left is twice its move, and noise."""
+    m, rng, n = Belt(), np.random.default_rng(2), 900
+    phase = 2 * np.pi * rng.random(n)
+    c = np.stack([np.sin(phase), np.cos(phase)], -1).astype(np.float32)
+    d = (rng.normal(size=(n, 36)) / (1.0 + m.wavenumber)).astype(np.float32)
+    true = turn(d, 0.25)
+    seen, left = d + 4.0 * c[:, :1], true + 0.05 * rng.normal(size=d.shape) + 3.0 * c[:, 1:]
+    first = FirstDay(m.zonal, m.weight, m.wavenumber)
+    learnt, looked = first.fit(seen[:800], left[:800].astype(np.float32), c[:800])
+    assert learnt > 0.9 and looked > 0.9
+    add = first(seen[800:], c[800:])  # the usual difference of the season is none of it: the learnt physics has it
+    assert ((add - true[800:]) ** 2).mean() < 0.02 * (true[800:] ** 2).mean()
+    none = FirstDay(m.zonal, m.weight, m.wavenumber)
+    assert max(none.fit(np.roll(seen[:800], 37, 0), left[:800].astype(np.float32), c[:800])) < 0.03  # the days of others tell nothing
