@@ -615,7 +615,7 @@ def options():
     ap.add_argument("--wandered", help="globe: the free runs of the flow matching model (free_runs.npz in --out if not given; made if it is not there)")
     ap.add_argument("--stage1", help="globe: equation.json of the box, where the search begins")
     ap.add_argument("--finer", metavar="FILE", help="globe: the truth is not ERA5 but the same primitive equations on a finer grid, begun from ERA5's days (scripts/chaos/finer.py): a world without missing "
-                    "physics, in which the effect of the chaos stands alone. The --errors are then those of the finer grid's days, and --given is nothing")
+                    "physics, in which the effect of the chaos stands alone. The --errors are then those of the finer grid's days, and --given is nothing if it is not named")
     ap.add_argument("--beyond", metavar="GRID", default="", help="puts a term into the vocabulary that has an equation of its own, the waves beyond the grid followed on this finer one (z:beyond; globe: T31, "
                     "Earth.follow; box: 48, Kolmogorov.follow, with beyond.kept: what a run begins with there is told by the steps before it)")
     ap.add_argument("--unseen", nargs="+", metavar="FILE", help="globe, with --beyond: what days of ERA5 hold on the waves beyond the grid (scripts/chaos/finer.py hidden); the term beyond.kept is then among the "
@@ -624,7 +624,7 @@ def options():
     ap.add_argument("--judge-keeps", type=float, help="globe, with --unseen: the --errors were learnt from days that began with their own waves beyond the grid (finer.py forecasts), so the flow matching model "
                     "has them too, and keeps this share of those at the edge of the grid from day to day (.77 is ERA5's, Earth.renew). Box, with --beyond: the same of errors of law.py --follow")
     ap.add_argument("--bank", default="2010-01-02", help="globe, with --unseen: the day of the bank's first state")
-    ap.add_argument("--given", choices=("season", "physics", "nothing"), default="season", help="globe: what stands beside the primitive equations: the errors that come back every year, or also "
+    ap.add_argument("--given", choices=("season", "physics", "nothing"), help="globe: what stands beside the primitive equations: the errors that come back every year, or also "
                     "the part of the errors that the state of the air foretells (P + N, as in NeuralGCM)")
     ap.add_argument("--depth", type=float, nargs=2, default=(0.0, 0.0), metavar=("z", "T"), help="globe: over which depth, in sigma, the random eddies of the vorticity and "
                     "of the temperature stay alike (GlobeOps.eddies); 0: one eddy for the whole column")
@@ -658,8 +658,7 @@ def episodes(pb, a):
 def parsed(ap):
     a = ap.parse_args()
     a.marks = tuple(a.marks if a.marks is not None else {"box": (0, 3, 6, 9), "globe": (0, 1, 2, 4, 7)}[a.where])
-    if a.finer:
-        a.given = "nothing"
+    a.given = a.given or ("nothing" if a.finer else "season")  # what the command line says of it always holds
     if a.start_error is None:
         a.start_error = 0.1 if a.finer else 1.0
     return a
