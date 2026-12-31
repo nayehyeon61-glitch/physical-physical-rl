@@ -209,6 +209,14 @@ def ours(a, out, say):
         if ways[way] is not None:
             taught(ways[way], kept.with_name(f"{kept.stem}_{way}.npz") if way else kept, words)
     ways = [way for way, one in ways.items() if one is not None]
+    unread = None  # what the reading of the finest state leaves open: (fields [J, V, lon, lat], contexts [J, 2]) on days of the years before the dates
+    if wide is not None:
+        days = np.unique(np.concatenate([np.load(f)["day"] for f in pathlib.Path(a.fine).glob("block*.npz")])) - start0.toordinal()
+        days = days[(days >= 0) & (days < cut)][::3]
+        dressed = jax.jit(lambda v, c: jax.lax.map(lambda q: wide(wide.m.unflat(q[0]), q[1]), (v, c), batch_size=32))
+        left = [pick(q) - np.asarray(dressed(jnp.asarray(fine_days(a.fine, q + start0.toordinal())[1]), jnp.asarray(angle(doy[q])))) for q in np.array_split(days, max(1, len(days) // 128))]
+        unread, ways = (jnp.asarray(np.concatenate(left), jnp.float32), jnp.asarray(angle(doy[days]))), ways + ["dressed"]
+        say(f"what the grid does not know of the weather, from {len(days)} days:", dict(zip(bench.NAMES, np.sqrt((np.concatenate(left) ** 2 * w).mean((0, 2, 3))).round(3).tolist())))
     # ---- the states of the dates, with the slow part of the flow before them
     new, info = load(a.starts_data) if a.starts_data else (old, meta)
     first = dt.date.fromisoformat(info["start"])
@@ -299,8 +307,10 @@ def ours(a, out, say):
                 if wide is not None and (follow or wake is not None) and isinstance(s.hidden, tuple):  # the waves beyond the grid are there to be read, renewed by chance as the next step does it
                     hidden = there.renew(jax.random.fold_in(k, 10**8 + h), s.hidden[1], jnp.clip(c[eq.kept], 0.0, 1.0) if follow else a.kept, P0._replace(context=at))
                     own.append(wide(jax.tree.map(jnp.add, there.lift(s.x), hidden), at))
+                    near = jnp.argsort(((unread[1] - at) ** 2).sum(-1))[jax.random.randint(jax.random.fold_in(k, 10**9 + h), (), 0, 60)]  # one of the days of the same time of the year
+                    own.append(own[-1] + unread[0][near])
                 elif wide is not None:
-                    own.append(own[-1])
+                    own += [own[-1]] * 2
                 return s, jnp.stack(own)
 
             return jax.lax.scan(go, pair, jnp.arange(H))[1]
@@ -373,7 +383,7 @@ def main():
     ap.add_argument("--unseen", metavar="FILE", help="ours, with --fine: the waves beyond the grid on days of the attractor, and their mountains (scripts/chaos/finer.py hidden)")
     ap.add_argument("--beyond", metavar="GRID", default="T31", help="ours: the grid of the term beyond")
     ap.add_argument("--column", action="store_true", help="ours: read the forecasts in other ways too: every variable with a regression on its column of air "
-                    "(scores in OUT/column), and with --fine also with the waves beyond the grid that a model carries (OUT/wide)")
+                    "(scores in OUT/column), and with --fine also with the waves beyond the grid that a model carries (OUT/wide), and with these and, member by member, what the grid does not know of the weather (OUT/dressed)")
     ap.add_argument("--ridge", type=float, default=0.001, help="ours, with --column: how strongly the regressors are held back")
     ap.add_argument("--kept", type=float, default=0.77, help="ours, with --fine: the flow matching model keeps this share of the waves at the edge of the grid from day to day (Earth.renew)")
     ap.add_argument("--weather", help="ours: directory with era_{z500,t2m,msl,u10,v10}.npy for the days of --data, to learn the reading")
