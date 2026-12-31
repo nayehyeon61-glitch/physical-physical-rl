@@ -130,3 +130,19 @@ def test_the_column_of_air_tells_more(model, tmp_path):
     low = ZS < 100.0
     for k, most in (("t850", 0.5), ("u850", 0.5), ("v850", 0.5), ("T5", 0.2), ("u6", 0.5), ("turn7", 0.5)):  # the two grids end at different latitudes: next to the poles the winds differ most
         assert np.abs(one - two)[wide.raw.index(k)][low].max() < most, k
+
+
+def test_the_numbers_of_the_regressors_are_heights_on_any_number_of_layers(model):
+    f = {k: jnp.asarray(v) for k, v in day(3, c=0.7).items()}
+    read = bench.Reading(model, LAT, full=True)
+    x = model.from_data(f)
+    out, T = np.asarray(read.physical(x)), np.asarray(model._nodal(x)[3])
+    for k in (5, 7, 8):  # on eight layers they are the layers themselves
+        assert np.array_equal(out[read.raw.index(f"T{k}")], np.asarray((jnp.asarray(T[k - 1]) / model.K) @ read.back)), k
+    more = Earth(LEVEL, LAT, ZS, layers=16)
+    fine = np.asarray(bench.Reading(more, LAT, full=True).physical(more.from_data(f)))
+    low = ZS < 100.0
+    for k, most in (("T4", 1.0), ("T5", 1.0), ("T7", 1.0), ("u6", 0.6), ("v7", 0.6), ("turn7", 0.6), ("wet7", 0.2)):
+        assert np.abs(out - fine)[read.raw.index(k)][low].max() < most, k
+    ground = np.asarray(more._nodal(more.from_data(f))[3])[-1] / more.K  # and the last is the air next to the ground
+    assert np.allclose(fine[read.raw.index("T8")], ground @ read.back, atol=1e-3)

@@ -152,9 +152,13 @@ class Reading:
                ps.reshape(-1) * jnp.exp(GRAVITY * h / (R_DRY * (ground + 0.5 * LAPSE * h)))]
         wet = lambda t: 1e-3 * 611.2 * jnp.exp(17.67 * (t - 273.15) / jnp.maximum(t - 29.65, 50.0))  # what vapour the air could hold (kPa)  # noqa: E731
         day = m.day / 86400.0 * 1.0e5  # rates in 1e-5 /s
-        beside = {**{f"T{k + 1}": T[k] for k in range(K)}, **{f"u{k + 1}": u[k] for k in range(K)}, **{f"v{k + 1}": v[k] for k in range(K)}}
+        eight = np.stack([np.interp((np.arange(8) + 0.5) / 8.0, m.sigma, e) for e in np.eye(K)], 1)  # the numbers 1 to 8 are heights, whatever the layers of the core are
+        eight[-1] = np.eye(K)[-1]  # and 8 is the air at the ground: the lowest layer
+        T8, u8, v8 = (jnp.tensordot(jnp.asarray(eight.round(6), jnp.float32), f, 1) for f in (T, u, v))
+        beside = {f"{n}{k + 1}": f[k] for n, f in (("T", T8), ("u", u8), ("v", v8)) for k in range(8)}
         if self.full:
-            beside.update({"wet8": wet(T[-1]), "wet7": wet(T[-2]), "down7": aux.divergence[-2] * day, "turn7": aux.vorticity[-2] * day})
+            near = lambda f: jnp.tensordot(jnp.asarray(eight[-2].round(6), jnp.float32), f, 1) * day  # noqa: E731
+            beside.update({"wet8": wet(T8[-1]), "wet7": wet(T8[-2]), "down7": near(aux.divergence), "turn7": near(aux.vorticity)})
         out = jnp.stack([y.reshape(shape) for y in out] + [beside[k].reshape(shape) for k in self.raw[len(self.OWN):]])
         return (out if self.over is None else jnp.einsum("oi,kil->kol", self.over, out)) @ self.back
 
