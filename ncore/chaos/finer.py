@@ -122,6 +122,13 @@ def in_place(att, m, file):
     return att._replace(states=states, track=att.track.at[jnp.asarray(at)].set(track)), (rows, unflat(jnp.asarray(f["after"]))), starts
 
 
+def goes_on(before, now, weight, group):
+    """How much of a day's error ``before [n, D]`` is found again in the next day's ``now``: one number for every ``group [D]``, given back for every entry (turn 67). At the start of a forecast
+    yesterday's error is known, so this share of it can be added after the first day, once: carried on from day to day it narrows the ensemble (turn 24)."""
+    a, b, k = np.asarray(before) * weight, np.asarray(now) * weight, int(np.max(group)) + 1
+    return (np.bincount(group, (a * b).sum(0), k) / np.maximum(np.bincount(group, (a * a).sum(0), k), 1e-30))[group].astype(np.float32)
+
+
 class FirstDay:
     """What a day on the finer grid tells of the error that the learnt physics leaves on the coarse one (turn 64). The waves between the two grids are known at the beginning of a forecast and lost
     after a day or two, so the finer grid is wanted for the first day only.

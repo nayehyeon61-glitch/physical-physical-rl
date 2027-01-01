@@ -9,6 +9,8 @@ Learnt from the days before ``--until``: the error left by the learnt physics (`
 ``hidden``). Then both grids are run for a day from ERA5 of every date: one day at T42 for each, 3 to 4 s on four cores. The analysis has to have the waves up to T42: two thirds of the gain is theirs.
 With ``--days 2`` the finer grid goes on for a day: from what the learnt equation expects of the seen waves after the first (P + N(x) and the addition, without chance) and its own forecast of the rest.
 What the operator makes of the later days is believed as far as ``--later`` says.
+With ``--yesterday 800`` the error that the learnt equation made on the day before the start, which is known by then, is added after the first day too, as far as the errors of the last 800 days
+before ``--until`` were found again on the day after (turn 67).
 """
 import argparse
 import datetime as dt
@@ -21,7 +23,7 @@ import jax.numpy as jnp
 import numpy as np
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
-from ncore.chaos.finer import FirstDay, fine_days, season  # noqa: E402
+from ncore.chaos.finer import FirstDay, fine_days, goes_on, season  # noqa: E402
 from ncore.chaos.models.earth import Earth, EarthParams, load  # noqa: E402
 from ncore.chaos.residual import Residual  # noqa: E402
 from finer import FINE, Blocks, twin  # noqa: E402
@@ -46,6 +48,29 @@ def learn(a, say):
     return told
 
 
+def learn_to_go_on(a, say):
+    """How much of yesterday's error is found again today: one number for every variable and wavenumber."""
+    data, meta = load(a.data)
+    m = Earth(np.asarray(meta["level"]), np.asarray(meta["lat"]), data["zs"])
+    m.alike = True
+    m.hold(a.hidden)
+    pairs, until = np.load(a.pairs), dt.date.fromisoformat(a.until).toordinal() - dt.date.fromisoformat(a.bank).toordinal()
+    row = {int(d): i for i, d in enumerate(pairs["idx"])}
+    days = np.array(sorted(d for d in row if d < until and d - 1 in row))[-a.yesterday:]
+    use = np.unique(np.concatenate([days, days - 1]))
+    X, R, context = (pairs[k][np.array([row[d] for d in use])] for k in ("X", "R", "context"))
+    errors, left = Residual.load(a.errors), np.empty_like(R)
+    for s in np.array_split(np.arange(len(use)), max(1, len(use) // 200)):
+        usual, mean, *_ = errors.parts(X[s], R[s], context[s], m)
+        left[s] = R[s] - np.asarray(usual) - np.asarray(mean)
+    now, before = np.searchsorted(use, days), np.searchsorted(use, days - 1)
+    l, part = np.asarray(m.wavenumber), np.asarray(m.part)
+    kind = part // (part.max() // 3)  # vorticity, divergence, temperature, surface pressure
+    share = goes_on(left[before], left[now], m.weight, kind * (l.max() + 1) + l)
+    say(f"{len(days)} days with the day before them; of the error of temperature goes on, by wavenumber:", np.round([share[(kind == 2) & (l == n)][0] for n in range(1, l.max() + 1)], 2))
+    return share
+
+
 def numbers(coarse, fine):
     """Where the finer model keeps the numbers of the coarse one."""
     key = lambda m: list(zip(np.asarray(m.part).tolist(), np.asarray(m.zonal).tolist(), np.asarray(m.wavenumber).tolist()))  # noqa: E731
@@ -64,6 +89,7 @@ def main():
     ap.add_argument("--count", type=int, default=36)
     ap.add_argument("--days", type=int, default=1, help="how many days of a forecast the finer grid is run for")
     ap.add_argument("--later", type=float, nargs="*", default=[1.0], help="how far the additions of the second day, the third, .. are believed (the last number for all that follow)")
+    ap.add_argument("--yesterday", type=int, default=0, help="adds what goes on of yesterday's error, learnt from so many days")
     ap.add_argument("--drain", type=float, default=0.7)
     ap.add_argument("--url", default=FINE)
     ap.add_argument("--cache", default="data/era5_fine")
@@ -71,6 +97,7 @@ def main():
     t0 = time.time()
     say = lambda *v: print(f"{time.time() - t0:6.0f}s", *v, flush=True)  # noqa: E731
     told = learn(a, say)
+    share = learn_to_go_on(a, say) if a.yesterday else None
 
     era = Blocks(a.url, a.cache)
     two = twin(era)
@@ -81,11 +108,11 @@ def main():
     begun = fine_days(a.states, days)[1]
     errors = Residual.load(a.errors)
     high, march = two.high, lambda v, c: low.flat(low.resolved(low.march(low.beyond.unflat(v), EarthParams(context=c), None, low.substeps)))
-    in_high, in_beyond = numbers(low, high), numbers(low.beyond, high)
+    in_high, in_beyond, numbers_low = numbers(low, high), numbers(low.beyond, high), numbers(low, low.beyond)
     finer = jax.jit(lambda v: high.flat(high.step(high.unflat(v), two.p)))
     analysis = jax.jit(lambda g: high.flat(high.from_data(g)))
     coarse, hourly = jax.jit(march), jax.jit(lambda v, c: march(v, c))
-    if a.days > 1:  # the learnt equation's own day, the physics of the hour in it
+    if a.days > 1 or a.yesterday:  # the learnt equation's own day, the physics of the hour in it
         low.interrupted = errors.hourly
         hourly(jnp.asarray(begun[0]), jnp.asarray(season(days[:1])[0]))
         low.interrupted = None
@@ -102,6 +129,13 @@ def main():
                 usual, mean, *_ = errors.parts(X, np.zeros_like(X), context, low)
                 after[in_high] = X[0] + np.asarray(usual)[0] + np.asarray(mean)[0] + add[n, h]
                 x, y = after, after[in_beyond]
+        if a.yesterday:
+            b, i = divmod(int(days[n]) - 1 - start, era.days)
+            context = season(days[n:n + 1] - 1)
+            y = np.array(analysis({k: jnp.asarray(v[i]) for k, v in era.read(b).items()}))[in_beyond]
+            X = np.asarray(hourly(jnp.asarray(y), jnp.asarray(context[0])))[None]
+            usual, mean, *_ = errors.parts(X, np.zeros_like(X), context, low)
+            add[n, 0] += share * (begun[n][numbers_low] - X[0] - np.asarray(usual)[0] - np.asarray(mean)[0])
         if n % 6 == 5:
             say(f"{n + 1} of {len(days)} dates")
     np.savez(a.out, day=days, add=add)

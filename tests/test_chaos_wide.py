@@ -4,7 +4,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from ncore.chaos.finer import FirstDay
+from ncore.chaos.finer import FirstDay, goes_on
 from ncore.chaos.residual import Residual
 from ncore.chaos.wide import Far, Versions, Wide, net_apply, net_widen
 
@@ -179,3 +179,13 @@ def test_the_first_day_on_a_finer_grid_tells_what_the_coarse_one_lost():
     assert ((add - true[800:]) ** 2).mean() < 0.02 * (true[800:] ** 2).mean()
     none = FirstDay(m.zonal, m.weight, m.wavenumber)
     assert max(none.fit(np.roll(seen[:800], 37, 0), left[:800].astype(np.float32), c[:800])) < 0.03  # the days of others tell nothing
+
+
+def test_what_goes_on_of_yesterdays_error_is_measured_for_every_kind_of_wave():
+    m, rng, n = Belt(), np.random.default_rng(4), 4000
+    true = np.where(m.wavenumber < 2, 0.6, 0.1).astype(np.float32)
+    before = rng.normal(size=(n, 36)).astype(np.float32)
+    now = true * before + 0.5 * rng.normal(size=before.shape).astype(np.float32)
+    share = goes_on(before, now, m.weight, np.asarray(m.wavenumber))
+    assert share.shape == (36,) and len(np.unique(share)) == len(np.unique(m.wavenumber))
+    np.testing.assert_allclose(share, true, atol=0.03)
