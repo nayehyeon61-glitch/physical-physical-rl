@@ -6,7 +6,7 @@ import pytest
 
 from ncore.chaos.finer import FirstDay
 from ncore.chaos.residual import Residual
-from ncore.chaos.wide import Far, Versions, Wide
+from ncore.chaos.wide import Far, Versions, Wide, net_apply, net_widen
 
 LON, LAT = 16, 8
 
@@ -114,6 +114,18 @@ def curved():
 def test_the_net_sees_the_slope_between_neighbours(curved):
     m, wide, told, report, (x, r, c) = curved
     assert report["operator"][1] < 0.85 and report["both"][1] > report["operator"][1] + 0.08 and report["net_step"] > 0
+
+
+def test_a_learnt_net_made_wider_goes_on_from_what_it_knows(curved):
+    m, wide, told, report, (x, r, c) = curved
+    larger = net_widen(wide.net, jax.random.key(3), blocks=2)
+    z = jax.random.normal(jax.random.key(4), (2, wide.net["first"][0].shape[2] - wide.net["places"].shape[0], LON, LAT))
+    np.testing.assert_allclose(net_apply(larger, z), net_apply(wide.net, z), atol=2e-5)
+    assert larger["first"][1].shape[0] == 2 * wide.net["first"][1].shape[0] and len(larger["blocks"]) == 2
+    more = Wide(m.zonal, m.weight)
+    _, after = more.fit(m, x, r, c, np.arange(1000), np.arange(1000, 1200), jax.random.key(0), begin=larger, rest=True, steps=100, check=50, lr=2e-3)
+    assert after["both"][1] > report["both"][1] - 0.01  # it learns the rest that the operator leaves, and nothing is lost on the way
+    np.testing.assert_allclose(more.net["last"][1].shape, wide.net["last"][1].shape)
 
 
 def test_it_is_a_part_of_the_errors_that_are_learnt(curved, tmp_path):

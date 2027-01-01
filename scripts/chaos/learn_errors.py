@@ -49,7 +49,7 @@ from ncore.chaos import tasks  # noqa: E402
 from ncore.chaos.hourly import Hourly  # noqa: E402
 from ncore.chaos.models.earth import TRACK_BANDS  # noqa: E402
 from ncore.chaos.residual import Residual  # noqa: E402
-from ncore.chaos.wide import Versions, Wide  # noqa: E402
+from ncore.chaos.wide import Versions, Wide, net_widen  # noqa: E402
 
 
 def pairs(m, att, p, idx, batch: int = 32):
@@ -119,6 +119,8 @@ def main():
     ap.add_argument("--wide", type=int, metavar="STEPS", help="learn first what the neighbours of a place foretell (``ncore.chaos.wide``), its net with so many steps; 0: "
                     "the linear operator alone, or the net of --go-on as it is")
     ap.add_argument("--go-on", metavar="FILE", help="with --wide: an errors.npz whose net of the neighbours is learnt further")
+    ap.add_argument("--rest", action="store_true", help="with --wide: the net learns only what the linear operator leaves")
+    ap.add_argument("--net", type=int, nargs=2, metavar=("WIDTH", "BLOCKS"), default=[48, 4], help="with --wide: its channels and blocks; twice the channels of the net of --go-on: that one is made wider")
     ap.add_argument("--rate", type=float, default=1.5e-3, help="with --wide: the net's largest rate of learning")
     ap.add_argument("--immortal", action="store_true", help="leave out the deaths")
     ap.add_argument("--drain", type=float, default=0.0, help="above 0: the core without its filter, cut at the grid's last wavenumber, where the waves die at this share of the strain (Sphere.cut)")
@@ -269,8 +271,12 @@ def main():
             near, told, report["neighbours"] = pickle.load(open(kept, "rb"))
             say("the neighbours' part as kept in", kept)
         else:
+            begin = Residual.load(a.go_on).wide.net if a.go_on else None
+            if begin is not None and a.wide and a.net[0] == 2 * begin["first"][1].shape[0]:
+                begin = net_widen(begin, jax.random.key(2), a.net[1])
+                say("the net of --go-on made twice as wide, with", len(begin["blocks"]), "blocks")
             told, report["neighbours"] = near.fit(m, X[learn], R[learn], context[learn], np.arange(last), np.arange(last, m_learn), jax.random.key(1), log=say, steps=a.wide, lr=a.rate,
-                                                  begin=Residual.load(a.go_on).wide.net if a.go_on else None)
+                                                  begin=begin, rest=a.rest, width=a.net[0], blocks=a.net[1])
             pickle.dump((near, told, report["neighbours"]), open(kept, "wb"), protocol=4)
         wide = (near, told)
     report.update(res.fit(X[learn], R[learn], context[learn], jax.random.key(0), None if a.whole else m, patterns=a.patterns, state_patterns=a.state_patterns, lam=a.lam, hold=a.hold,

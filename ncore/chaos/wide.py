@@ -54,6 +54,22 @@ def net_apply(net, z):
     return convolve(jax.nn.gelu(x), net["last"]).transpose(0, 3, 1, 2)
 
 
+def net_widen(net, key, blocks: int = 0):
+    """The same function with twice the channels and ``blocks`` in all: what a small net has learnt is not lost when it is made larger. Every channel is doubled and its weights
+    halved where it goes in, with a little noise of opposite sign that tells the two copies apart; the blocks that are added begin as nothing."""
+    keys = iter(jax.random.split(key, 2 * len(net["blocks"]) + max(blocks, 0) + 1))
+
+    def into(k):
+        noise = 0.1 * k.std() * jax.random.normal(next(keys), k.shape)
+        return jnp.concatenate([0.5 * k + noise, 0.5 * k - noise], 2)
+
+    twice = lambda v: jnp.concatenate([v, v], -1)  # noqa: E731
+    wide = 2 * net["first"][1].shape[0]
+    old = [tuple((into(twice(k)), twice(b)) for k, b in block) for block in net["blocks"]]
+    new = [((np.sqrt(2.0 / (9 * wide)) * jax.random.normal(next(keys), (3, 3, wide, wide)), jnp.zeros(wide)), (jnp.zeros((3, 3, wide, wide)), jnp.zeros(wide))) for _ in range(blocks - len(old))]
+    return dict(places=net["places"], first=tuple(twice(v) for v in net["first"]), blocks=old + new, last=(into(net["last"][0]), net["last"][1]))
+
+
 class Wide:
     """``wide(x, context, model)``: what the forecast ``x [D]`` foretells of the error beyond its season, ``[D]``."""
 
@@ -93,9 +109,10 @@ class Wide:
         return model.from_grid((out * self.size[:, None, None]).reshape(out.shape[0], -1) * model.mirror_v)
 
     # ---- learning
-    def fit(self, model, x, r, context, learnt, looked, key, begin=None, lams=(0.01, 0.03, 0.1, 0.3, 1.0, 3.0), folds: int = 5, log=None, **net):
+    def fit(self, model, x, r, context, learnt, looked, key, begin=None, lams=(0.01, 0.03, 0.1, 0.3, 1.0, 3.0), folds: int = 5, log=None, rest: bool = False, **net):
         """``x, r [n, D]`` the model's forecasts of a step and what came less the forecast, ``learnt``/``looked`` the rows to learn from and to look at.
-        ``begin``: the weights to go on from (another ``Wide.net``); ``net``: the settings of ``_fit_net``, ``steps=0`` for the operator alone, or ``begin`` as it is. Returns
+        ``begin``: the weights to go on from (another ``Wide.net``); ``net``: the settings of ``_fit_net``, ``steps=0`` for the operator alone, or ``begin`` as it is.
+        ``rest``: the net learns only what the operator leaves (docs/chaos_loop.md, turn 68). Returns
         what is foretold of the error of every row beyond its season ``[n, D]``; of a learnt row by an operator that has not seen its part of the
         years, as what is left there has to be as large as on a new day."""
         w, n = self.weight, len(x)
@@ -118,6 +135,9 @@ class Wide:
         say("of the error beyond its season the operator foretells (learnt, by folds; looked at)", *report["operator"])
         curved, self.trust_net = None, jnp.zeros(len(w))
         if more:
+            if rest:
+                for i in rows(np.arange(n)):
+                    y[i] -= linear[i] / w.astype(np.float32)
             report["net_step"] = self._fit_net(model, x, y, context, learnt, looked, key, begin, say, **net)
             curved = self._net_of(model, x, context) * w.astype(np.float32)
             report["net"] = [share(curved, learnt), share(curved, looked)]
