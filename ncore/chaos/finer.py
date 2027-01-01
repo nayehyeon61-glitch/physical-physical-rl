@@ -199,6 +199,6 @@ class Higher:
         x = core.from_data(fields)
         return seen(x), seen(core.step(x, self.p))
 
-    def days(self, fields):
-        """``(start, a day later)`` as numbers of the coarse model (``Earth.flat``), of the finer core and of T42, for an analysis ``{u, v, T, ps}``."""
-        return [tuple(np.asarray(v) for v in go({k: jnp.asarray(longitudes(f, n)) for k, f in fields.items()})) for go, (_, n) in zip(self._days, self.cores)]
+    def days(self, fields, only_high: bool = False):
+        """``(start, a day later)`` as numbers of the coarse model (``Earth.flat``), of the finer core and (but for ``only_high``) of T42, for an analysis ``{u, v, T, ps}``."""
+        return [tuple(np.asarray(v) for v in go({k: jnp.asarray(longitudes(f, n)) for k, f in fields.items()})) for go, (_, n) in list(zip(self._days, self.cores))[: 1 if only_high else 2]]

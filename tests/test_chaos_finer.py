@@ -56,7 +56,10 @@ def test_a_still_finer_day_starts_on_the_same_mountains_and_parts_at_the_small_w
     np.testing.assert_allclose(longitudes(wave(240), 128), wave(128), atol=1e-6)
     mountain = 9.80665 * 1500.0 * np.exp(-((lon[:, None] - 1.6) ** 2 + (lat[None] - 0.7) ** 2) / 0.05)
     low = Finer(LEVEL, lat, mountain, layers=3, step_hours=6.0).low
-    (x, after), (x42, after42) = Higher(low, LEVEL, lat, mountain, layers=3, step_hours=6.0).days({k: v for k, v in weather(0.0, n).items() if k != "w"})
+    higher, fields = Higher(low, LEVEL, lat, mountain, layers=3, step_hours=6.0), {k: v for k, v in weather(0.0, n).items() if k != "w"}
+    (x, after), (x42, after42) = higher.days(fields)
+    (alone,) = higher.days(fields, only_high=True)
+    np.testing.assert_array_equal(alone[1], after)
     size = lambda v: float(((v * low.weight) ** 2).sum())  # noqa: E731
     assert x.shape == low.weight.shape and np.isfinite(after).all() and size(after - after42) > 0.0
     assert size(x - x42) < 0.02 * size(after - x)  # with mountains of its own the surface pressure would differ from the start
