@@ -308,7 +308,7 @@ def test_births_that_remember_add_up_over_the_days(earth):
     def equation(*names):
         eq = Q.WithEquation(m, GlobeOps(m, 1), [t for t in Q.vocabulary(("z", "T"), second=False, births=True) if t.name in names], 5 * m.day, 1)
         eq.ops.births(waves=40.0, learnt=lambda: (att.states, context))
-        eq.ops.advance = eq.ops.finish = lambda x, p, part=0: x  # an air that does nothing by itself
+        eq.ops.advance = eq.ops.finish = lambda x, p, part=0, began=None: x  # an air that does nothing by itself
         return eq
     white, red = equation("z:birth.all", "z:birth.0"), equation("z:birth.all", "z:birth.0", "z:born.memory")
     p, keys = EarthParams()._replace(context=context[4]), jax.random.split(jax.random.key(3), 400)
@@ -361,7 +361,7 @@ def test_new_waves_push_the_zonal_mean(earth):
     context = jnp.stack([jnp.sin(turn), jnp.cos(turn)], -1)
     eq = Q.WithEquation(m, GlobeOps(m, 1), [t for t in Q.vocabulary(("z", "T"), second=False, births=True) if t.name in ("z:birth.all", "z:birth.mean")], 5 * m.day, 1)
     eq.ops.births(waves=40.0, learnt=lambda: (att.states, context))
-    eq.ops.advance = eq.ops.finish = lambda s, p, part=0: s  # an air that does nothing by itself
+    eq.ops.advance = eq.ops.finish = lambda s, p, part=0, began=None: s  # an air that does nothing by itself
     p, s0, keys = EarthParams()._replace(context=context[4]), jax.tree.map(lambda v: v[4], eq.pairs(att.states, m.day)), jax.random.split(jax.random.key(9), 300)
     today = eq.ops.at(p)
     away = type(s0.x)(**{q: (getattr(s0.x, q) - getattr(today.now, q)) * m.eddies for q in WAVE})
@@ -408,7 +408,7 @@ def test_the_hidden_heat_makes_the_air_rise(earth):
         p, s0, key = EarthParams()._replace(context=context[4]), jax.tree.map(lambda v: v[4], eq.pairs(att.states, m.day)), jax.random.key(3)
         still = copy.copy(eq)
         still.ops = copy.copy(eq.ops)
-        still.ops.advance = still.ops.finish = lambda s, p, part=0: s  # an air that does nothing by itself: what is left is the heat that was put in
+        still.ops.advance = still.ops.finish = lambda s, p, part=0, began=None: s  # an air that does nothing by itself: what is left is the heat that was put in
         day = lambda e, k, c: e.step(e.wake(k, s0), p, jnp.asarray((1.0, c)), k).x  # noqa: E731
         near, h = np.abs(lat) < 0.15, np.asarray(rain.profile(m.sigma, m.dsig))
         put = jax.vmap(lambda k: day(still, k, 1.0))(jax.random.split(key, 200))
