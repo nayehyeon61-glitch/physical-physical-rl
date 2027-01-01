@@ -46,13 +46,13 @@ class Open:
         read = bench.Reading(m.beyond, self.lat, full=True, cell=180.0 / 64)
         read.load(pathlib.Path(a.reading))
         self.read = jax.jit(lambda v, c: jax.lax.map(lambda q: read(read.m.unflat(q[0]), q[1]), (v, c), batch_size=16))
-        own = lambda n: n in ("t850", "u850", "v850") and not a.weather_file  # noqa: E731
-        self.era = {n: None if own(n) else np.load(pathlib.Path(a.weather) / (a.weather_file or "era_{}.npy").format(n), mmap_mode="r") for n in bench.NAMES}
+        self.era = {n: None if n in ("t850", "u850", "v850") else np.load(pathlib.Path(a.weather) / f"era_{n}.npy", mmap_mode="r") for n in bench.NAMES}
 
-    def __call__(self, days):
-        """``[len(days), V, lon, lat]`` for ordinals."""
+    def __call__(self, days, y=None):
+        """``[len(days), V, lon, lat]`` for ordinals; ``y``: their weather, if the files do not hold it."""
         i = np.asarray(days) - self.start
-        y = np.stack([np.asarray(self.era[n][i]) if self.era[n] is not None else np.asarray(self.old[{"t": "T"}.get(n[0], n[0])][i][:, self.level]) for n in bench.NAMES], 1)
+        if y is None:
+            y = np.stack([np.asarray(self.era[n][i]) if self.era[n] is not None else np.asarray(self.old[{"t": "T"}.get(n[0], n[0])][i][:, self.level]) for n in bench.NAMES], 1)
         return y - np.asarray(self.read(jnp.asarray(fine_days(self.a.states, days)[1]), jnp.asarray(season(np.asarray(days)))))
 
 
@@ -76,6 +76,12 @@ def make(a, say):
         if len(out) % 20 == 1:
             say(f"{len(out)} of {len(at)} starts")
     days = at[:, None] + np.arange(K + 1 if a.starts == "pairs" else 1)
+    if a.truth:  # the file of weatherbench.py: [dates, 1 + days, V, lon, lat] from the day of the start
+        t = np.load(a.truth)
+        if a.starts == "pairs" or [dt.date.fromordinal(int(v)).isoformat() for v in at] != t["dates"].tolist():
+            raise ValueError("--truth belongs to other dates")
+        np.savez(a.out, day=at, small=np.stack(out).astype(np.float32), open=opened(at, t["truth"][:, 0])[:, None].astype(np.float32), lat=opened.lat)
+        return
     left = np.concatenate([opened(q) for q in np.array_split(days.reshape(-1), max(1, days.size // 64))]).reshape(days.shape + out[0].shape[1:])
     np.savez(a.out, day=at, small=np.stack(out).astype(np.float32), open=left.astype(np.float32), lat=opened.lat)
 
@@ -119,7 +125,7 @@ def main():
     ap.add_argument("--out", required=True)
     for name in ("data", "unseen", "states", "weather", "reading", "learn", "dates"):
         ap.add_argument("--" + name)
-    ap.add_argument("--weather-file", help="make: the name of the fields' files in --weather with {} for the variable, where --data does not hold the days")
+    ap.add_argument("--truth", help="make: truth.npz of weatherbench.py for the same dates, where --data does not hold them")
     ap.add_argument("--starts", choices=("dates", "pairs"), default="dates")
     ap.add_argument("--first", default="2018-01-01")
     ap.add_argument("--until", default="2018-01-01", help="the first day that is not learnt from")
