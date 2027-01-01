@@ -12,7 +12,7 @@ pytest.importorskip("dinosaur")
 import jax.numpy as jnp  # noqa: E402
 
 from ncore.chaos import generate  # noqa: E402
-from ncore.chaos.finer import Finer, in_place, season, told  # noqa: E402
+from ncore.chaos.finer import Finer, Higher, in_place, longitudes, season, told  # noqa: E402
 from ncore.chaos.models.earth import Earth, EarthParams, GlobeOps, bank  # noqa: E402
 from ncore.chaos.wide import Far, Wide  # noqa: E402
 
@@ -46,6 +46,20 @@ def test_two_grids_start_alike_and_part_at_the_small_waves():
     by = lambda v, a, b: float(((v * low.weight) ** 2)[wind & (low.wavenumber >= a) & (low.wavenumber <= b)].sum())  # noqa: E731
     large, small = (by(after - coarse, *q) / by(after - now, *q) for q in ((1, 8), (16, 21)))
     assert 0.0 < large < 0.02 < small  # what the hidden waves do is seen at the edge of the grid first
+
+
+def test_a_still_finer_day_starts_on_the_same_mountains_and_parts_at_the_small_waves():
+    n = 64
+    lon, lat = 2.0 * np.pi * np.arange(2 * n) / (2 * n), rows(n)
+    wave = lambda k: np.cos(5 * 2.0 * np.pi * np.arange(k) / k)[:, None] * np.ones((1, 3))  # noqa: E731
+    np.testing.assert_allclose(longitudes(wave(128), 240), wave(240), atol=1e-6)
+    np.testing.assert_allclose(longitudes(wave(240), 128), wave(128), atol=1e-6)
+    mountain = 9.80665 * 1500.0 * np.exp(-((lon[:, None] - 1.6) ** 2 + (lat[None] - 0.7) ** 2) / 0.05)
+    low = Finer(LEVEL, lat, mountain, layers=3, step_hours=6.0).low
+    (x, after), (x42, after42) = Higher(low, LEVEL, lat, mountain, layers=3, step_hours=6.0).days({k: v for k, v in weather(0.0, n).items() if k != "w"})
+    size = lambda v: float(((v * low.weight) ** 2).sum())  # noqa: E731
+    assert x.shape == low.weight.shape and np.isfinite(after).all() and size(after - after42) > 0.0
+    assert size(x - x42) < 0.02 * size(after - x)  # with mountains of its own the surface pressure would differ from the start
 
 
 def test_the_finer_days_take_the_place_of_the_banks(tmp_path):

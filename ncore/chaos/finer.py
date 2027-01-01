@@ -20,7 +20,7 @@ import pathlib
 import jax
 import jax.numpy as jnp
 import numpy as np
-from dinosaur import time_integration
+from dinosaur import spherical_harmonic, time_integration
 
 from ncore.chaos.models.earth import Earth, EarthParams
 from ncore.chaos.wide import Wide
@@ -161,3 +161,44 @@ class FirstDay:
         """What to add to the forecasts ``[n, D]`` after their first day."""
         a = (d * self.w - self._season(context) @ self.usual).astype(np.float32)
         return np.asarray(jax.vmap(self.wide.operator)(jnp.asarray(a))) / self.w
+
+
+def longitudes(f, n):
+    """Fields ``[.., longitude, latitude]`` on ``n`` longitudes, by the waves that both hold."""
+    F = np.fft.rfft(np.asarray(f, np.float64), axis=-2)
+    q = min(n // 2 + 1, F.shape[-2]) - 1
+    G = np.zeros(F.shape[:-2] + (n // 2 + 1,) + F.shape[-1:], complex)
+    G[..., :q, :] = F[..., :q, :]
+    return (np.fft.irfft(G, n=n, axis=-2) * n / f.shape[-2]).astype(np.float32)
+
+
+class Higher:
+    """What a day of the primitive equations at ``waves`` (T63) does otherwise than one at T42, on the waves that the coarse model ``low`` sees (turn 77). Both start from one analysis that holds the
+    waves of the finer, ``level``, ``lat`` and ``z_surface [longitude, latitude]`` as ``Earth`` takes them, and stand on T42's mountains: on its own, which are higher, the finer one would have
+    another surface pressure from the start, and the difference of the two days would be one of the ground."""
+
+    def __init__(self, low, level, lat, z_surface, waves: int = 63, rows: int = 48, minutes: float = 20.0, **kw):
+        self.low, self.p, (self.M, self.L) = low, EarthParams(), low.coords.horizontal.modal_shape
+        self.keep = jnp.asarray((np.asarray(low.coords.horizontal.modal_axes[1]) <= self.L - 2)[None], jnp.float32)
+        name, grids = f"T{waves}", spherical_harmonic.Grid
+        if not hasattr(grids, name):
+            setattr(grids, name, classmethod(lambda cls, **kw: cls.construct(max_wavenumber=waves, gaussian_nodes=rows, **kw)))
+        self.cores = []
+        for grid, dt_minutes in ((name, minutes), ("T42", 30.0)):
+            n = getattr(grids, grid)().longitude_nodes
+            core = Earth(level, lat, longitudes(z_surface, n), grid=grid, by_scale=False, dt_minutes=dt_minutes, **kw)
+            core.filters = [time_integration.horizontal_diffusion_step_filter(core.coords.horizontal, core.dt, tau=0.1 * core.day, order=4)]
+            self.cores.append((core, n))
+        high, mid = (c for c, _ in self.cores)
+        m, l = mid.coords.horizontal.modal_shape
+        high.over(jnp.zeros(high.coords.horizontal.modal_shape).at[:m, :l].set(mid.oro))
+        self._days = [jax.jit(lambda f, c=c: self._day(c, f)) for c, _ in self.cores]
+
+    def _day(self, core, fields):
+        seen = lambda x: self.low.flat(jax.tree.map(lambda v: v[..., : self.M, : self.L] * self.keep, x))  # noqa: E731
+        x = core.from_data(fields)
+        return seen(x), seen(core.step(x, self.p))
+
+    def days(self, fields):
+        """``(start, a day later)`` as numbers of the coarse model (``Earth.flat``), of the finer core and of T42, for an analysis ``{u, v, T, ps}``."""
+        return [tuple(np.asarray(v) for v in go({k: jnp.asarray(longitudes(f, n)) for k, f in fields.items()})) for go, (_, n) in zip(self._days, self.cores)]
