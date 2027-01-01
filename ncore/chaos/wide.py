@@ -380,9 +380,10 @@ class Way:
         return h @ self.season + (self.end.operator((x - h @ self.clim) * w) + self.move.operator((x - began - h @ self.usual) * w)) / w
 
     @classmethod
-    def learn(cls, model, x, began, left, context, learnt, looked, lams=LAMS, log=None):
+    def learn(cls, model, x, began, left, context, learnt, looked, lams=LAMS, log=None, folds: int = 0):
         """``left [n, D]``: what the physics that is there leaves of the steps' errors; ``learnt``: the rows to learn from, ``looked``: those that say how strong the penalty of every
-        zonal wavenumber is."""
+        zonal wavenumber is. With ``folds`` returns also what is foretold of every row less its season ``[n, D]``, of a learnt row by operators that have not seen its part of the
+        years: what a net is to learn of the rest has to be as large there as on a new day."""
         w, say = np.asarray(model.weight, np.float32), log or (lambda *_: None)
         H = np.broadcast_to(np.asarray(harmonics(context), np.float64), (len(x), 1 if context is None else 3))
 
@@ -391,6 +392,8 @@ class Way:
             return c, (v - (H @ c).astype(np.float32)) * w
         (clim, a), (usual, b), (season, y) = less(x), less(x - began), less(left)
         end, move, off, all_, chosen = [], [], 0.0, 0.0, []
+        told, parts = np.zeros_like(y) if folds else None, np.array_split(np.asarray(learnt), folds) if folds else []
+        others = np.setdiff1d(np.arange(len(x)), learnt)
         for p, q in Wide(model.zonal, w).at:
             n = len(p)
             if q is None:
@@ -399,18 +402,31 @@ class Way:
                 A = lambda i: np.concatenate([np.concatenate([v[i][:, k] * f for v in (a, b) for k, f in ks], 1) for ks in (((p, 1), (q, 1)), ((q, 1), (p, -1)))])  # noqa: E731
                 Y = lambda i: np.concatenate([y[i][:, p], y[i][:, q]])  # noqa: E731
             X, seen, was = A(learnt), A(looked), Y(looked)
-            s, V = np.linalg.eigh((X.T @ X).astype(np.float64))
-            B = V.T @ (X.T @ Y(learnt)).astype(np.float64)
+            G, GY = (X.T @ X).astype(np.float64), (X.T @ Y(learnt)).astype(np.float64)
+            s, V = np.linalg.eigh(G)
+            B = V.T @ GY
             tried = [V @ (B / (s + lam * s.mean())[:, None]) for lam in lams]
             lost = [float(((was - seen @ M) ** 2).sum()) for M in tried] + [float((was**2).sum())]
             M = (tried + [np.zeros_like(tried[0])])[int(np.argmin(lost))]
             off, all_ = off + min(lost), all_ + lost[-1]
             chosen.append((*lams, None)[int(np.argmin(lost))])
+            lam = chosen[-1]
+            for i, N in [(others, M)] * bool(folds) + [(part, None) for part in parts]:
+                if lam is None:
+                    continue
+                Ai = A(i)
+                if N is None:
+                    N = np.linalg.solve(G - (Ai.T @ Ai) + lam * s.mean() * np.eye(len(G)), GY - Ai.T @ Y(i))
+                out = Ai @ N.astype(np.float32)
+                told[np.ix_(i, p)] = out[:len(i)]
+                if q is not None:
+                    told[np.ix_(i, q)] = out[len(i):]
             cut = lambda k: jnp.asarray(M[k * n:(k + 1) * n], jnp.float32)  # noqa: E731
             end.append((cut(0), jnp.zeros((n, n)) if q is None else cut(1)))
             move.append((cut(1), jnp.zeros((n, n))) if q is None else (cut(2), cut(3)))
         say("of what was left the way of the step foretells, looked at", round(1.0 - off / all_, 4), "; the penalties", chosen)
-        return cls(model.zonal, w, season, clim, usual, end, move)
+        way = cls(model.zonal, w, season, clim, usual, end, move)
+        return (way, told / w) if folds else way
 
     # ---- keeping
     def arrays(self) -> dict:

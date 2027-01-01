@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 from ncore.chaos.finer import FirstDay, goes_on
-from ncore.chaos.residual import Residual
+from ncore.chaos.residual import Residual, harmonics
 from ncore.chaos.wide import Far, Versions, Way, Wide, net_apply, net_init, net_told_more, net_widen
 
 LON, LAT = 16, 8
@@ -201,6 +201,10 @@ def test_the_way_of_a_day_foretells_what_its_end_does_not(tmp_path):
     res.fit(x[:last], r[:last], c[:last], jax.random.key(0), None, patterns=8, state_patterns=10, flow_patterns=2, flow_state=2, steps=0)
     res.way = Way.learn(Belt(), x, began, left, c, np.arange(cut), np.arange(cut, last), lams=(0.001, 0.1))
     told = np.stack([np.asarray(res.way(x[i], began[i], c[i])) for i in range(last, last + 60)])
+    way, of = Way.learn(Belt(), x, began, left, c, np.arange(cut), np.arange(cut, last), lams=(0.001, 0.1), folds=4)
+    np.testing.assert_allclose(of[last:last + 60], told - np.asarray(jax.vmap(harmonics)(c[last:last + 60]) @ way.season), atol=1e-3)
+    seen = np.stack([np.asarray(way(x[i], began[i], c[i]) - harmonics(c[i]) @ way.season) for i in range(50)])
+    assert 1e-5 < np.abs(of[:50] - seen).max() < 0.1  # of a learnt day by operators that have not seen it
     w = Belt.weight
     assert ((left[last:last + 60] - told) * w).std() < 0.1 * (left[last:last + 60] * w).std()
     res.save(tmp_path / "errors.npz")
