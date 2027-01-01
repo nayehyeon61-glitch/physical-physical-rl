@@ -87,7 +87,7 @@ def one_day(eq, gen, p, att, states, rows, on, forms, key, groups, draws: int = 
         if V:
             y = m.flat(come)
             out += [m.given.own.version(v, y, now.context) for v in range(V)]
-        out += [m.flat(gen.make_good(come, now.context, None, kk)) - plain for kk in jax.random.split(jax.random.fold_in(k, 1), of)]
+        out += [m.flat(gen.make_good(come, now.context, None, kk, began=x)) - plain for kk in jax.random.split(jax.random.fold_in(k, 1), of)]
         a = (jnp.stack(out) * w)[:, order]
         return jnp.stack([a[:, u:v] @ a[:, u:v].T for u, v in zip(edges[:-2], edges[1:-1])])
 

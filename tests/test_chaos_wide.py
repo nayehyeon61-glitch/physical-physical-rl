@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 from ncore.chaos.finer import FirstDay, goes_on
-from ncore.chaos.residual import Residual, harmonics
+from ncore.chaos.residual import Corrected, Residual, harmonics
 from ncore.chaos.wide import Far, Versions, Way, Wide, net_apply, net_init, net_told_more, net_widen
 
 LON, LAT = 16, 8
@@ -212,6 +212,9 @@ def test_the_way_of_a_day_foretells_what_its_end_does_not(tmp_path):
     one = lambda q, **kw: np.asarray(q.increment(jnp.asarray(x[last]), jnp.asarray(c[last]), model=Belt(), **kw))  # noqa: E731
     np.testing.assert_allclose(one(res, began=jnp.asarray(began[last])) - one(res), told[0], atol=1e-4)
     np.testing.assert_allclose(one(again, began=jnp.asarray(began[last])), one(res, began=jnp.asarray(began[last])), atol=1e-4)
+    judge = type("Judge", (Corrected, Belt), dict(residual=res, flat=lambda _, v: v, unflat=lambda _, v: v, turns=lambda _, v: jnp.ones(8)))()  # the flow matching model ends its day with the same parts
+    ends = [np.asarray(judge.make_good(jnp.asarray(x[last]), jnp.asarray(c[last]), **kw)) for kw in ({}, dict(began=jnp.asarray(began[last])))]
+    np.testing.assert_allclose(ends[1] - ends[0], told[0], atol=1e-4)
     start = np.where(np.arange(len(x))[:, None] == last + 1, np.nan, began)  # a day whose beginning is not known
     plain, more = (res.parts(x[last:last + 2], r[last:last + 2], c[last:last + 2], Belt(), *v)[1] for v in ((), (start[last:last + 2],)))
     np.testing.assert_allclose(more - plain, [told[0], np.zeros(36)], atol=1e-4)

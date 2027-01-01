@@ -75,9 +75,10 @@ class Corrected:
     residual = None  # a ``Residual``
     chance = None  # the Gaussian that the draw starts from, if it is not to be a new one (``Residual.go_on``)
 
-    def make_good(self, y, context=None, a=None, key=None, actor=None):
+    def make_good(self, y, context=None, a=None, key=None, actor=None, began=None):
         """The model's step ``y`` with what the model misses in a step added, with the strengths of ``law``: the
         season's part, the part that the forecast foretells and, with a ``key``, a draw from the density of the rest.
+        ``began``: the state at which the step began, of which ``Way`` is told.
         ``a``: the strengths of all the model's terms; ``actor``: the weights of the column's mean net, if they are not to
         be the ones learnt from the pairs.
 
@@ -87,7 +88,8 @@ class Corrected:
         distribution of the next state given this one, as far as the three parts hold it."""
         s = jnp.zeros(len(LAW)) if a is None else (jnp.asarray(a) * self.term_scale)[jnp.asarray([self.term_names.index(n) for n, _ in LAW])]
         season, noise, mean = law(s, self.turns(y), self.residual.relative)
-        dx = self.residual.increment(self.flat(y), context, season, mean, None if key is None else noise, key, self, actor=actor, gauss=self.chance)
+        dx = self.residual.increment(self.flat(y), context, season, mean, None if key is None else noise, key, self, actor=actor, gauss=self.chance,
+                                     began=None if began is None else self.flat(began))
         return jax.tree.map(jnp.add, y, self.unflat(dx))
 
 

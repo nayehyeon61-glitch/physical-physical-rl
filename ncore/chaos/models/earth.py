@@ -424,14 +424,14 @@ class Earth(Corrected, Sphere):
         """One step of the model; with a ``key`` the noise terms act first (``kick``). With a ``residual`` the errors
         learnt from the data are made good at its end (``residual.Corrected``)."""
         y = super().step(x if key is None or a is None else self.kick(key, x, a), p, a)
-        return y if self.residual is None else self.make_good(y, p.context, a, None if key is None else jax.random.fold_in(key, 1), p.actor)
+        return y if self.residual is None else self.make_good(y, p.context, a, None if key is None else jax.random.fold_in(key, 1), p.actor, x)
 
     def step_with(self, x, h, p, a=None, key=None):
         """:meth:`step` of a core that follows the waves beyond the grid, from a state that holds the waves ``h`` there: the state a step later, and its own waves beyond the grid."""
         full = self.march(jax.tree.map(jnp.add, self.lift(x if key is None or a is None else self.kick(key, x, a)), h), p, a, self.substeps)
         y = self.resolved(full)
         h = self.put_right(full, jax.tree.map(jnp.subtract, full, self.lift(y)), p, self.residual)
-        return y if self.residual is None else self.make_good(y, p.context, a, None if key is None else jax.random.fold_in(key, 1), p.actor), h
+        return y if self.residual is None else self.make_good(y, p.context, a, None if key is None else jax.random.fold_in(key, 1), p.actor, x), h
 
     def put_right(self, full, h, p, errors=None):
         """The waves ``h`` that the grid cannot hold at the end of a step, whose whole state is ``full``, with what the learnt ``errors`` (``Residual.far``) foretell of theirs added."""
