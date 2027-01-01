@@ -515,15 +515,15 @@ class Residual:
         mean = z @ np.asarray(self.mean)
         over = lambda f, n: np.asarray(jax.jit(lambda v, c: jax.lax.map(lambda q: f(q[0], None if context is None else q[1]), (v, c), batch_size=n))(  # noqa: E731
             jnp.asarray(x, jnp.float32), jnp.zeros((x.shape[0], 0)) if context is None else jnp.asarray(context)))
+        none = np.zeros((x.shape[0], 0))
+        told = lambda f: np.asarray(jax.jit(lambda *v: jax.lax.map(lambda q: f(q[0], None if context is None else q[1], None if began is None else q[2]), v, batch_size=16))(  # noqa: E731
+            *(jnp.asarray(none if v is None else v, jnp.float32) for v in (x, context, began))))
         if self.local is not None:
             mean = mean + over(lambda v, c: model.from_grid(self.local.mean(self.seen(model, model.unflat(v), c))) * self.trust[self.wavenumber], 64)
         if self.wide is not None:
-            mean = mean + over(lambda v, c: self.wide(v, c, model), 16)
+            mean = mean + told(lambda v, c, b: self.wide(v, c, model, b))
         if self.way is not None and began is not None:
-            D = x.shape[1]
-            both, c = jnp.asarray(np.concatenate([x, began], 1), jnp.float32), jnp.zeros((x.shape[0], 0)) if context is None else jnp.asarray(context)
-            way = jax.jit(lambda v, c: jax.lax.map(lambda q: self.way(q[0][:D], q[0][D:], None if context is None else q[1]), (v, c), batch_size=16))(both, c)
-            mean = mean + np.nan_to_num(np.asarray(way))
+            mean = mean + np.nan_to_num(told(lambda v, c, b: self.way(v, b, c)))
         return season, mean, (r - season - mean) @ np.asarray(self.read), z
 
     def by_chance(self, x, r, context, model=None):
@@ -579,7 +579,7 @@ class Residual:
             column = self.seen(model, model.unflat(x), context)
             mean = mean + model.from_grid(self.local.mean(column, actor)) * self.trust[self.wavenumber]
         if self.wide is not None:
-            mean = mean + self.wide(x, context, model)
+            mean = mean + self.wide(x, context, model, began)
         if self.way is not None and began is not None:
             mean = mean + self.way(x, began, context)
         if not dies and self.spared is not None:

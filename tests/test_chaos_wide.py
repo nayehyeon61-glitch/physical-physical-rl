@@ -6,7 +6,7 @@ import pytest
 
 from ncore.chaos.finer import FirstDay, goes_on
 from ncore.chaos.residual import Residual
-from ncore.chaos.wide import Far, Versions, Way, Wide, net_apply, net_widen
+from ncore.chaos.wide import Far, Versions, Way, Wide, net_apply, net_init, net_told_more, net_widen
 
 LON, LAT = 16, 8
 
@@ -211,3 +211,25 @@ def test_the_way_of_a_day_foretells_what_its_end_does_not(tmp_path):
     start = np.where(np.arange(len(x))[:, None] == last + 1, np.nan, began)  # a day whose beginning is not known
     plain, more = (res.parts(x[last:last + 2], r[last:last + 2], c[last:last + 2], Belt(), *v)[1] for v in ((), (start[last:last + 2],)))
     np.testing.assert_allclose(more - plain, [told[0], np.zeros(36)], atol=1e-4)
+
+
+def test_the_net_is_told_the_way_of_a_day_too():
+    """What bends with the way of the day is learnt by a net that is told of it; the new maps change nothing before it learns, and a day whose beginning is not known is told as 0."""
+    x, _, c = world()
+    began = x - world(seed=1)[0]
+    f = lambda v: np.tensordot(v, Belt.basis, 1)  # noqa: E731
+    left = ((f(x) * f(x - began)).reshape(len(x), -1) @ Belt.basis.reshape(36, -1).T).astype(np.float32)
+    left -= left.mean(0)
+    began[::10] = np.nan
+    learnt, looked = np.arange(1000), np.arange(1000, 1200)
+    wide = Wide(Belt.zonal, Belt.weight)
+    wide.clim = jnp.zeros((3, 36))
+    small = jax.tree.map(lambda v: v + 0.1, net_init(jax.random.key(3), 7, 1, (LON, LAT), 8, 2))
+    more = net_told_more(small, 1)
+    z = jax.random.normal(jax.random.key(0), (2, small["first"][0].shape[2] - small["places"].shape[0] + 1, LON, LAT))
+    np.testing.assert_allclose(net_apply(more, z), net_apply(small, z[:, :-1]), rtol=1e-5)
+    off = []
+    for b in (None, began):
+        wide._fit_net(Belt(), x, left, c, learnt, looked, jax.random.key(1), None, lambda *_: None, width=16, blocks=2, steps=300, lr=5e-3, began=b)
+        off.append(float((((left - wide._net_of(Belt(), x, c, b))[looked] * Belt.weight) ** 2).sum() / ((left[looked] * Belt.weight) ** 2).sum()))
+    assert off[1] < 0.6 * off[0] and np.isfinite(off[1])

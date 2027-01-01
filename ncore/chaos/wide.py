@@ -70,10 +70,18 @@ def net_widen(net, key, blocks: int = 0):
     return dict(places=net["places"], first=tuple(twice(v) for v in net["first"]), blocks=old + new, last=(into(net["last"][0]), net["last"][1]))
 
 
+def net_told_more(net, more: int):
+    """The same function with ``more`` maps told to it beside the others (behind them, before its own ``places``), which it does not look at yet."""
+    k, b = net["first"]
+    own = net["places"].shape[0]
+    return dict(net, first=(jnp.concatenate([k[:, :, :-own], jnp.zeros(k.shape[:2] + (more, k.shape[3])), k[:, :, -own:]], 2), b))
+
+
 class Wide:
     """``wide(x, context, model)``: what the forecast ``x [D]`` foretells of the error beyond its season, ``[D]``."""
 
-    ARRAYS = ("clim", "clim_maps", "mu", "sd", "size", "trust_operator", "trust_net")
+    ARRAYS = ("clim", "clim_maps", "mu", "sd", "size", "trust_operator", "trust_net", "way_maps", "way_sd")
+    way_maps = way_sd = None  # the season [3, C, lon, lat] and the size [C] of the way of a step, if the net is told of it (``told``)
 
     def __init__(self, zonal, weight):
         """``zonal, weight [D]``: of the model's numbers (see the top of this file)."""
@@ -82,10 +90,10 @@ class Wide:
         self.matrix, self.net = None, None
 
     # ---- use
-    def __call__(self, x, context=None, model=None):
+    def __call__(self, x, context=None, model=None, began=None):
         w = jnp.asarray(self.weight, jnp.float32)
         out = self.operator((x - harmonics(context) @ self.clim) * w) * self.trust_operator / w
-        return out if self.net is None else out + self.back(net_apply(self.net, self.told(x, context, model)[None])[0], model) * self.trust_net
+        return out if self.net is None else out + self.back(net_apply(self.net, self.told(x, context, model, began)[None])[0], model) * self.trust_net
 
     def operator(self, a):
         """The operator on an anomaly ``a [D]``, both in units of energy."""
@@ -97,12 +105,16 @@ class Wide:
                 out = out.at[p].set(a[p] @ re + a[q] @ im).at[q].set(a[q] @ re - a[p] @ im)
         return out
 
-    def told(self, x, context=None, model=None):
-        """What the net is told ``[C, lon, lat]``: the maps of the forecast, how far they are from their season, the ground and the season."""
+    def told(self, x, context=None, model=None, began=None):
+        """What the net is told ``[C, lon, lat]``: the maps of the forecast, how far they are from their season, the ground and the season; with ``way_maps`` also how far the step has moved
+        the state from where it ``began`` (``Way``), less its season, and 0 where that is not known (None, NaN)."""
         f, h, ground = model.on_map(x), harmonics(context), jnp.asarray(model.ground)
         season = jnp.broadcast_to((h[1:] if h.shape[0] > 1 else jnp.zeros(2))[:, None, None], (2,) + ground.shape[1:])
         sd = self.sd[:, None, None]
-        return jnp.concatenate([(f - self.mu[:, None, None]) / sd, (f - jnp.tensordot(h, self.clim_maps, 1)) / sd, ground, season, season * ground[0]])
+        maps = [(f - self.mu[:, None, None]) / sd, (f - jnp.tensordot(h, self.clim_maps, 1)) / sd, ground, season, season * ground[0]]
+        if self.way_maps is not None:
+            maps.append(jnp.zeros_like(f) if began is None else jnp.nan_to_num((model.on_map(x - began) - jnp.tensordot(h, self.way_maps, 1)) / self.way_sd[:, None, None]))
+        return jnp.concatenate(maps)
 
     def back(self, out, model):
         """The vector ``[D]`` of the net's maps."""
@@ -195,8 +207,9 @@ class Wide:
         return np.clip(t, 0.0, 1.5)[self.group].T
 
     def _fit_net(self, m, x, y, context, learnt, looked, key, begin, say, width: int = 48, blocks: int = 4, steps: int = 3000, batch: int = 16, lr: float = 1.5e-3, least: float = 5e-5,
-                 warm: int = 200, weight_decay: float = 0.02, keep: float = 0.995, check: int = 250, minutes: float = 1e9):
-        """Learns the net from the errors ``y`` less their season; what counts is their energy. Returns the step that was best on the rows looked at."""
+                 warm: int = 200, weight_decay: float = 0.02, keep: float = 0.995, check: int = 250, minutes: float = 1e9, began=None):
+        """Learns the net from the errors ``y`` less their season; what counts is their energy. ``began [n, D]``: where the steps began, NaN where that is not known, if the net is to be
+        told (``told``). Returns the step that was best on the rows looked at."""
         f32 = lambda v: jnp.asarray(v, jnp.float32)  # noqa: E731
         shape, C, season = np.asarray(m.ground).shape[1:], len(m.channel_weight), np.zeros((len(x), 0)) if context is None else np.asarray(context)
         maps = jax.jit(lambda v: jax.lax.map(m.on_map, v, batch_size=32))
@@ -205,6 +218,13 @@ class Wide:
         g = np.asarray(maps(f32(x[some])))
         self.mu, self.sd, self.clim_maps = f32(g.mean((0, 2, 3))), f32(g.std((0, 2, 3)) + 1e-9), maps(self.clim)
         self.size = f32(np.asarray(fields(f32(y[some]))).std((0, 2)))
+        if began is not None:
+            known = learnt[np.isfinite(began[learnt, 0])]
+            H = np.broadcast_to(np.asarray(harmonics(context)), (len(x), 1 if context is None else 3))[known]
+            usual = np.linalg.lstsq(H.T @ H, sum(H[i].T @ (x[known[i]] - began[known[i]]) for i in np.array_split(np.arange(len(known)), max(1, len(known) // 1024))), rcond=None)[0]
+            part = known[:: max(1, len(known) // 300)]
+            self.way_maps = maps(f32(usual))
+            self.way_sd = f32(np.asarray(maps(f32(x[part] - began[part]))).std((0, 2, 3)) + 1e-9)
         value = np.asarray(m.channel_weight) * np.asarray(self.size) ** 2
         value, area = f32(value / value.sum()), f32(np.asarray(m.area) / np.asarray(m.area).mean())
         self.net = net_init(key, self.told(f32(x[0]), None if context is None else f32(context[0]), m).shape[0], C, shape, width, blocks) if begin is None else begin
@@ -213,29 +233,29 @@ class Wide:
             t = jax.vmap(lambda v: m.to_grid(v) * m.mirror_v)(ys) / self.size[:, None]
             return (((made - t) ** 2).mean(0) * area * value[:, None]).sum(0).mean()
 
-        def loss(net, xs, ys, cs):
-            z = jax.vmap(lambda v, c: self.told(v, None if context is None else c, m))(xs, cs)
+        def loss(net, xs, ys, cs, bs):
+            z = jax.vmap(lambda v, c, b: self.told(v, None if context is None else c, m, b if b.size else None))(xs, cs, bs)
             return off(net_apply(net, z).reshape(len(xs), C, -1), ys)
 
         rate = optax.warmup_cosine_decay_schedule(0.0, lr, min(warm, steps // 4), max(steps, 1), least)
         tx = optax.chain(optax.clip_by_global_norm(1.0), optax.adamw(rate, weight_decay=weight_decay))
 
         @jax.jit
-        def step(net, opt, mean, xs, ys, cs):
-            v, grad = jax.value_and_grad(loss)(net, xs, ys, cs)
+        def step(net, opt, mean, xs, ys, cs, bs):
+            v, grad = jax.value_and_grad(loss)(net, xs, ys, cs, bs)
             change, opt = tx.update(grad, opt, net)
             net = optax.apply_updates(net, change)
             return net, opt, jax.tree.map(lambda a, b: keep * a + (1.0 - keep) * b, mean, net), v
 
-        judge = jax.jit(loss)
+        judge, start = jax.jit(loss), np.zeros((len(x), 0), np.float32) if began is None else began
         look = np.array_split(looked[:: max(1, len(looked) // 256)], max(1, len(looked[:: max(1, len(looked) // 256)]) // 32))
-        seen = lambda net: float(np.mean([judge(net, f32(x[r]), f32(y[r]), f32(season[r])) for r in look]))  # noqa: E731
+        seen = lambda net: float(np.mean([judge(net, f32(x[r]), f32(y[r]), f32(season[r]), f32(start[r])) for r in look]))  # noqa: E731
         alone = float(np.mean([jax.jit(off)(0.0, f32(y[r])) for r in look]))  # not 1 where the errors are larger at the poles, whose cells are small
         net, opt, mean, rng, t0, run = self.net, tx.init(self.net), self.net, np.random.default_rng(0), time.time(), []
         best = (seen(net), net, 0)
         for i in range(1, steps + 1):
             r = rng.choice(learnt, min(batch, len(learnt)), replace=False)
-            net, opt, mean, v = step(net, opt, mean, f32(x[r]), f32(y[r]), f32(season[r]))
+            net, opt, mean, v = step(net, opt, mean, f32(x[r]), f32(y[r]), f32(season[r]), f32(start[r]))
             run.append(float(v))
             if i % check == 0 or i == steps:
                 now = seen(mean)
@@ -247,15 +267,16 @@ class Wide:
         self.net = best[1]
         return best[2]
 
-    def _net_of(self, m, x, context):
-        one = lambda q: self.back(net_apply(self.net, self.told(q[0], None if context is None else q[1], m)[None])[0], m)  # noqa: E731
-        run, season = jax.jit(lambda v, c: jax.lax.map(one, (v, c), batch_size=16)), np.zeros((len(x), 0)) if context is None else np.asarray(context)
-        return np.concatenate([np.asarray(run(jnp.asarray(x[r], jnp.float32), jnp.asarray(season[r], jnp.float32))) for r in np.array_split(np.arange(len(x)), max(1, len(x) // 1024))])
+    def _net_of(self, m, x, context, began=None):
+        one = lambda q: self.back(net_apply(self.net, self.told(q[0], None if context is None else q[1], m, q[2] if q[2].size else None)[None])[0], m)  # noqa: E731
+        run, season = jax.jit(lambda *v: jax.lax.map(one, v, batch_size=16)), np.zeros((len(x), 0)) if context is None else np.asarray(context)
+        start = np.zeros((len(x), 0)) if began is None else began
+        return np.concatenate([np.asarray(run(*(jnp.asarray(v[r], jnp.float32) for v in (x, season, start)))) for r in np.array_split(np.arange(len(x)), max(1, len(x) // 1024))])
 
     # ---- keeping
     def arrays(self) -> dict:
         """For ``Residual.save``."""
-        d = dict(wide_zonal=self.zonal, **{f"wide_{k}": np.asarray(getattr(self, k), np.float32) for k in self.ARRAYS if hasattr(self, k)},
+        d = dict(wide_zonal=self.zonal, **{f"wide_{k}": np.asarray(getattr(self, k), np.float32) for k in self.ARRAYS if getattr(self, k, None) is not None},
                  **{f"wide_operator_{name}": np.concatenate([np.asarray(v[i]).ravel() for v in self.matrix]) for i, name in enumerate(("re", "im"))})
         if self.net is not None:
             d.update({f"wide_net_{i}": np.asarray(v) for i, v in enumerate(jax.tree.leaves(self.net))}, wide_blocks=len(self.net["blocks"]))
