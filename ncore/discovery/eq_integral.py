@@ -1,13 +1,15 @@
-"""The LLM's equation inside the core, integrated by an integral structure that knows the equation (design.md §62).
+"""A proposed equation inside the core, integrated by an integral structure that knows the equation (design.md §62).
 
-Order of the structure (감자, 12-20): the LLM forms new physics as an equation G(x; c) = Σ_k c_k(σ) g_k(x); the
-equation is discretised on the two icosahedral manifolds (every g_k lives on A's cells and is evaluated at every stage of
+Order of the structure (감자, 12-20; since 12-29 the generator of the equation is Edit Flow, ``ncore.chaos.editflow``
+with ``ncore.chaos.structure``, and no language model): a generator forms new physics as an equation
+G(x; c) = Σ_k c_k(σ) g_k(x); the equation is discretised on the two icosahedral manifolds (every g_k lives on A's cells and is evaluated at every stage of
 the core's sub-steps, like κTω/p); the integral PINN then learns the integral structure of the core THAT CONTAINS G.
 Three things follow, and this module holds them:
 
   coefficients   c_k(σ) are parameters of the differentiable core: they are fitted by the one-day integral residual
                  through the core (the inner, continuous level of a bilevel search whose outer, discrete level is the
-                 LLM: Ma et al. ICML 2024, arXiv:2405.09783), not by a least-squares fit to a tendency outside it.
+                 generator of the equation's structure: the bilevel form of Ma et al. ICML 2024, arXiv:2405.09783),
+                 not by a least-squares fit to a tendency outside it.
   transfer       each term passes its own one-day integral operator before it enters the tendency,
                  t_k ← t_k + Re Σ_nm (h⁽ᵏ⁾_nm − 1) ⟨t_k, Y_nm⟩ Y_nm, the SO(2) × Z₂ transfer of §58 that the Π forcing
                  has: the phase moves the term so that what the flow carries over the day lands where the term meant
@@ -16,7 +18,7 @@ Three things follow, and this module holds them:
                  fields, which operators, differential order, polynomial degree): the integral structure is a function
                  of the equation's structure (the equation as a condition of the operator: PDEformer's computational
                  graph, arXiv:2402.12652; Unisolver's embedded equation symbols, arXiv:2405.17527). ``embed`` replaces
-                 the hand-made descriptor by any vector per term (an LLM's embedding of the term's text).
+                 the hand-made descriptor by any vector per term (a learned embedding of the term).
                  ``cond="comp"``: the transfer is COMPOSED as the term is, log h⁽ᵏ⁾ = U_0 + Σ_j e_kj U_j, one
                  spectral response U_j(n, m) per operator and field of the grammar (the transfer of ∂λ, of Δ, of ω/p,
                  of q …), so a term's integral structure is the product of its building blocks' and a term never seen
@@ -33,7 +35,7 @@ modes of Brenowitz et al. 2020), and two of twenty forecasts blew up on their th
 transfer acts on the FACTOR, S[c_k f_k]·ω/p (``om_mode = "factor"``): the integral structure reshapes the field of the
 stability change and the term stays a stability change.
 
-A term that the LLM writes is not safe to integrate just because it has the right units (§62.7). Three guards are part
+A term that a generator writes is not safe to integrate just because it has the right units (§62.7). Three guards are part
 of the structure, none of them a penalty: the coefficient of a term has ONE scale for the whole column (a per-layer
 scale turns "order one" into a 4.6-fold vertical advection where the term happens to be small); the terms of the form
 f(x)·ω/p together are a change δΓ of the static stability Γ = κT − ∂T/∂ln p of the temperature equation and are

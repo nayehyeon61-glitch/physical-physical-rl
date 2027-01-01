@@ -1,0 +1,313 @@
+{
+ "args": {
+  "where": "globe",
+  "truth": null,
+  "data": "/tmp/scratch/era5",
+  "errors": "/tmp/scratch/runs/earth_errors_cal/errors.npz",
+  "terms": [
+   "z:hyper.one=0.0347",
+   "z:kick.strain=3.72",
+   "T:hyper.one=0.0837",
+   "T:renew.0=0.544"
+  ],
+  "every": 1,
+  "first": 0.4,
+  "count": 731,
+  "draws": 4,
+  "batch": 8,
+  "share": 0.8,
+  "out": "/tmp/scratch/runs/epsilon_globe"
+ },
+ "steps": 731,
+ "time_step": 1.0,
+ "bands": [
+  [
+   1,
+   4
+  ],
+  [
+   5,
+   10
+  ],
+  [
+   11,
+   18
+  ],
+  [
+   23,
+   26
+  ],
+  [
+   27,
+   32
+  ],
+  [
+   33,
+   40
+  ]
+ ],
+ "epsilon_over_constant": {
+  "median": [
+   0.718,
+   0.81,
+   0.884,
+   1.425,
+   0.946,
+   1.003
+  ],
+  "10%": [
+   0.625,
+   0.727,
+   0.785,
+   1.183,
+   0.848,
+   0.911
+  ],
+  "90%": [
+   0.822,
+   0.884,
+   0.966,
+   1.829,
+   1.046,
+   1.086
+  ]
+ },
+ "if_constant": {
+  "median": [
+   0.995,
+   0.996,
+   0.991,
+   1.006,
+   1.007,
+   0.995
+  ],
+  "10%": [
+   0.864,
+   0.893,
+   0.892,
+   0.856,
+   0.92,
+   0.921
+  ],
+  "90%": [
+   1.169,
+   1.114,
+   1.119,
+   1.208,
+   1.104,
+   1.089
+  ]
+ },
+ "sd_of_log": [
+  0.108,
+  0.083,
+  0.087,
+  0.174,
+  0.08,
+  0.072
+ ],
+ "sd_of_log_if_constant": [
+  0.145,
+  0.108,
+  0.108,
+  0.131,
+  0.074,
+  0.076
+ ],
+ "sd_of_the_change": [
+  0.0,
+  0.0,
+  0.0,
+  0.113,
+  0.031,
+  0.0
+ ],
+ "autocorrelation": {
+  "1.0": [
+   null,
+   null,
+   null,
+   1.661,
+   3.541,
+   null
+  ],
+  "2.0": [
+   null,
+   null,
+   null,
+   1.399,
+   2.465,
+   null
+  ],
+  "4.0": [
+   null,
+   null,
+   null,
+   0.992,
+   1.996,
+   null
+  ],
+  "8.0": [
+   null,
+   null,
+   null,
+   0.609,
+   1.071,
+   null
+  ],
+  "16.0": [
+   null,
+   null,
+   null,
+   0.595,
+   1.183,
+   null
+  ],
+  "32.0": [
+   null,
+   null,
+   null,
+   0.385,
+   0.459,
+   null
+  ]
+ },
+ "foretold_by_the_flow": [
+  -0.001,
+  -0.092,
+  -0.038,
+  -0.623,
+  -0.522,
+  0.072
+ ],
+ "leading_features": [
+  [
+   "scale9",
+   "energy7",
+   "geometry2",
+   "wave8"
+  ],
+  [
+   "scale9",
+   "scale0",
+   "scale2",
+   "energy3"
+  ],
+  [
+   "energy3",
+   "scale9",
+   "scale0",
+   "geometry0"
+  ],
+  [
+   "scale0",
+   "scale9",
+   "scale2",
+   "wave8"
+  ],
+  [
+   "energy2",
+   "scale3",
+   "wave8",
+   "energy8"
+  ],
+  [
+   "entropy1",
+   "wave3",
+   "energy6",
+   "energy2"
+  ]
+ ],
+ "season": {
+  "share_of_the_variance": [
+   0.053,
+   0.021,
+   0.066,
+   0.226,
+   0.152,
+   0.105
+  ],
+  "share_of_the_change": [
+   null,
+   null,
+   null,
+   0.531,
+   1.002,
+   null
+  ],
+  "largest_over_smallest": [
+   1.076,
+   1.04,
+   1.079,
+   1.295,
+   1.116,
+   1.073
+  ],
+  "day_of_the_largest": [
+   214.0,
+   116.0,
+   102.0,
+   270.0,
+   289.0,
+   121.0
+  ]
+ },
+ "autocorrelation_without_the_season": {
+  "1.0": [
+   null,
+   null,
+   null,
+   2.413,
+   null,
+   null
+  ],
+  "2.0": [
+   null,
+   null,
+   null,
+   1.849,
+   null,
+   null
+  ],
+  "4.0": [
+   null,
+   null,
+   null,
+   0.969,
+   null,
+   null
+  ],
+  "8.0": [
+   null,
+   null,
+   null,
+   0.146,
+   null,
+   null
+  ],
+  "16.0": [
+   null,
+   null,
+   null,
+   0.157,
+   null,
+   null
+  ],
+  "32.0": [
+   null,
+   null,
+   null,
+   -0.135,
+   null,
+   null
+  ]
+ },
+ "sd_of_the_change_that_lasts_a_step": [
+  0.063,
+  0.039,
+  0.053,
+  0.146,
+  0.059,
+  0.046
+ ]
+}

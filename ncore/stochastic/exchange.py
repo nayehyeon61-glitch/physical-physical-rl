@@ -264,7 +264,7 @@ class ItoEnergyExchange(nn.Module):
         ok = (tot > 0) & (norm > 0)
         return torch.where(ok, pos * tot / torch.where(ok, norm, torch.ones_like(norm)), torch.zeros_like(e))
 
-    # The LLM equation's loss (design.md §62.18): a callable that returns the equation's temperature tendency of the
+    # The proposed equation's loss (design.md §62.18): a callable that returns the equation's temperature tendency of the
     # last sub-step (K/s, [B, L, V]) or None, and the fraction of the available energy it removes that is booked.
     eq_source = None
     c_eq: float = 0.0

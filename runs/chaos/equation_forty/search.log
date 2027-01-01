@@ -1,0 +1,39 @@
+    39s ERA5: 3651 days, 2920 of them to learn from
+    41s errors of one step read by every term
+    42s the density of 24 starts, 8 members, 6 days
+    43s the box's equation on the globe: {"the box's equation as it is": {'z:hyper.one': 0.0151, 'z:renew.8': 0.8, 'T:hyper.one': 0.0151, 'T:renew.8': 0.8}}
+    44s asked for by the errors of one step: 
+        ['z:hyper.one'] likelihood 0.004 
+        ['z:grad2', 'z:hyper.one'] likelihood 0.007
+  1160s   free runs: on the attractor 0.890, not lost 1.00; score 4.935 -> 4.935  []
+  1160s   free runs: on the attractor 0.966, not lost 1.00; score 5.962 -> 6.412  ['z:birth.2']
+  1160s   free runs: on the attractor 0.966, not lost 1.00; score 5.948 -> 6.402  ['z:birth.4']
+  1160s   free runs: on the attractor 0.949, not lost 1.00; score 5.929 -> 6.281  ['z:birth.0']
+  1160s   free runs: on the attractor 0.898, not lost 1.00; score 5.845 -> 5.891  ['z:renew.0']
+  1680s   free runs: on the attractor 0.988, not lost 1.00; score 5.936 -> 6.522  ['z:renew.8', 'z:birth.2']
+  1688s round 1: best {z:renew.8, z:birth.2} score 6.52 (return 6.00); 22 structures scored; children better than their parent: flow nan, random edits 0.00
+  2183s round 2: best {z:renew.8, z:birth.2} score 6.52 (return 6.00); 30 structures scored; children better than their parent: flow 0.40, random edits 0.00
+  2821s round 3: best {z:renew.8, z:birth.2} score 6.52 (return 6.00); 38 structures scored; children better than their parent: flow 0.80, random edits 0.00
+  3463s round 4: best {z:renew.8, z:birth.2} score 6.52 (return 6.00); 46 structures scored; children better than their parent: flow 0.71, random edits 0.00
+  3463s best structures: 
+        6.522 (return 5.996)  ['z:renew.8', 'z:birth.2'] 
+        6.412 (return 5.992)  ['z:birth.2'] 
+        6.402 (return 5.978)  ['z:birth.4'] 
+        6.281 (return 5.959)  ['z:birth.0'] 
+        5.935 (return 5.995)  ['T:adv[ff]', 'z:birth.2'] 
+        5.920 (return 6.010)  ['z:renew.0', 'z:renew.8', 'z:birth.2'] 
+        5.920 (return 5.980)  ['z:birth.0', 'z:birth.4'] 
+        5.919 (return 5.979)  ['z:birth.2', 'z:birth.4']
+  3850s   tune 0: at the mean 5.862 best 5.864 factors [0.82 1.01]
+  4163s   tune 1: at the mean 5.928 best 5.963 factors [1.15 1.05]
+  4414s   tune 2: at the mean 5.854 best 5.868 factors [1.24 1.08]
+  4895s   as fitted ['z:renew.8', 'z:birth.2']: forecast 5.811, free runs 0.995, not lost 1.00
+  4895s   tuned ['z:renew.8', 'z:birth.2']: forecast 5.827, free runs 0.994, not lost 1.00
+  4895s the equation: {'z:renew.8': 0.8568, 'z:birth.2': 0.58}
+  4895s dx/dt = P(x) − r ζ* + √(2r) |ζₖ| ξ,  r = 0.857² Rₖ (k/k_c)^8 + 0.58 √(2R̄ₖ (k/k_c)^2) (Eₖ/Ēₖ)^((β−1)/2) ζ̃*
+  5105s nothing                          return 7.967  gain +0.000 +- 0.000  score [0.466, 0.522, 0.645]  spread/error [[0.58, 0.44, 0.15], [0.19, 0.16, 0.15], [0.15, 0.18, 0.19]]  weakest [('short-term attractor', 0.1129), ('cascade through the scales', 0.0256)]
+  5105s                                  structures die and are born at the rate [[0.076, 0.152, 0.367], [-0.069, 0.054, 0.126], [0.011, 0.079, 0.077], [0.04, 0.104, 0.104]] per step between the leads [1, 2, 4, 7, 10]
+  5105s found                            return 8.549  gain +0.582 +- 0.050  score [0.326, 0.381, 0.451]  spread/error [[0.74, 1.19, 0.89], [0.93, 0.97, 0.94], [1.04, 0.94, 0.97]]  weakest [('short-term attractor', 0.0889), ('entropy', 0.0062)]
+  5105s                                  structures die and are born at the rate [[0.582, 0.643, 0.635], [0.444, 0.487, 0.531], [0.314, 0.452, 0.381], [0.489, 0.473, 0.245]] per step between the leads [1, 2, 4, 7, 10]
+  5105s found                            score beside the given equations alone, per cent by scale ([-30.1, -26.9, -30.1], [2.5, 1.6, 0.8])
+exit 0
