@@ -2,6 +2,8 @@
 minute on a CPU."""
 import copy
 import datetime as dt
+import pathlib
+import sys
 from types import SimpleNamespace
 
 import numpy as np
@@ -11,10 +13,13 @@ jax = pytest.importorskip("jax")
 pytest.importorskip("dinosaur")
 import jax.numpy as jnp  # noqa: E402
 
-from ncore.chaos import generate  # noqa: E402
-from ncore.chaos.finer import Finer, Higher, in_place, longitudes, season, told  # noqa: E402
+from ncore.chaos import bench, generate  # noqa: E402
+from ncore.chaos.finer import Finer, Higher, cells, in_place, longitudes, season, told  # noqa: E402
 from ncore.chaos.models.earth import Earth, EarthParams, GlobeOps, bank  # noqa: E402
 from ncore.chaos.wide import Far, Wide  # noqa: E402
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "scripts" / "chaos"))
+import small_day  # noqa: E402
 
 LEVEL = np.array([50, 200, 500, 850, 1000.0]) * 100.0
 rows = lambda n: np.radians(-90.0 + 180.0 / n * (np.arange(n) + 0.5))  # noqa: E731
@@ -60,9 +65,31 @@ def test_a_still_finer_day_starts_on_the_same_mountains_and_parts_at_the_small_w
     (x, after), (x42, after42) = higher.days(fields)
     (alone,) = higher.days(fields, only_high=True)
     np.testing.assert_array_equal(alone[1], after)
+    core, nodes = higher.cores[0]
+    coarse_rows = rows(16)
+    reading = bench.Reading(core, coarse_rows)
+    reading.over, reading.back = cells(nodes, core.lat, 32, coarse_rows)
+    small = higher.small(reading, days=1)(fields)
+    none = higher.small(reading, top=63, days=1)(fields)  # beyond the last wave there is nothing but the rounding of z500 and msl, which are numbers of 1e5
+    assert small.shape == (2, len(reading.raw), 32, 16) and np.isfinite(small).all() and np.abs(none).max() < 1.0 < 0.1 * np.abs(small[1]).max()
     size = lambda v: float(((v * low.weight) ** 2).sum())  # noqa: E731
     assert x.shape == low.weight.shape and np.isfinite(after).all() and size(after - after42) > 0.0
     assert size(x - x42) < 0.02 * size(after - x)  # with mountains of its own the surface pressure would differ from the start
+
+
+def test_cells_are_means_and_small_waves_and_what_stays_are_told_apart():
+    fine, coarse_rows = np.linspace(-89.0625, 89.0625, 96), np.linspace(-87.1875, 87.1875, 32)
+    over, back = cells(192, fine, 64, coarse_rows)
+    np.testing.assert_allclose(over @ np.ones((192, 96)) @ back, 1.0, rtol=1e-5)
+    wave = np.cos(2.0 * np.pi * np.arange(192) / 192)[:, None] * np.ones(96)
+    np.testing.assert_allclose(over @ wave @ back, (1.0 + 2.0 * np.cos(2.0 * np.pi / 192)) / 3.0 * np.cos(2.0 * np.pi * np.arange(64) / 64)[:, None] * np.ones(32), atol=1e-5)
+    rng = np.random.default_rng(0)
+    w, small, opened = np.cos(np.radians(coarse_rows)), rng.normal(size=(6, 2, 1, 64, 32)), rng.normal(size=(6, 2, 1, 64, 32))
+    opened[:, 1] = 0.5 * small[:, 1] + 0.3 * opened[:, 0] + 0.1 * opened[:, 1]
+    numbers, left = small_day.learn(small, opened, w)
+    np.testing.assert_allclose(numbers[0, 0], (0.5, 0.3), atol=0.01)
+    np.testing.assert_allclose(left[0, 0], 0.1 / np.sqrt(0.35), atol=0.01)
+    np.testing.assert_allclose(small_day.foretell(numbers, small, opened[:, 0])[:, 0, 0], numbers[0, 0, 0] * small[:, 1, 0] + numbers[0, 0, 1] * opened[:, 0, 0])
 
 
 def test_the_finer_days_take_the_place_of_the_banks(tmp_path):

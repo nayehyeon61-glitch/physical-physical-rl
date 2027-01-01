@@ -274,6 +274,14 @@ def ours(a, out, say):
         row = {int(v): i for i, v in enumerate(g["day"])}
         begun = g["add"][[row[v.toordinal()] for v in D]]  # [E, days, D]
         begun = jnp.asarray(np.concatenate([begun, np.zeros((len(D), H, begun.shape[-1]))], 1)[:, :H], jnp.float32)
+    small = None  # what a finer grid's small waves foretell of that which the grid cannot hold, and how much of the chance this leaves
+    if a.small:
+        g = np.load(a.small)
+        row = {int(v): i for i, v in enumerate(g["day"])}
+        K = g["add"].shape[1]
+        add = np.concatenate([g["add"][[row[v.toordinal()] for v in D]], np.zeros((len(D), H) + g["add"].shape[2:])], 1)[:, :H]
+        small = jnp.asarray(add, jnp.float32), jnp.asarray(np.concatenate([g["left"], np.ones((H, g["left"].shape[1]))])[:H], jnp.float32)
+        say(f"the small waves of the first {K} days; of the chance is left on the first:", dict(zip(bench.NAMES, g["left"][0].round(2).tolist())))
     year = angle(np.array([[(v + dt.timedelta(days=h)).timetuple().tm_yday - 1 for h in range(H + 1)] for v in D]))
     eps = float(a.eps)
 
@@ -323,7 +331,7 @@ def ours(a, out, say):
                     hidden = there.renew(jax.random.fold_in(k, 10**8 + h), s.hidden[1], jnp.clip(c[eq.kept], 0.0, 1.0) if follow else a.kept, P0._replace(context=at))
                     own.append(wide(jax.tree.map(jnp.add, there.lift(s.x), hidden), at))
                     near = jnp.argsort(((unread[1] - at) ** 2).sum(-1))[jax.random.randint(jax.random.fold_in(k, 10**9 + h), (), 0, 60)]  # one of the days of the same time of the year
-                    own.append(own[-1] + unread[0][near])
+                    own.append(own[-1] + unread[0][near] if small is None else own[-1] + small[0][e, h] + small[1][h][:, None, None] * unread[0][near])
                 elif wide is not None:
                     own += [own[-1]] * 2
                 return s, jnp.stack(own)
@@ -416,6 +424,7 @@ def main():
     ap.add_argument("--waves", type=float, help="ours: newborn eddies are the living waves with new phases, alike at latitudes closer than this many degrees (GlobeOps.rephased)")
     ap.add_argument("--yesterday", action="store_true", help="ours: every forecast begins with the error that the day before its date has brought, as far as the errors remember (Residual.yesterday)")
     ap.add_argument("--moving", action="store_true", help="ours: the equation found with its strengths by interval of time, eps(t)")
+    ap.add_argument("--small", metavar="FILE", help="ours: what small_day.py foretells of the weather that the grid cannot hold, {day [E], add [E, days, V, lon, lat], left [days, V]}; only in OUT/dressed (turn 79)")
     ap.add_argument("--first-day", metavar="FILE", help="ours: what the first day on a finer grid adds to the forecasts of the dates, {day [E] (ordinals), add [E, days, D]} (turns 64, 65)")
     ap.add_argument("--new", action="store_true", help="ours: leave out the models whose scores --out holds already")
     ap.add_argument("--members", type=int, default=4)

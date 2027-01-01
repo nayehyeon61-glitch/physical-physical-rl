@@ -163,6 +163,18 @@ class FirstDay:
         return np.asarray(jax.vmap(self.wide.operator)(jnp.asarray(a))) / self.w
 
 
+def cells(n: int, lat, lon: int, rows):
+    """Means over the cells of a coarse grid: ``(over [lon, n], back [len(lat), len(rows)])`` for fields on ``n`` longitudes from 0 and the rows ``lat`` (degrees or radians); the coarse grid has
+    ``lon`` longitudes from 0 and the rows ``rows``, both in the middles of their cells. ``over @ f @ back``."""
+    deg = lambda v: np.degrees(np.asarray(v, float)) if np.abs(v).max() < 1.6 else np.asarray(v, float)  # noqa: E731
+    lat, rows = deg(lat), deg(rows)
+    half = 90.0 / len(rows)
+    back = np.where(np.abs(lat[:, None] - rows[None]) <= half + 1e-6, np.cos(np.radians(lat))[:, None], 0.0)
+    away = np.abs((np.arange(n)[None] * 360.0 / n - np.arange(lon)[:, None] * 360.0 / lon + 180.0) % 360.0 - 180.0)
+    over = np.where(away < 180.0 / lon - 1e-6, 1.0, np.where(away < 180.0 / lon + 1e-6, 0.5, 0.0))
+    return (over / over.sum(1, keepdims=True)).astype(np.float32), (back / back.sum(0)).astype(np.float32)
+
+
 def longitudes(f, n):
     """Fields ``[.., longitude, latitude]`` on ``n`` longitudes, by the waves that both hold."""
     F = np.fft.rfft(np.asarray(f, np.float64), axis=-2)
@@ -198,6 +210,23 @@ class Higher:
         seen = lambda x: self.low.flat(jax.tree.map(lambda v: v[..., : self.M, : self.L] * self.keep, x))  # noqa: E731
         x = core.from_data(fields)
         return seen(x), seen(core.step(x, self.p))
+
+    def small(self, reading, top: int = 30, days: int = 3):
+        """``fields -> [1 + days, raw, longitude, latitude]``: what the waves beyond ``n = top`` of the finer core say of the weather in the cells of ``reading`` (``bench.Reading`` of that core,
+        ``cells`` in the place of its own ways to the reanalysis), at the start and after every day (turn 79)."""
+        core, n = self.cores[0]
+        big = jnp.asarray(np.asarray(core.coords.horizontal.modal_axes[1]) <= top, jnp.float32)
+        of = lambda x: reading.physical(x) - reading.physical(jax.tree.map(lambda v: v * big, x))  # noqa: E731
+
+        def go(x, _):
+            x = core.step(x, self.p)
+            return x, of(x)
+
+        def run(f):
+            x = core.from_data(f)
+            return jnp.concatenate([of(x)[None], jax.lax.scan(go, x, None, length=days)[1]])
+        run = jax.jit(run)
+        return lambda fields: np.asarray(run({k: jnp.asarray(longitudes(f, n)) for k, f in fields.items()}))
 
     def days(self, fields, only_high: bool = False):
         """``(start, a day later)`` as numbers of the coarse model (``Earth.flat``), of the finer core and (but for ``only_high``) of T42, for an analysis ``{u, v, T, ps}``."""
