@@ -204,7 +204,7 @@ def test_a_run_begins_with_waves_beyond_the_grid_and_keeps_them(tmp_path, monkey
     left = gone.put_right(Y, jax.tree.map(jnp.subtract, Y, far.model.lift(far.model.resolved(Y))), p, gone.given)
     assert np.abs(np.asarray(fine.flat(left)) * np.asarray(fine.weight)).max() < 1e-5 * step
     assert gone.put_right(Y, left, p) is left
-    monkeypatch.setattr(GlobeOps, "finish", lambda self, x, p, own=None: x)  # nothing for the waves of the grid
+    monkeypatch.setattr(GlobeOps, "finish", lambda self, x, p, own=None, began=None: x)  # nothing for the waves of the grid
     knows.model = gone
     end = jax.jit(knows.step)(start, p, jnp.array([1.0, 1.0]), jax.random.key(1))
     np.testing.assert_allclose(of(end.x), of(one.x), atol=2e-4 * step)
