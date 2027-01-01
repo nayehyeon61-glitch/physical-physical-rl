@@ -99,6 +99,16 @@ def ridge(X, Y, lam: float):
     return np.linalg.solve(X.T @ X + lam * X.shape[0] * np.eye(X.shape[1]), X.T @ np.asarray(Y, np.float64))
 
 
+class _Within:
+    """The arrays of an open file whose names begin with ``start``, under the rest of their names."""
+
+    def __init__(self, f, start: str):
+        self.f, self.start, self.files = f, start, [k[len(start):] for k in f.files if k.startswith(start)]
+
+    def __getitem__(self, k):
+        return self.f[self.start + k]
+
+
 class Residual:
     """The three parts of the one-step error, learnt from pairs of consecutive states (``fit``), and the change of the
     state they make (``increment``). All in the vector coordinates of the model (``flat``)."""
@@ -132,6 +142,7 @@ class Residual:
     reach = 0  # how many cells around it a column is told of as well (``seen``)
     far = None  # what they miss in a step on the waves that the grid cannot hold, if these are followed (``ncore.chaos.wide.Far``)
     way = None  # what the way of the day foretells beside its end (``ncore.chaos.wide.Way``)
+    beside = None  # (other, a, b): another physics learnt from the same pairs and the weights [D] of this one and of that one (``mix``)
     hourly = None  # what the given equations miss in an hour (``ncore.chaos.hourly``): these are the errors of a day of equations to which it is added every hour
     sent = False  # whether a column is told what the flow sends beyond the grid (``seen``)
 
@@ -566,6 +577,30 @@ class Residual:
         mean = jnp.asarray(self.wavenumber) == 0
         return jnp.where(mean, 0.0, self.own(jnp.where(mean, h @ self.clim, x), context, own))
 
+    def foretold(self, x, context=None, model=None, began=None, actor=None):
+        """The part of a step's error that the forecast ``x`` foretells, without the season's, and what the columns see (None without their nets)."""
+        mean, column = ((x - harmonics(context) @ self.clim) @ self.to_z) @ self.mean, None
+        if self.local is not None:
+            column = self.seen(model, model.unflat(x), context)
+            mean = mean + model.from_grid(self.local.mean(column, actor)) * self.trust[self.wavenumber]
+        if self.wide is not None:
+            mean = mean + self.wide(x, context, model, began)
+        if self.way is not None and began is not None:
+            mean = mean + self.way(x, began, context)
+        return mean, column
+
+    def mix(self, other, mine, theirs, left, group, hold: float = 0.01):
+        """Weighs this physics and ``other`` for every ``group`` [D] of numbers (by variable, layer and wavenumber), so that together they
+        leave the least of the errors ``left`` [N, D] of days that neither has learnt from: ``mine`` and ``theirs`` [N, D] are what they foretell of these, the
+        season's part with it. ``hold`` draws the weights to a half each."""
+        add = lambda p, q: np.bincount(group, np.einsum("ij,ij->j", p, q, dtype=np.float64), group.max() + 1)  # noqa: E731
+        aa, bb, ab, ar, br = add(mine, mine), add(theirs, theirs), add(mine, theirs), add(mine, left), add(theirs, left)
+        k = hold * (aa + bb) / 2 + 1e-12
+        det = (aa + k) * (bb + k) - ab**2
+        a, b = (((bb + k) * (ar + k / 2) - ab * (br + k / 2)) / det)[group], (((aa + k) * (br + k / 2) - ab * (ar + k / 2)) / det)[group]
+        self.beside = (other, jnp.asarray(a, jnp.float32), jnp.asarray(b, jnp.float32))
+        return self
+
     def increment(self, x, context=None, season=1.0, learnt=1.0, noise=None, key=None, model=None, flow_steps: int = 8, actor=None, dies: bool = True, gauss=None, own=None, began=None):
         """The change of the state ``[D]`` at the end of a step, from the forecast's vector ``x``: ``season`` times the
         season's part, ``learnt`` times the part that the forecast foretells and, with a ``key``, a draw of what is left
@@ -576,14 +611,11 @@ class Residual:
         by = lambda v: jnp.asarray(v)[self.wavenumber] if jnp.ndim(v) else v  # noqa: E731
         h = harmonics(context)
         z = (x - h @ self.clim) @ self.to_z
-        mean, column = z @ self.mean, None
-        if self.local is not None:
-            column = self.seen(model, model.unflat(x), context)
-            mean = mean + model.from_grid(self.local.mean(column, actor)) * self.trust[self.wavenumber]
-        if self.wide is not None:
-            mean = mean + self.wide(x, context, model, began)
-        if self.way is not None and began is not None:
-            mean = mean + self.way(x, began, context)
+        mean, column = self.foretold(x, context, model, began, actor)
+        if self.beside is not None:
+            other, a, b = self.beside
+            usual = h @ self.season
+            mean = a * (mean + usual) + b * (other.foretold(x, context, model, began)[0] + h @ other.season) - usual
         if not dies and self.spared is not None:
             mean = mean + self.spared * (x - h @ self.clim)
         if own is not None and self.own is not None:
@@ -616,6 +648,9 @@ class Residual:
     ARRAYS = ("season", "clim", "to_z", "mean", "draws", "read", "rough", "relative")
 
     def save(self, path):
+        np.savez(path, **self.arrays())
+
+    def arrays(self) -> dict:
         d = dict(wavenumber=self.wavenumber, part=self.part, weight=self.weight, scale=self.scale, drain=self.drain, lives=self.lives, follow=self.follow, **{k: np.asarray(getattr(self, k), np.float32) for k in self.ARRAYS})
         nets = {}
         if self.keep is not None:
@@ -632,11 +667,21 @@ class Residual:
         if self.local is not None:
             d.update({f"local_{k}": np.asarray(getattr(self.local, k)) for k in ("size", "mu", "sd", "weight")}, trust=np.asarray(self.trust), level=np.asarray(self.level), lays=self.lays, reach=self.reach, sent=self.sent)
             nets.update(column_mean=self.local.mean_net, column_flow=self.local.flow_net)
-        np.savez(path, **d, **{f"net.{name}.{i}.{j}": np.asarray(v) for name, net in nets.items() for i, layer in enumerate(net) for j, v in enumerate(layer)})
+        if self.beside is not None:  # of the other physics only what it foretells
+            other, a, b = self.beside
+            d.update(beside_a=np.asarray(a), beside_b=np.asarray(b), **{f"beside.{k}": v for k, v in other.only_foretells().arrays().items()})
+        return dict(**d, **{f"net.{name}.{i}.{j}": np.asarray(v) for name, net in nets.items() for i, layer in enumerate(net) for j, v in enumerate(layer)})
+
+    def only_foretells(self):
+        """These errors without all that does not enter ``foretold``."""
+        new = copy.copy(self)
+        new.own = new.hourly = new.far = new.edge = new.beside = new.keep = new.less = new.memory = new.paces = new.spared = new.fades = new.borrowed = new.mountains = None
+        return new
 
     @classmethod
     def load(cls, path):
-        f, new = np.load(path), cls.__new__(cls)
+        """From a file, or from arrays by name as an open file gives them."""
+        f, new = path if hasattr(path, "files") else np.load(path), cls.__new__(cls)
         new.wavenumber, new.part, new.weight, new.scale = f["wavenumber"], f["part"], f["weight"], f["scale"]
         new.n_scales, new.flow, new.local, new.drain = int(new.scale.max()) + 1, None, None, float(f["drain"]) if "drain" in f.files else 0.0
         new.lives, new.follow = float(f["lives"]) if "lives" in f.files else 0.0, str(f["follow"]) if "follow" in f.files else ""
@@ -675,4 +720,6 @@ class Residual:
             new.local.mean_net, new.local.flow_net = net("column_mean"), net("column_flow")
             new.trust, new.level, new.lays = jnp.asarray(f["trust"]), jnp.asarray(f["level"]), "lays" in f.files and bool(f["lays"])
             new.reach, new.sent = int(f["reach"]) if "reach" in f.files else 0, "sent" in f.files and bool(f["sent"])
+        if "beside_a" in f.files:
+            new.beside = (cls.load(_Within(f, "beside.")), jnp.asarray(f["beside_a"]), jnp.asarray(f["beside_b"]))
         return new

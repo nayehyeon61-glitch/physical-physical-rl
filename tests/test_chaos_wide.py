@@ -1,4 +1,5 @@
 """What only the neighbours foretell of a step's error (``ncore.chaos.wide``)."""
+import copy
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -240,3 +241,26 @@ def test_the_net_is_told_the_way_of_a_day_too():
         wide._fit_net(Belt(), x, left, c, learnt, looked, jax.random.key(1), None, lambda *_: None, width=16, blocks=2, steps=300, lr=5e-3, began=b)
         off.append(float((((left - wide._net_of(Belt(), x, c, b))[looked] * Belt.weight) ** 2).sum() / ((left[looked] * Belt.weight) ** 2).sum()))
     assert off[1] < 0.6 * off[0] and np.isfinite(off[1])
+
+
+def test_two_physics_that_know_different_things_are_weighed(tmp_path):
+    """One knows the long waves and the other the short ones: weighed by wavenumber on days that neither learnt from they leave less than either, also out of the file."""
+    x, r, c = world()
+    res = Residual(Belt(), ((0, 1), (2, 8)))
+    res.fit(x[:800], r[:800], c[:800], jax.random.key(0), None, patterns=8, state_patterns=36, flow_patterns=2, flow_state=2, steps=0)
+    long = np.asarray(res.wavenumber) < 3
+    other = copy.copy(res)
+    res.mean, other.mean = res.mean * long, res.mean * ~long
+    other.season = other.season + 0.1
+    tells = lambda q, i: np.stack([np.asarray(q.foretold(x[j], c[j], Belt())[0] + harmonics(c[j]) @ q.season) for j in i])  # noqa: E731
+    looked, unseen = range(800, 1000), range(1000, 1060)
+    res.mix(other, tells(res, looked), tells(other, looked), r[800:1000], res.wavenumber)
+    _, a, b = res.beside
+    told = np.asarray(a) * tells(res, unseen) + np.asarray(b) * tells(other, unseen)
+    left = [(((r[1000:1060] - v) * Belt.weight) ** 2).sum() for v in (told, tells(res, unseen), tells(other, unseen))]
+    assert left[0] < 0.99 * min(left[1:])
+    res.save(tmp_path / "errors.npz")
+    again = Residual.load(tmp_path / "errors.npz")
+    for q in (res, again):
+        np.testing.assert_allclose(np.stack([np.asarray(q.increment(jnp.asarray(x[j]), jnp.asarray(c[j]), model=Belt(), dies=False)) for j in unseen]), told, atol=1e-4)
+    assert again.beside[0].own is None and again.beside[0].beside is None
