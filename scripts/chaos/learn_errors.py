@@ -49,7 +49,7 @@ from ncore.chaos import tasks  # noqa: E402
 from ncore.chaos.hourly import Hourly  # noqa: E402
 from ncore.chaos.models.earth import TRACK_BANDS  # noqa: E402
 from ncore.chaos.residual import Residual  # noqa: E402
-from ncore.chaos.wide import Versions, Wide, net_widen  # noqa: E402
+from ncore.chaos.wide import Versions, Way, Wide, net_widen  # noqa: E402
 
 
 def pairs(m, att, p, idx, batch: int = 32):
@@ -116,6 +116,8 @@ def main():
                     "wavenumber gets the best")
     ap.add_argument("--recent", type=int, default=0, help="the columns' nets learn from the last so many pairs (0: all)")
     ap.add_argument("--hold", type=float, default=0.15, help="the last share of the pairs that is looked at and not learnt")
+    ap.add_argument("--way", metavar="ERRORS", help="learn beside the physics of this file what the way of the day foretells (``ncore.chaos.wide.Way``), from ``--pairs`` of days that follow each other; "
+                    "``--first``: the first day to look at")
     ap.add_argument("--wide", type=int, metavar="STEPS", help="learn first what the neighbours of a place foretell (``ncore.chaos.wide``), its net with so many steps; 0: "
                     "the linear operator alone, or the net of --go-on as it is")
     ap.add_argument("--go-on", metavar="FILE", help="with --wide: an errors.npz whose net of the neighbours is learnt further")
@@ -235,6 +237,25 @@ def main():
         say("the members' physics differ on unseen days by the share of the energy that none of them foretells (large, middle, small scales):", report["apart_over_left"])
         res.save(out / "errors.npz")
         json.dump(report, open(out / "own.json", "w"), indent=1)
+        return
+    if a.way:
+        res, f = Residual.load(a.way), np.load(a.pairs)
+        idx, cut = f["idx"], int(a.share * int(f["days"]))
+        now = np.flatnonzero(np.isin(idx - 1, idx))  # the days that follow one of the pairs: they began where that one came to
+        before = np.searchsorted(idx, idx[now] - 1)
+        X, R = f["X"], f["R"]
+        began, X, R, idx, context = X[before] + R[before], X[now], R[now], idx[now], f["context"][now]
+        learnt, looked, unseen = np.flatnonzero(idx < a.first), np.flatnonzero((idx >= a.first) & (idx < cut)), np.flatnonzero(idx >= cut)
+        season, mean, _, _ = res.parts(X, R, context, m)
+        left = (R - season - mean).astype(np.float32)
+        res.way = Way.learn(m, X, began, left, context, learnt, looked, log=say)
+        told = np.asarray(jax.jit(lambda *v: jax.lax.map(lambda q: res.way(*q), v, batch_size=32))(*(jnp.asarray(v[unseen], jnp.float32) for v in (X, began, context))))
+        by = lambda v: np.bincount(res.scale, ((v * res.weight) ** 2).mean(0), minlength=res.n_scales)  # noqa: E731
+        was, now_, whole = by(left[unseen]), by(left[unseen] - told), by(R[unseen] - season[unseen])
+        report = dict(learnt=len(learnt), looked=len(looked), unseen=len(unseen), takes_off_what_was_left=(1.0 - now_ / was).round(4).tolist(), of_the_whole=round(float((was - now_).sum() / whole.sum()), 4))
+        say("on unseen days the way of the day takes off so much of what N(x) leaves (large, middle, small scales):", report["takes_off_what_was_left"], "; of the whole error beyond its season", report["of_the_whole"])
+        res.save(out / "errors.npz")
+        json.dump(report, open(out / "way.json", "w"), indent=1)
         return
     if ready:
         f = np.load(a.pairs)

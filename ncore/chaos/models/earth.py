@@ -988,18 +988,18 @@ class GlobeOps:
         r = self.m.given
         return 0 if r is None or r.own is None or not self.m.physics else r.own.count
 
-    def finish(self, x, p, own=None):
+    def finish(self, x, p, own=None, began=None):
         """What the given equations miss in the same way every year (heating, water, the mountains the grid does not have): the
         season's part of the learnt errors (``residual``). It is no effect of chaos, so it is given and not looked for. With
         ``Earth.physics`` also what the state of the air foretells of the errors, column by column: a small learnt physics N(x)
         beside the primitive equations, so that what is left to the equation of the chaos is nearer to chaos. The deaths that the
         generating model has (``Residual.let_die``) are not given: they are for the equation to find. ``own [versions]``: the numbers of a member with a physics
-        of its own (own.physics)."""
+        of its own (own.physics); ``began``: the state at which the step began, of which ``Way`` is told."""
         m, r = self.m, self.m.given
         if r is None:
             return x
         if m.physics:
-            return jax.tree.map(jnp.add, x, m.unflat(r.increment(m.flat(x), p.context, model=m, dies=False, own=own)))
+            return jax.tree.map(jnp.add, x, m.unflat(r.increment(m.flat(x), p.context, model=m, dies=False, own=own, began=None if began is None else m.flat(began))))
         return jax.tree.map(jnp.add, x, m.unflat(harmonics(p.context) @ r.season))
 
 

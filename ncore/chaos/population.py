@@ -80,7 +80,7 @@ def one_day(eq, gen, p, att, states, rows, on, forms, key, groups, draws: int = 
         now, s = generate._params(p, att, i), Pair(x, x)
         keys = jax.random.split(k, draws)
         come = bare.step(s, now, forms, None).x  # the forecast of the primitive equations, to which everything learnt is added
-        plain = m.flat(eq.ops.finish(come, now))
+        plain = m.flat(eq.ops.finish(come, now, began=x))
         out = [(m.flat(eq.step(s, now, of_unit(j), None).x) - plain) / unit for j in det]
         for j in ran:
             out += [(m.flat(eq.step(eq.wake(kk, s), now, of_unit(j), kk).x) - plain) / unit for kk in keys]

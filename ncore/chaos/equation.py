@@ -519,7 +519,7 @@ class WithEquation:
             full = self.ops.advance(jax.tree.map(jnp.add, full, up(dx)), p, part)
             return Pair(full, jax.tree.map(lambda u, v: forget * u + (1.0 - forget) * v, slow, seen(full)), eta, nu), None
 
-        last, own, hidden, full = s.last, s.own, s.hidden, lift(s.x)
+        last, own, hidden, full, began = s.last, s.own, s.hidden, lift(s.x), s.x
         if hidden is not None:  # what the run holds beyond the grid; at its beginning its own if they are known (``Earth.hold``), or waves that the attractor holds there at this time of the year
             (which, h), k = hidden, jax.random.key(1) if key is None else jax.random.fold_in(key, 10**7 + 3)
             goes_on = self.model.renew(jax.random.fold_in(k, 1), h, jnp.clip(c[self.kept], 0.0, 1.0), p)
@@ -531,8 +531,8 @@ class WithEquation:
                 hidden = self.model.put_right(s.x, hidden, p, self.model.given)
             hidden = (begins(GOES_ON), hidden)
         s = s._replace(x=resolved(s.x), slow=resolved(s.slow) if self.whole else s.slow, hidden=hidden)
-        physics = () if own is None or own.shape[0] < 2 or "physics" not in self.owns else (c[self.owns["physics"]] * own[1:],)
-        x = self.ops.finish(s.x, p, *physics) if hasattr(self.ops, "finish") else s.x
+        physics = {} if own is None or own.shape[0] < 2 or "physics" not in self.owns else dict(own=c[self.owns["physics"]] * own[1:])
+        x = self.ops.finish(s.x, p, began=began, **physics) if hasattr(self.ops, "finish") else s.x
         if key is not None:
             new = ([today.late(s, x, end, jax.random.fold_in(keys[-1], 1))] if "late" in how else []) + ([today.risen(x, whole, keys[-1], s.born)] if "rise" in how else [])
             x = jax.tree.map(lambda *v: sum(v), x, *new)

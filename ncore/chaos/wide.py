@@ -339,6 +339,73 @@ class Far:
         return new
 
 
+class Way:
+    """What a day's way foretells: N(x) is told where the given equations have brought the state in a step, ``x``, and not where it began. How far the day has moved it,
+    ``x - began``, shows a front that deepens or a wave that turns, and which of two days that end alike has come from where (docs/chaos_loop.md, turn 72). Two linear operators as in
+    :class:`Wide`, one on ``x`` and one on the way, both less their season, learnt together on what N(x) leaves."""
+
+    LAMS = (0.01, 0.03, 0.1, 0.3, 1.0, 3.0, 10.0)
+
+    def __init__(self, zonal, weight, season, clim, usual, end, move):
+        """``season, clim, usual [3, D]``: the harmonics of what is foretold, of the forecast and of the way; ``end, move``: the matrices, (re, im) for every zonal wavenumber."""
+        self.zonal, self.weight = np.asarray(zonal), np.asarray(weight)
+        self.season, self.clim, self.usual = (jnp.asarray(v, jnp.float32) for v in (season, clim, usual))
+        self.end, self.move = Wide(zonal, weight), Wide(zonal, weight)
+        self.end.matrix, self.move.matrix = end, move
+
+    def __call__(self, x, began, context=None):
+        """The change ``[D]`` of the forecast ``x [D]`` of a step that began at the state ``began [D]``."""
+        h, w = harmonics(context), jnp.asarray(self.weight, jnp.float32)
+        return h @ self.season + (self.end.operator((x - h @ self.clim) * w) + self.move.operator((x - began - h @ self.usual) * w)) / w
+
+    @classmethod
+    def learn(cls, model, x, began, left, context, learnt, looked, lams=LAMS, log=None):
+        """``left [n, D]``: what the physics that is there leaves of the steps' errors; ``learnt``: the rows to learn from, ``looked``: those that say how strong the penalty of every
+        zonal wavenumber is."""
+        w, say = np.asarray(model.weight, np.float32), log or (lambda *_: None)
+        H = np.broadcast_to(np.asarray(harmonics(context), np.float64), (len(x), 1 if context is None else 3))
+
+        def less(v):
+            c = np.linalg.lstsq(H[learnt], np.asarray(v[learnt], np.float64), rcond=None)[0]
+            return c, (v - (H @ c).astype(np.float32)) * w
+        (clim, a), (usual, b), (season, y) = less(x), less(x - began), less(left)
+        end, move, off, all_, chosen = [], [], 0.0, 0.0, []
+        for p, q in Wide(model.zonal, w).at:
+            n = len(p)
+            if q is None:
+                A, Y = (lambda i: np.concatenate([a[i][:, p], b[i][:, p]], 1)), (lambda i: y[i][:, p])  # noqa: E731
+            else:  # a wave and the same wave a quarter of its length on
+                A = lambda i: np.concatenate([np.concatenate([v[i][:, k] * f for v in (a, b) for k, f in ks], 1) for ks in (((p, 1), (q, 1)), ((q, 1), (p, -1)))])  # noqa: E731
+                Y = lambda i: np.concatenate([y[i][:, p], y[i][:, q]])  # noqa: E731
+            X, seen, was = A(learnt), A(looked), Y(looked)
+            s, V = np.linalg.eigh((X.T @ X).astype(np.float64))
+            B = V.T @ (X.T @ Y(learnt)).astype(np.float64)
+            tried = [V @ (B / (s + lam * s.mean())[:, None]) for lam in lams]
+            lost = [float(((was - seen @ M) ** 2).sum()) for M in tried] + [float((was**2).sum())]
+            M = (tried + [np.zeros_like(tried[0])])[int(np.argmin(lost))]
+            off, all_ = off + min(lost), all_ + lost[-1]
+            chosen.append((*lams, None)[int(np.argmin(lost))])
+            cut = lambda k: jnp.asarray(M[k * n:(k + 1) * n], jnp.float32)  # noqa: E731
+            end.append((cut(0), jnp.zeros((n, n)) if q is None else cut(1)))
+            move.append((cut(1), jnp.zeros((n, n))) if q is None else (cut(2), cut(3)))
+        say("of what was left the way of the step foretells, looked at", round(1.0 - off / all_, 4), "; the penalties", chosen)
+        return cls(model.zonal, w, season, clim, usual, end, move)
+
+    # ---- keeping
+    def arrays(self) -> dict:
+        return dict(way_zonal=self.zonal, **{f"way_{k}": np.asarray(getattr(self, k)) for k in ("weight", "season", "clim", "usual")},
+                    **{f"way_{k}_{name}": np.concatenate([np.asarray(m[i]).ravel() for m in getattr(self, k).matrix]) for k in ("end", "move") for i, name in enumerate(("re", "im"))})
+
+    @classmethod
+    def load(cls, f):
+        new = cls(*(f[f"way_{k}"] for k in ("zonal", "weight", "season", "clim", "usual")), None, None)
+        n = [len(p) for p, _ in new.end.at]
+        ends = np.cumsum([0] + [k * k for k in n])
+        for k in ("end", "move"):
+            getattr(new, k).matrix = list(zip(*([jnp.asarray(v[a:b].reshape(m, m)) for a, b, m in zip(ends, ends[1:], n)] for v in (f[f"way_{k}_re"], f[f"way_{k}_im"]))))
+        return new
+
+
 class Versions:
     """What separate parts of the years teach about the given equations' errors: ``versions(x, context, g [V])`` is by how much the physics of one
     member of an ensemble departs from the physics that all of them share,

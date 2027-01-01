@@ -29,6 +29,12 @@ from ncore.chaos.residual import Residual  # noqa: E402
 from finer import FINE, Blocks, twin  # noqa: E402
 
 
+def began(pairs, row, days):
+    """Where the forecasts of ``days`` began: what came at the end of the day before, NaN where the pairs do not hold that day."""
+    X, R = pairs["X"], pairs["R"]
+    return np.stack([X[row[d - 1]] + R[row[d - 1]] if d - 1 in row else np.full(X.shape[1], np.nan, np.float32) for d in days])
+
+
 def learn(a, say):
     """The operator, and the error left on the days of the pairs, by their ordinals."""
     data, meta = load(a.data)
@@ -41,7 +47,7 @@ def learn(a, say):
     days = np.array(sorted(d for d in set(at) & set(ap) & set(af) if first + d < until))
     i = np.array([at[d] for d in days])
     X, R, context = (pairs[k][i] for k in ("X", "R", "context"))
-    usual, mean, *_ = Residual.load(a.errors).parts(X, R, context, m)
+    usual, mean, *_ = Residual.load(a.errors).parts(X, R, context, m, began(pairs, at, days))
     told = FirstDay(m.zonal, m.weight, m.wavenumber)
     share = told.fit(fine["after"][[af[d] for d in days]] - core["X"][[ap[d] for d in days]], R - np.asarray(usual) - np.asarray(mean), context)
     say(f"{len(days)} days; of the energy of the error left it foretells {100 * share[0]:.1f} % (days learnt from, by folds), {100 * share[1]:.1f} % (looked at)")
@@ -59,9 +65,9 @@ def learn_to_go_on(a, say):
     days = np.array(sorted(d for d in row if d < until and d - 1 in row))[-a.yesterday:]
     use = np.unique(np.concatenate([days, days - 1]))
     X, R, context = (pairs[k][np.array([row[d] for d in use])] for k in ("X", "R", "context"))
-    errors, left = Residual.load(a.errors), np.empty_like(R)
+    errors, left, start = Residual.load(a.errors), np.empty_like(R), began(pairs, row, use)
     for s in np.array_split(np.arange(len(use)), max(1, len(use) // 200)):
-        usual, mean, *_ = errors.parts(X[s], R[s], context[s], m)
+        usual, mean, *_ = errors.parts(X[s], R[s], context[s], m, start[s])
         left[s] = R[s] - np.asarray(usual) - np.asarray(mean)
     now, before = np.searchsorted(use, days), np.searchsorted(use, days - 1)
     l, part = np.asarray(m.wavenumber), np.asarray(m.part)
@@ -126,7 +132,7 @@ def main():
             add[n, h] = told(d[None], context)[0] * (1.0 if h == 0 else a.later[min(h - 1, len(a.later) - 1)])
             if h + 1 < a.days:
                 X = np.asarray(hourly(jnp.asarray(y), jnp.asarray(context[0])))[None]
-                usual, mean, *_ = errors.parts(X, np.zeros_like(X), context, low)
+                usual, mean, *_ = errors.parts(X, np.zeros_like(X), context, low, y[None][:, numbers_low])
                 after[in_high] = X[0] + np.asarray(usual)[0] + np.asarray(mean)[0] + add[n, h]
                 x, y = after, after[in_beyond]
         if a.yesterday:
@@ -134,7 +140,7 @@ def main():
             context = season(days[n:n + 1] - 1)
             y = np.array(analysis({k: jnp.asarray(v[i]) for k, v in era.read(b).items()}))[in_beyond]
             X = np.asarray(hourly(jnp.asarray(y), jnp.asarray(context[0])))[None]
-            usual, mean, *_ = errors.parts(X, np.zeros_like(X), context, low)
+            usual, mean, *_ = errors.parts(X, np.zeros_like(X), context, low, y[None][:, numbers_low])
             add[n, 0] += share * (begun[n][numbers_low] - X[0] - np.asarray(usual)[0] - np.asarray(mean)[0])
         if n % 6 == 5:
             say(f"{n + 1} of {len(days)} dates")

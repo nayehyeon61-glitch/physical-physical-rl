@@ -6,7 +6,7 @@ import pytest
 
 from ncore.chaos.finer import FirstDay, goes_on
 from ncore.chaos.residual import Residual
-from ncore.chaos.wide import Far, Versions, Wide, net_apply, net_widen
+from ncore.chaos.wide import Far, Versions, Way, Wide, net_apply, net_widen
 
 LON, LAT = 16, 8
 
@@ -189,3 +189,25 @@ def test_what_goes_on_of_yesterdays_error_is_measured_for_every_kind_of_wave():
     share = goes_on(before, now, m.weight, np.asarray(m.wavenumber))
     assert share.shape == (36,) and len(np.unique(share)) == len(np.unique(m.wavenumber))
     np.testing.assert_allclose(share, true, atol=0.03)
+
+
+def test_the_way_of_a_day_foretells_what_its_end_does_not(tmp_path):
+    """Two days that end alike have errors of their own if they came from elsewhere: a part of the error is the way of the day a cell further on."""
+    x, r, c = world()
+    began = x - 0.5 * world(seed=1)[0]
+    left = (0.3 * turn(x - began, 1.0) + 0.01 * np.random.default_rng(2).normal(size=x.shape)).astype(np.float32)
+    cut, last = 800, 1000
+    res = Residual(Belt(), ((0, 1), (2, 8)))
+    res.fit(x[:last], r[:last], c[:last], jax.random.key(0), None, patterns=8, state_patterns=10, flow_patterns=2, flow_state=2, steps=0)
+    res.way = Way.learn(Belt(), x, began, left, c, np.arange(cut), np.arange(cut, last), lams=(0.001, 0.1))
+    told = np.stack([np.asarray(res.way(x[i], began[i], c[i])) for i in range(last, last + 60)])
+    w = Belt.weight
+    assert ((left[last:last + 60] - told) * w).std() < 0.1 * (left[last:last + 60] * w).std()
+    res.save(tmp_path / "errors.npz")
+    again = Residual.load(tmp_path / "errors.npz")
+    one = lambda q, **kw: np.asarray(q.increment(jnp.asarray(x[last]), jnp.asarray(c[last]), model=Belt(), **kw))  # noqa: E731
+    np.testing.assert_allclose(one(res, began=jnp.asarray(began[last])) - one(res), told[0], atol=1e-4)
+    np.testing.assert_allclose(one(again, began=jnp.asarray(began[last])), one(res, began=jnp.asarray(began[last])), atol=1e-4)
+    start = np.where(np.arange(len(x))[:, None] == last + 1, np.nan, began)  # a day whose beginning is not known
+    plain, more = (res.parts(x[last:last + 2], r[last:last + 2], c[last:last + 2], Belt(), *v)[1] for v in ((), (start[last:last + 2],)))
+    np.testing.assert_allclose(more - plain, [told[0], np.zeros(36)], atol=1e-4)

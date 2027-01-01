@@ -129,6 +129,7 @@ class Residual:
     lays = False  # the Gaussian that a draw of the columns' flow starts from is laid out by the flow of the forecast first (``begun``)
     reach = 0  # how many cells around it a column is told of as well (``seen``)
     far = None  # what they miss in a step on the waves that the grid cannot hold, if these are followed (``ncore.chaos.wide.Far``)
+    way = None  # what the way of the day foretells beside its end (``ncore.chaos.wide.Way``)
     hourly = None  # what the given equations miss in an hour (``ncore.chaos.hourly``): these are the errors of a day of equations to which it is added every hour
     sent = False  # whether a column is told what the flow sends beyond the grid (``seen``)
 
@@ -504,9 +505,10 @@ class Residual:
         tot = lambda v: np.bincount(self.wavenumber, (v**2).mean(0))  # noqa: E731
         return np.sqrt(tot(left) / np.maximum(tot(anom), 1e-30))
 
-    def parts(self, x, r, context, model=None):
+    def parts(self, x, r, context, model=None, began=None):
         """The pairs' errors taken apart: what the season makes, what the forecast foretells, the amplitudes of the rest
-        in its patterns (of variance 1 where the Gaussian has the right size) and the forecast's own amplitudes."""
+        in its patterns (of variance 1 where the Gaussian has the right size) and the forecast's own amplitudes. ``began [n, D]``: the states at which the steps
+        began, NaN where that is not known, for the part that the way of the step foretells (``Way``)."""
         H, x, r = np.asarray(harmonics(context)), np.asarray(x), np.asarray(r)
         season = H @ np.asarray(self.season)
         z = (x - H @ np.asarray(self.clim)) @ np.asarray(self.to_z)
@@ -517,6 +519,11 @@ class Residual:
             mean = mean + over(lambda v, c: model.from_grid(self.local.mean(self.seen(model, model.unflat(v), c))) * self.trust[self.wavenumber], 64)
         if self.wide is not None:
             mean = mean + over(lambda v, c: self.wide(v, c, model), 16)
+        if self.way is not None and began is not None:
+            D = x.shape[1]
+            both, c = jnp.asarray(np.concatenate([x, began], 1), jnp.float32), jnp.zeros((x.shape[0], 0)) if context is None else jnp.asarray(context)
+            way = jax.jit(lambda v, c: jax.lax.map(lambda q: self.way(q[0][:D], q[0][D:], None if context is None else q[1]), (v, c), batch_size=16))(both, c)
+            mean = mean + np.nan_to_num(np.asarray(way))
         return season, mean, (r - season - mean) @ np.asarray(self.read), z
 
     def by_chance(self, x, r, context, model=None):
@@ -557,13 +564,13 @@ class Residual:
         mean = jnp.asarray(self.wavenumber) == 0
         return jnp.where(mean, 0.0, self.own(jnp.where(mean, h @ self.clim, x), context, own))
 
-    def increment(self, x, context=None, season=1.0, learnt=1.0, noise=None, key=None, model=None, flow_steps: int = 8, actor=None, dies: bool = True, gauss=None, own=None):
+    def increment(self, x, context=None, season=1.0, learnt=1.0, noise=None, key=None, model=None, flow_steps: int = 8, actor=None, dies: bool = True, gauss=None, own=None, began=None):
         """The change of the state ``[D]`` at the end of a step, from the forecast's vector ``x``: ``season`` times the
         season's part, ``learnt`` times the part that the forecast foretells and, with a ``key``, a draw of what is left
         with the strength ``noise``. The strengths are numbers or one for every wavenumber ``[l]``. ``actor``: other
         weights for the column's mean net; ``dies``: False leaves out the deaths (``let_die``, ``find_deaths``) and leaves what is lost beside them (``let_fade``); ``gauss``: what the draw starts from
         (``go_on``; not with a flow of the globe's patterns, which has a start of its own); ``own``: the numbers of a member that has a physics of its own
-        (``Versions``)."""
+        (``Versions``); ``began``: the state at which the step began (``Way``)."""
         by = lambda v: jnp.asarray(v)[self.wavenumber] if jnp.ndim(v) else v  # noqa: E731
         h = harmonics(context)
         z = (x - h @ self.clim) @ self.to_z
@@ -573,6 +580,8 @@ class Residual:
             mean = mean + model.from_grid(self.local.mean(column, actor)) * self.trust[self.wavenumber]
         if self.wide is not None:
             mean = mean + self.wide(x, context, model)
+        if self.way is not None and began is not None:
+            mean = mean + self.way(x, began, context)
         if not dies and self.spared is not None:
             mean = mean + self.spared * (x - h @ self.clim)
         if own is not None and self.own is not None:
@@ -612,7 +621,7 @@ class Residual:
         d.update({k: np.asarray(getattr(self, k)) for k in ("memory", "paces", "spared", "fades", "borrowed", "mountains") if getattr(self, k) is not None})
         if self.edge is not None:
             d.update({f"edge_{k}": np.asarray(v) for k, v in self.edge.items()})
-        for part in (self.wide, self.own, self.hourly, self.far):
+        for part in (self.wide, self.own, self.hourly, self.far, self.way):
             if part is not None:
                 d.update(part.arrays())
         if self.flow is not None:
@@ -642,6 +651,9 @@ class Residual:
         if "far_out" in f.files:
             from ncore.chaos.wide import Far
             new.far = Far.load(f)
+        if "way_zonal" in f.files:
+            from ncore.chaos.wide import Way
+            new.way = Way.load(f)
         if "own_seasons" in f.files:
             from ncore.chaos.wide import Versions
             new.own = Versions.load(f)
